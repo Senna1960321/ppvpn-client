@@ -932,6 +932,9 @@ jobs:
           # Let ci-build.sh generate bindings without repeating a test subset.
           PPVPN_SKIP_ANALYZE: '1'
         run: apps/flutter/scripts/ci-build.sh
+      - name: iOS push host tests
+        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'macos-15'
+        run: python3 apps/flutter/checks/ios_push_test.py
       - name: Flutter regression tests
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
         working-directory: apps/flutter
