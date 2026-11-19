@@ -23,6 +23,12 @@ use crate::{
     AuthState, Client, ClientSnapshot, DeviceCode, Node, ProfileStatus, StandardState, Team,
 };
 
+#[derive(Debug)]
+pub(crate) enum BearerApiError {
+    Session(ClientError),
+    Api(ApiError),
+}
+
 /// Profile refresh period while signed in.
 const PROFILE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Retry period after a failed background refresh, e.g. offline at launch.
@@ -86,7 +92,7 @@ pub(crate) struct SessionState {
     account_loaded: bool,
     access: Option<AccessToken>,
     /// Bumped on team switch; profile downloads for an older team are dropped.
-    team_epoch: u64,
+    pub(crate) team_epoch: u64,
     /// Bumped when usable profiles are revoked. A delayed core acceptance
     /// cannot restore the cache, even if a later download has recovered.
     profile_epoch: u64,
@@ -955,6 +961,35 @@ impl Client {
         .await
     }
 
+    /// Like [`Self::bearer`], keeping structured [`ApiError`] statuses and
+    /// problem codes for endpoints that branch on 409 conflict codes (#539).
+    pub(crate) async fn bearer_api<T, F, Fut>(
+        &self,
+        session: u64,
+        call: F,
+    ) -> Result<T, BearerApiError>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Result<T, ApiError>>,
+    {
+        let token = self
+            .ensure_access(session)
+            .await
+            .map_err(BearerApiError::Session)?;
+        with_bearer(
+            token,
+            call,
+            |refused| async move {
+                self.invalidate_access(session, &refused);
+                self.ensure_access(session)
+                    .await
+                    .map_err(BearerApiError::Session)
+            },
+            BearerApiError::Api,
+        )
+        .await
+    }
+
     // --- account, teams, profile -----------------------------------------------
 
     /// Account, current team and profile for a new (or not yet verified)
@@ -1619,7 +1654,13 @@ mod tests {
         let base = crate::test_backend::serve(backend.clone());
         let store = MemoryPlatform::with_blob(r#"{"version":1,"active_refresh":"jyr_old"}"#);
         let (client, dir) = client_on(&base, store.clone(), platform);
-        if ppvpn_account::device::official_push(platform) {
+        if ppvpn_account::device::apple_push(platform) {
+            client.set_push_token_with_environment(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                Some("com.peakpassvpn.ppvpn".into()),
+                Some("production".into()),
+            );
+        } else if ppvpn_account::device::official_push(platform) {
             client.set_push_token("apns-logout-coverage".into(), None);
         }
         crate::test_backend::wait_until(|| {
@@ -1736,7 +1777,9 @@ mod tests {
                 refreshes,
                 "{platform}/{access}: logout must not refresh credentials"
             );
-            let removal = if ppvpn_account::device::official_push(platform) {
+            let removal = if ppvpn_account::device::apple_push(platform) {
+                "/bindings/"
+            } else if ppvpn_account::device::official_push(platform) {
                 "/devices/unregister"
             } else {
                 "DELETE /api/v1/devices/"

@@ -20,6 +20,7 @@ import 'package:window_manager/window_manager.dart';
 import 'activation.dart';
 import 'app_state.dart';
 import 'mobile.dart';
+import 'mobile_push.dart';
 import 'phone/phone.dart';
 import 'src/rust/api.dart' as rust;
 import 'sample.dart';
@@ -91,6 +92,25 @@ Future<void> main() async {
       await Updates.start(idle: () async => false, quit: () async {});
     }
     runApp(PrototypeApp(app: app));
+    if (samplePage == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final push = MobilePush(
+          onToken: (token, bundleId, {environment}) => rust.setPushToken(
+            token: token,
+            bundleId: bundleId,
+            environment: environment,
+          ),
+          onOpen: app.openMobileMessage,
+          onForeground: (foreground) => rust.setNotificationForeground(foreground: foreground),
+        );
+        unawaited(push.start());
+        void signedIn() {
+          if (app.snapshot.value.auth == rust.UiAuth.signedIn) unawaited(push.requestPermission());
+        }
+        app.snapshot.addListener(signedIn);
+        signedIn();
+      });
+    }
     return;
   }
 
