@@ -3,19 +3,22 @@
 //!
 //! It never signs in and never starts a proxy core. It reads what the main
 //! app wrote to `<data_dir>/push-agent.json` (api base, device id, push
-//! token), long-polls `GET /api/v1/push/pull`, hands each message to
-//! [`PushAgentListener::on_push`] and acknowledges those that were shown.
+//! token), opens an SSE stream on `GET /api/v1/push/stream`, hands each
+//! message to [`PushAgentListener::on_push`] and acknowledges those that were
+//! shown.
 //!
 //! - Missing/unreadable file: `Idle`, re-checked every 10 s. A changed file
-//!   (rotated token, new device) resets the in-memory state.
-//! - 401/403: `Revoked` until the main app rewrites the file.
+//!   (rotated token, new device) closes any open stream and resets the
+//!   in-memory state.
+//! - 401/403 on stream open, or `event: revoked` mid-stream: `Revoked` until
+//!   the main app rewrites the file.
 //! - Messages the OS could not show stay pending in memory, retried every
 //!   5 min (or on [`PushAgent::retry_pending`]) and dropped 24 h after
 //!   `created_at` (the server's TTL).
 //! - The persisted cursor (`push-agent-cursor.json`, per device) is the lowest
 //!   open (pending or unacknowledged) id − 1, else the highest acknowledged
 //!   id; it is written only after a successful ack, so nothing that was not
-//!   shown is ever skipped after a restart.
+//!   shown is ever skipped after a restart or reconnect.
 //! - `push-agent.heartbeat` is touched every 60 s while `run` is alive.
 //!
 //! Notification clicks: every push `on_push` accepted is recorded, with all
@@ -41,13 +44,21 @@ use crate::device::{read_agent_file, AgentFile, AGENT_CURSOR_FILE};
 use crate::notifications::{absolute_link, category, severity};
 use crate::{MessageCategory, MessageSeverity};
 
-const PATH_PUSH_PULL: &str = "/api/v1/push/pull";
+const PATH_PUSH_STREAM: &str = "/api/v1/push/stream";
 const PATH_PUSH_ACK: &str = "/api/v1/push/ack";
 const HEARTBEAT_FILE: &str = "push-agent.heartbeat";
-/// Long-poll wait requested from the server (its maximum).
-const PULL_WAIT_SECS: u64 = 25;
-/// HTTP timeout: comfortably above the long-poll wait.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(40);
+/// Connect and response-header deadline when opening `GET /api/v1/push/stream`.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-request deadline for `POST /api/v1/push/ack`.
+const ACK_TIMEOUT: Duration = Duration::from_secs(15);
+/// Idle read deadline on an open SSE stream: comfortably above the server's
+/// 45 s `: ping` heartbeat so a single delayed heartbeat does not drop it.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(100);
+/// Minimum healthy uptime after `: connected` that resets reconnect backoff
+/// even if no `: ping` or `event: push` arrived yet.
+const STREAM_STABLE_AFTER: Duration = Duration::from_secs(30);
+/// Hard cap on buffered bytes of a single SSE line or unfinished event.
+const MAX_SSE_FRAME_BYTES: usize = 256 * 1024;
 const ACK_BATCH: usize = 100;
 /// Pending messages expire with the server-side TTL.
 const PENDING_TTL_SECS: u64 = 24 * 60 * 60;
@@ -68,8 +79,13 @@ const HEARTBEAT: Duration = if cfg!(test) {
     Duration::from_secs(60)
 };
 const RATE_LIMITED_WAIT: Duration = Duration::from_secs(60);
-const BACKOFF_MIN: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(60);
+const BACKOFF_STEPS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+];
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -108,9 +124,9 @@ pub struct PushMessage {
 
 #[derive(uniffi::Enum, Clone, Debug, PartialEq, Eq)]
 pub enum PushAgentState {
-    /// Nothing to pull for (not signed in / not registered yet).
+    /// Nothing to stream for (not signed in / not registered yet).
     Idle { reason: String },
-    /// Pulling.
+    /// Streaming pushes.
     Running,
     /// The push token was rejected; waiting for the main app to register
     /// again.
@@ -161,8 +177,8 @@ impl PushAgent {
         })
     }
 
-    /// Pulls and shows pushes until [`Self::stop`]. Blocks the calling thread
-    /// (not a runtime thread).
+    /// Streams and shows pushes until [`Self::stop`]. Blocks the calling
+    /// thread (not a runtime thread).
     pub fn run(&self) {
         let _ = self.stop.send(false);
         tracing::info!(
@@ -180,8 +196,8 @@ impl PushAgent {
         tracing::info!("push agent: stopped");
     }
 
-    /// Makes `run` return promptly, aborting an in-flight long poll.
-    /// Thread-safe.
+    /// Makes `run` return promptly, aborting an open SSE stream or backoff
+    /// sleep. Thread-safe.
     pub fn stop(&self) {
         let _ = self.stop.send(true);
     }
@@ -215,12 +231,10 @@ struct PushItem {
     created_at: String,
 }
 
-#[derive(Deserialize, Debug)]
-struct PullResponse {
+#[derive(Deserialize, Debug, Default)]
+struct RevokedPayload {
     #[serde(default)]
-    items: Vec<PushItem>,
-    #[serde(default)]
-    cursor: u64,
+    code: String,
 }
 
 fn to_push_message(item: &PushItem, api_base: &str) -> PushMessage {
@@ -284,7 +298,142 @@ pub(crate) fn now_secs() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Cursor
+// SSE streaming parser (WHATWG line & event framing, bounded buffer)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+enum SseFrame {
+    /// Comment `: connected` sent on stream open.
+    Connected,
+    /// Any other `:` comment frame (e.g. `: ping`).
+    Comment,
+    /// Complete event frame terminated by a blank line.
+    Event { event: String, data: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SseParseError {
+    FrameTooLarge,
+}
+
+struct SseParser {
+    max_bytes: usize,
+    first_line: bool,
+    pending_cr: bool,
+    line: Vec<u8>,
+    event_type: String,
+    data: String,
+    has_data: bool,
+}
+
+impl SseParser {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            first_line: true,
+            pending_cr: false,
+            line: Vec::new(),
+            event_type: String::new(),
+            data: String::new(),
+            has_data: false,
+        }
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.line
+            .len()
+            .saturating_add(self.event_type.len())
+            .saturating_add(self.data.len())
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, SseParseError> {
+        let mut frames = Vec::new();
+        for &byte in chunk {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            match byte {
+                b'\r' => {
+                    self.finish_line(&mut frames)?;
+                    self.pending_cr = true;
+                }
+                b'\n' => {
+                    self.finish_line(&mut frames)?;
+                }
+                _ => {
+                    self.line.push(byte);
+                    if self.buffered_bytes() > self.max_bytes {
+                        return Err(SseParseError::FrameTooLarge);
+                    }
+                }
+            }
+        }
+        Ok(frames)
+    }
+
+    fn finish_line(&mut self, frames: &mut Vec<SseFrame>) -> Result<(), SseParseError> {
+        let raw = std::mem::take(&mut self.line);
+        let mut slice = raw.as_slice();
+        if self.first_line {
+            self.first_line = false;
+            if let Some(stripped) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                slice = stripped;
+            }
+        }
+        let line = String::from_utf8_lossy(slice);
+        if line.is_empty() {
+            let event_type = std::mem::take(&mut self.event_type);
+            let mut data = std::mem::take(&mut self.data);
+            let has_data = std::mem::replace(&mut self.has_data, false);
+            if has_data {
+                if data.ends_with('\n') {
+                    data.pop();
+                }
+                let event = if event_type.is_empty() {
+                    "message".to_string()
+                } else {
+                    event_type
+                };
+                frames.push(SseFrame::Event { event, data });
+            }
+            return Ok(());
+        }
+        if let Some(comment) = line.strip_prefix(':') {
+            if comment.trim() == "connected" {
+                frames.push(SseFrame::Connected);
+            } else {
+                frames.push(SseFrame::Comment);
+            }
+            return Ok(());
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, rest)) => (field, rest.strip_prefix(' ').unwrap_or(rest)),
+            None => (line.as_ref(), ""),
+        };
+        match field {
+            "event" => {
+                self.event_type.clear();
+                self.event_type.push_str(value);
+            }
+            "data" => {
+                self.data.push_str(value);
+                self.data.push('\n');
+                self.has_data = true;
+            }
+            _ => {}
+        }
+        if self.buffered_bytes() > self.max_bytes {
+            return Err(SseParseError::FrameTooLarge);
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cursor & backoff helpers
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -310,6 +459,27 @@ fn safe_cursor(open: impl IntoIterator<Item = u64>, acked_max: u64, start: u64) 
     }
 }
 
+/// Scales `base` by `permille / 1000` (e.g. `800..=1200` for ±20% jitter),
+/// clamped to `max`.
+fn apply_jitter(base: Duration, max: Duration, permille: u64) -> Duration {
+    let millis = (base.as_millis() as u64)
+        .saturating_mul(permille)
+        .saturating_div(1_000)
+        .max(1);
+    Duration::from_millis(millis).min(max.max(base))
+}
+
+fn random_jitter_permille() -> u64 {
+    let bits = uuid::Uuid::new_v4().as_u128() as u64;
+    800 + (bits % 401)
+}
+
+fn is_event_stream(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(|raw| raw.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
 // ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
@@ -323,11 +493,13 @@ struct Pending {
 /// In-memory state for one agent file (device + token).
 struct Session {
     file: AgentFile,
-    /// Where the next pull starts: past everything received.
-    cursor: u64,
     /// Cursor loaded at start (persisted value).
     start_cursor: u64,
     acked_max: u64,
+    /// Acknowledged ids above `resume_cursor()` while a lower pending or
+    /// unacknowledged message holds the cursor back, preventing duplicate OS
+    /// notifications across reconnects.
+    acked_above_safe: BTreeSet<u64>,
     /// Shown, not yet acknowledged.
     unacked: BTreeSet<u64>,
     /// Not shown yet.
@@ -336,10 +508,41 @@ struct Session {
     revoked: bool,
 }
 
-enum PullError {
+impl Session {
+    fn resume_cursor(&self) -> u64 {
+        let open = self
+            .pending
+            .iter()
+            .map(|pending| pending.message.id)
+            .chain(self.unacked.iter().copied());
+        safe_cursor(open, self.acked_max, self.start_cursor)
+    }
+
+    fn already_handled(&self, id: u64) -> bool {
+        id <= self.resume_cursor()
+            || self.acked_above_safe.contains(&id)
+            || self.unacked.contains(&id)
+            || self.pending.iter().any(|pending| pending.message.id == id)
+    }
+
+    fn prune_acked_above_safe(&mut self) {
+        let safe = self.resume_cursor();
+        self.acked_above_safe.retain(|&id| id > safe);
+    }
+}
+
+enum StreamOutcome {
+    Stopped,
+    FileChanged,
+    Revoked,
+}
+
+enum StreamError {
     Unauthorized,
     RateLimited,
     Unprocessable,
+    IdleTimeout,
+    FrameTooLarge,
     Other(String),
 }
 
@@ -351,7 +554,11 @@ struct Engine {
     http: reqwest::Client,
     state: Option<PushAgentState>,
     session: Option<Session>,
-    backoff: Duration,
+    backoff_step: usize,
+    backoff_steps: Vec<Duration>,
+    idle_timeout: Duration,
+    stable_after: Duration,
+    max_frame_bytes: usize,
 }
 
 impl Engine {
@@ -363,7 +570,7 @@ impl Engine {
     ) -> Self {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .unwrap_or_default();
         Self {
@@ -374,7 +581,11 @@ impl Engine {
             http,
             state: None,
             session: None,
-            backoff: BACKOFF_MIN,
+            backoff_step: 0,
+            backoff_steps: BACKOFF_STEPS.to_vec(),
+            idle_timeout: STREAM_IDLE_TIMEOUT,
+            stable_after: STREAM_STABLE_AFTER,
+            max_frame_bytes: MAX_SSE_FRAME_BYTES,
         }
     }
 
@@ -437,15 +648,15 @@ impl Engine {
             tracing::info!("push agent: device {} (cursor {start})", file.device_id);
             self.session = Some(Session {
                 file,
-                cursor: start,
                 start_cursor: start,
                 acked_max: 0,
+                acked_above_safe: BTreeSet::new(),
                 unacked: BTreeSet::new(),
                 pending: Vec::new(),
                 next_retry: tokio::time::Instant::now() + PENDING_RETRY,
                 revoked: false,
             });
-            self.backoff = BACKOFF_MIN;
+            self.backoff_step = 0;
         }
         if self.session.as_ref().is_some_and(|session| session.revoked) {
             self.set_state(PushAgentState::Revoked);
@@ -455,29 +666,17 @@ impl Engine {
 
         self.retry_due().await;
         self.flush_acks().await;
-
-        let mut stop = self.stop.clone();
-        let retry = self.retry.clone();
-        let pulled = tokio::select! {
-            result = self.pull() => Some(result),
-            _ = stop.wait_for(|stopped| *stopped) => return true,
-            _ = retry.notified() => None,
-        };
-        let Some(pulled) = pulled else {
-            // retry_pending(): abandon this poll and retry now.
-            self.force_retry();
+        if self.session.as_ref().is_some_and(|session| session.revoked) {
+            self.set_state(PushAgentState::Revoked);
             return false;
-        };
-        match pulled {
-            Ok(response) => {
-                self.backoff = BACKOFF_MIN;
-                self.deliver(response).await;
-                self.flush_acks().await;
-                false
-            }
-            Err(PullError::Unauthorized) => {
+        }
+
+        match self.stream_once().await {
+            Ok(StreamOutcome::Stopped) => true,
+            Ok(StreamOutcome::FileChanged) => false,
+            Ok(StreamOutcome::Revoked) | Err(StreamError::Unauthorized) => {
                 tracing::info!(
-                    "push agent: push token rejected (401/403); waiting for re-registration"
+                    "push agent: push token rejected or revoked; waiting for re-registration"
                 );
                 if let Some(session) = self.session.as_mut() {
                     session.revoked = true;
@@ -485,17 +684,30 @@ impl Engine {
                 self.set_state(PushAgentState::Revoked);
                 false
             }
-            Err(PullError::RateLimited) => {
+            Err(StreamError::RateLimited) => {
                 tracing::info!("push agent: rate limited (429)");
                 self.wait(RATE_LIMITED_WAIT).await
             }
-            Err(PullError::Unprocessable) => {
-                tracing::error!("push agent: pull rejected as invalid (422) - a client bug");
+            Err(StreamError::Unprocessable) => {
+                tracing::error!("push agent: stream rejected as invalid (422) - a client bug");
                 let backoff = self.next_backoff();
                 self.wait(backoff).await
             }
-            Err(PullError::Other(detail)) => {
-                tracing::info!("push agent: pull failed: {detail}");
+            Err(StreamError::IdleTimeout) => {
+                tracing::info!("push agent: stream idle timeout; reconnecting");
+                let backoff = self.next_backoff();
+                self.wait(backoff).await
+            }
+            Err(StreamError::FrameTooLarge) => {
+                tracing::warn!(
+                    max_bytes = self.max_frame_bytes,
+                    "push agent: SSE frame exceeded size cap; reconnecting"
+                );
+                let backoff = self.next_backoff();
+                self.wait(backoff).await
+            }
+            Err(StreamError::Other(detail)) => {
+                tracing::info!("push agent: stream ended: {detail}");
                 let backoff = self.next_backoff();
                 self.wait(backoff).await
             }
@@ -503,40 +715,239 @@ impl Engine {
     }
 
     fn next_backoff(&mut self) -> Duration {
-        let current = self.backoff;
-        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
-        current
+        let last = self.backoff_steps.len().saturating_sub(1);
+        let index = self.backoff_step.min(last);
+        let base = self
+            .backoff_steps
+            .get(index)
+            .copied()
+            .unwrap_or(Duration::from_secs(1));
+        let max = self
+            .backoff_steps
+            .last()
+            .copied()
+            .unwrap_or(Duration::from_secs(60));
+        self.backoff_step = (self.backoff_step + 1).min(last);
+        apply_jitter(base, max, random_jitter_permille())
     }
 
-    fn endpoint(&self, path: &str) -> Result<reqwest::Url, PullError> {
-        let session = self.session.as_ref().ok_or(PullError::Unauthorized)?;
+    fn endpoint(&self, path: &str) -> Result<reqwest::Url, StreamError> {
+        let session = self.session.as_ref().ok_or(StreamError::Unauthorized)?;
         crate::api::client_api(&session.file.api_base)
             .endpoint(path)
-            .map_err(|_| PullError::Other("api base unusable".to_string()))
+            .map_err(|_| StreamError::Other("api base unusable".to_string()))
     }
 
-    async fn pull(&self) -> Result<PullResponse, PullError> {
-        let session = self.session.as_ref().ok_or(PullError::Unauthorized)?;
-        let mut url = self.endpoint(PATH_PUSH_PULL)?;
+    async fn stream_once(&mut self) -> Result<StreamOutcome, StreamError> {
+        let (cursor, token, expected_file) = {
+            let session = self.session.as_ref().ok_or(StreamError::Unauthorized)?;
+            (
+                session.resume_cursor(),
+                session.file.push_token.clone(),
+                session.file.clone(),
+            )
+        };
+        let mut url = self.endpoint(PATH_PUSH_STREAM)?;
         url.query_pairs_mut()
-            .append_pair("after", &session.cursor.to_string())
-            .append_pair("wait", &PULL_WAIT_SECS.to_string());
-        let response = self
+            .append_pair("after", &cursor.to_string());
+
+        let mut request = self
             .http
             .get(url)
-            .header("X-Push-Token", &session.file.push_token)
-            .send()
-            .await
-            .map_err(|error| PullError::Other(error.without_url().to_string()))?;
+            .header("X-Push-Token", token)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .header(reqwest::header::CACHE_CONTROL, "no-store");
+        if cursor > 0 {
+            request = request.header("Last-Event-ID", cursor.to_string());
+        }
+
+        let mut stop = self.stop.clone();
+        let opened = tokio::select! {
+            result = tokio::time::timeout(CONNECT_TIMEOUT, request.send()) => result,
+            _ = stop.wait_for(|stopped| *stopped) => return Ok(StreamOutcome::Stopped),
+        };
+        let response = match opened {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => return Err(StreamError::Other(error.without_url().to_string())),
+            Err(_) => return Err(StreamError::Other("connect timeout".to_string())),
+        };
+
         match response.status().as_u16() {
-            200 => response
-                .json::<PullResponse>()
-                .await
-                .map_err(|error| PullError::Other(format!("decode pull: {error}"))),
-            401 | 403 => Err(PullError::Unauthorized),
-            429 => Err(PullError::RateLimited),
-            422 => Err(PullError::Unprocessable),
-            status => Err(PullError::Other(format!("HTTP {status}"))),
+            200 => {}
+            401 | 403 => return Err(StreamError::Unauthorized),
+            429 => return Err(StreamError::RateLimited),
+            422 => return Err(StreamError::Unprocessable),
+            status => return Err(StreamError::Other(format!("HTTP {status}"))),
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
+        if !is_event_stream(content_type) {
+            return Err(StreamError::Other(format!(
+                "unexpected content-type: {}",
+                content_type.unwrap_or("missing")
+            )));
+        }
+
+        self.consume_stream(response, &expected_file).await
+    }
+
+    async fn consume_stream(
+        &mut self,
+        mut response: reqwest::Response,
+        expected_file: &AgentFile,
+    ) -> Result<StreamOutcome, StreamError> {
+        let mut parser = SseParser::new(self.max_frame_bytes);
+        let mut idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
+        let mut file_check = tokio::time::Instant::now() + IDLE_RECHECK;
+        let mut saw_connected = false;
+        let mut connected_at: Option<tokio::time::Instant> = None;
+        let retry = self.retry.clone();
+
+        loop {
+            let mut stop = self.stop.clone();
+            let pending_deadline = self
+                .session
+                .as_ref()
+                .filter(|session| !session.pending.is_empty())
+                .map(|session| session.next_retry);
+
+            enum Wake {
+                Bytes(Result<Option<Vec<u8>>, reqwest::Error>),
+                Idle,
+                Stop,
+                RetryNow,
+                PendingDue,
+                FileCheck,
+            }
+
+            let wake = tokio::select! {
+                chunk = response.chunk() => Wake::Bytes(chunk.map(|opt| opt.map(|b| b.to_vec()))),
+                _ = tokio::time::sleep_until(idle_deadline) => Wake::Idle,
+                _ = stop.wait_for(|stopped| *stopped) => Wake::Stop,
+                _ = retry.notified() => Wake::RetryNow,
+                _ = async {
+                    match pending_deadline {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => Wake::PendingDue,
+                _ = tokio::time::sleep_until(file_check) => Wake::FileCheck,
+            };
+
+            match wake {
+                Wake::Stop => return Ok(StreamOutcome::Stopped),
+                Wake::Idle => {
+                    if saw_connected
+                        && connected_at.is_some_and(|since| since.elapsed() >= self.stable_after)
+                    {
+                        self.backoff_step = 0;
+                    }
+                    return Err(StreamError::IdleTimeout);
+                }
+                Wake::RetryNow => {
+                    self.force_retry();
+                    self.retry_due().await;
+                    self.flush_acks().await;
+                    if self.session.as_ref().is_some_and(|session| session.revoked) {
+                        return Ok(StreamOutcome::Revoked);
+                    }
+                }
+                Wake::PendingDue => {
+                    self.retry_due().await;
+                    self.flush_acks().await;
+                    if self.session.as_ref().is_some_and(|session| session.revoked) {
+                        return Ok(StreamOutcome::Revoked);
+                    }
+                }
+                Wake::FileCheck => {
+                    let data_dir = self.data_dir.to_string_lossy().into_owned();
+                    if read_agent_file(&data_dir).as_ref() != Some(expected_file) {
+                        return Ok(StreamOutcome::FileChanged);
+                    }
+                    file_check = tokio::time::Instant::now() + IDLE_RECHECK;
+                }
+                Wake::Bytes(Ok(Some(bytes))) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                    let frames = parser
+                        .feed(&bytes)
+                        .map_err(|SseParseError::FrameTooLarge| StreamError::FrameTooLarge)?;
+                    for frame in frames {
+                        match frame {
+                            SseFrame::Connected => {
+                                saw_connected = true;
+                                connected_at.get_or_insert_with(tokio::time::Instant::now);
+                            }
+                            SseFrame::Comment => {
+                                if saw_connected {
+                                    self.backoff_step = 0;
+                                }
+                            }
+                            SseFrame::Event { event, data } => match event.as_str() {
+                                "push" => {
+                                    if saw_connected {
+                                        self.backoff_step = 0;
+                                    }
+                                    match serde_json::from_str::<PushItem>(&data) {
+                                        Ok(item) => {
+                                            self.deliver_item(item).await;
+                                            self.flush_acks().await;
+                                            if self
+                                                .session
+                                                .as_ref()
+                                                .is_some_and(|session| session.revoked)
+                                            {
+                                                return Ok(StreamOutcome::Revoked);
+                                            }
+                                        }
+                                        Err(error) => {
+                                            tracing::warn!(
+                                                "push agent: malformed push event payload: {error}"
+                                            );
+                                        }
+                                    }
+                                }
+                                "revoked" => {
+                                    let code = serde_json::from_str::<RevokedPayload>(&data)
+                                        .map(|payload| payload.code)
+                                        .unwrap_or_default();
+                                    tracing::info!(
+                                        code = %code,
+                                        "push agent: stream revoked by server"
+                                    );
+                                    return Ok(StreamOutcome::Revoked);
+                                }
+                                _ => {}
+                            },
+                        }
+                    }
+                    if saw_connected
+                        && connected_at.is_some_and(|since| since.elapsed() >= self.stable_after)
+                    {
+                        self.backoff_step = 0;
+                    }
+                }
+                Wake::Bytes(Ok(None)) => {
+                    if saw_connected
+                        && connected_at.is_some_and(|since| since.elapsed() >= self.stable_after)
+                    {
+                        self.backoff_step = 0;
+                    }
+                    return Err(StreamError::Other("EOF".to_string()));
+                }
+                Wake::Bytes(Err(error)) => {
+                    if saw_connected
+                        && connected_at.is_some_and(|since| since.elapsed() >= self.stable_after)
+                    {
+                        self.backoff_step = 0;
+                    }
+                    return Err(StreamError::Other(error.without_url().to_string()));
+                }
+            }
         }
     }
 
@@ -558,40 +969,33 @@ impl Engine {
         .unwrap_or(false)
     }
 
-    async fn deliver(&mut self, response: PullResponse) {
-        let api_base = match self.session.as_ref() {
-            Some(session) => session.file.api_base.clone(),
+    async fn deliver_item(&mut self, item: PushItem) {
+        let (api_base, already) = match self.session.as_ref() {
+            Some(session) => (
+                session.file.api_base.clone(),
+                session.already_handled(item.id),
+            ),
             None => return,
         };
-        for item in response.items {
-            let message = to_push_message(&item, &api_base);
-            let already = self.session.as_ref().is_some_and(|session| {
-                session.unacked.contains(&item.id)
-                    || session.pending.iter().any(|p| p.message.id == item.id)
-            });
-            if already {
-                continue;
-            }
-            let shown = self.offer(message.clone()).await;
-            let Some(session) = self.session.as_mut() else {
-                return;
-            };
-            session.cursor = session.cursor.max(item.id);
-            if shown {
-                session.unacked.insert(item.id);
-            } else {
-                tracing::info!("push agent: message {} not shown now; pending", item.id);
-                let expires_at = parse_rfc3339(&item.created_at)
-                    .unwrap_or_else(now_secs)
-                    .saturating_add(PENDING_TTL_SECS);
-                session.pending.push(Pending {
-                    message,
-                    expires_at,
-                });
-            }
+        if already {
+            return;
         }
-        if let Some(session) = self.session.as_mut() {
-            session.cursor = session.cursor.max(response.cursor);
+        let message = to_push_message(&item, &api_base);
+        let shown = self.offer(message.clone()).await;
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if shown {
+            session.unacked.insert(item.id);
+        } else {
+            tracing::info!("push agent: message {} not shown now; pending", item.id);
+            let expires_at = parse_rfc3339(&item.created_at)
+                .unwrap_or_else(now_secs)
+                .saturating_add(PENDING_TTL_SECS);
+            session.pending.push(Pending {
+                message,
+                expires_at,
+            });
         }
     }
 
@@ -627,6 +1031,7 @@ impl Engine {
         if let Some(session) = self.session.as_mut() {
             session.unacked.extend(shown_ids);
             session.pending = still;
+            session.prune_acked_above_safe();
         }
         // Dropped messages no longer hold the cursor back.
         self.persist_cursor().await;
@@ -654,6 +1059,7 @@ impl Engine {
             let sent = self
                 .http
                 .post(url)
+                .timeout(ACK_TIMEOUT)
                 .header("X-Push-Token", token)
                 .json(&serde_json::json!({ "ids": ids }))
                 .send()
@@ -664,8 +1070,10 @@ impl Engine {
                     if let Some(session) = self.session.as_mut() {
                         for id in &ids {
                             session.unacked.remove(id);
+                            session.acked_above_safe.insert(*id);
                         }
                         session.acked_max = ids.iter().copied().fold(session.acked_max, u64::max);
+                        session.prune_acked_above_safe();
                     }
                     self.persist_cursor().await;
                 }
@@ -694,12 +1102,7 @@ impl Engine {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let open = session
-            .pending
-            .iter()
-            .map(|pending| pending.message.id)
-            .chain(session.unacked.iter().copied());
-        let cursor = safe_cursor(open, session.acked_max, session.start_cursor);
+        let cursor = session.resume_cursor();
         let file = CursorFile {
             device_id: session.file.device_id,
             cursor,
@@ -730,8 +1133,9 @@ async fn heartbeat(path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_backend::{serve, temp_dir, wait_until, Backend, PUSH_TOKEN};
+    use crate::test_backend::{serve, temp_dir, wait_until, Backend, StreamAction, PUSH_TOKEN};
     use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -819,14 +1223,63 @@ mod tests {
         }
     }
 
+    struct CustomRunning {
+        stop_tx: watch::Sender<bool>,
+        retry: Arc<Notify>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl CustomRunning {
+        fn stop(mut self) -> Duration {
+            let started = Instant::now();
+            let _ = self.stop_tx.send(true);
+            self.thread.take().unwrap().join().unwrap();
+            started.elapsed()
+        }
+    }
+
+    fn start_custom(
+        dir: &str,
+        recorder: Arc<Recorder>,
+        idle_timeout: Duration,
+        stable_after: Duration,
+        backoff_steps: Vec<Duration>,
+        max_frame_bytes: usize,
+    ) -> CustomRunning {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let retry = Arc::new(Notify::new());
+        let retry_handle = retry.clone();
+        let data_dir = dir.to_string();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut engine = Engine::new(&data_dir, recorder, stop_rx, retry_handle);
+            engine.idle_timeout = idle_timeout;
+            engine.stable_after = stable_after;
+            engine.backoff_steps = backoff_steps;
+            engine.max_frame_bytes = max_frame_bytes;
+            rt.block_on(engine.run());
+        });
+        CustomRunning {
+            stop_tx,
+            retry,
+            thread: Some(thread),
+        }
+    }
+
     fn acked(backend: &Backend) -> Vec<u64> {
         let mut ids = backend.acked.lock().unwrap().clone();
         ids.sort_unstable();
+        ids.dedup();
         ids
     }
 
     #[test]
-    fn pulled_messages_are_shown_and_acked() {
+    fn streamed_messages_replay_and_live_deliver_with_ack() {
+        assert_eq!(STREAM_IDLE_TIMEOUT, Duration::from_secs(100));
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(15));
         let backend = Backend::new();
         backend.add_push(1, "2099-01-01T00:00:00Z");
         backend.add_push(2, "2099-01-01T00:00:00Z");
@@ -839,6 +1292,20 @@ mod tests {
         wait_until(|| acked(&backend) == vec![1, 2]);
         assert_eq!(recorder.shown_ids(), vec![1, 2]);
         wait_until(|| cursor(&dir) == Some(2));
+
+        // While the same SSE stream stays open, a newly queued push is pushed
+        // in real time without opening a second stream.
+        backend.add_push(3, "2099-01-01T00:00:00Z");
+        wait_until(|| acked(&backend) == vec![1, 2, 3]);
+        assert_eq!(recorder.shown_ids(), vec![1, 2, 3]);
+        wait_until(|| cursor(&dir) == Some(3));
+        assert_eq!(backend.requests_matching("/push/stream?after=").len(), 1);
+        assert!(backend.requests_matching("/push/pull").is_empty());
+
+        let heads = backend.push_stream_heads.lock().unwrap().clone();
+        assert!(heads[0].contains("accept: text/event-stream"));
+        assert!(heads[0].contains(&format!("x-push-token: {PUSH_TOKEN}")));
+
         let message = recorder.shown.lock().unwrap()[0].clone();
         assert_eq!(message.category, MessageCategory::Billing);
         assert_eq!(message.severity, MessageSeverity::Critical);
@@ -848,14 +1315,221 @@ mod tests {
         );
         assert_eq!(recorder.last_state(), Some(PushAgentState::Running));
         assert!(Path::new(&dir).join(HEARTBEAT_FILE).exists());
-        let pulls = backend.requests_matching("/push/pull?after=");
-        assert!(pulls.iter().all(|line| line.contains("wait=25")));
         running.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn unshown_messages_stay_pending_and_hold_the_cursor() {
+    fn multiline_sse_data_and_split_crlf_chunks_parse_cleanly() {
+        let mut parser = SseParser::new(MAX_SSE_FRAME_BYTES);
+        let payload = concat!(
+            "\u{feff}: connected\r\n\r\n",
+            ": ping\n\n",
+            "event: push\r\n",
+            "id: 12\r\n",
+            "data: {\r\n",
+            "data:   \"id\": 12,\r\n",
+            "data:   \"title\": \"line1\\nline2\"\r\n",
+            "data: }\r\n\r\n"
+        );
+        // Feed 1 byte at a time so every \r\n is split across chunk boundaries.
+        let mut frames = Vec::new();
+        for byte in payload.as_bytes() {
+            frames.extend(parser.feed(std::slice::from_ref(byte)).unwrap());
+        }
+        assert_eq!(
+            frames,
+            vec![
+                SseFrame::Connected,
+                SseFrame::Comment,
+                SseFrame::Event {
+                    event: "push".into(),
+                    data: "{\n  \"id\": 12,\n  \"title\": \"line1\\nline2\"\n}".into(),
+                }
+            ]
+        );
+
+        // End-to-end multiline push over the mock backend.
+        let backend = Backend::new();
+        backend.push_stream_multiline.store(true, Ordering::SeqCst);
+        backend.add_push(12, "2099-01-01T00:00:00Z");
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-agent-multiline");
+        write_file(&dir, &base, PUSH_TOKEN);
+        let recorder = Arc::new(Recorder::default());
+        let running = start(&dir, recorder.clone());
+        wait_until(|| acked(&backend) == vec![12]);
+        assert_eq!(recorder.shown_ids(), vec![12]);
+        running.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ping_comments_refresh_idle_deadline_and_silence_reconnects_with_cursor() {
+        let backend = Backend::new();
+        *backend.push_stream_ping.lock().unwrap() = Some(Duration::from_millis(35));
+        backend.add_push(1, "2099-01-01T00:00:00Z");
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-agent-ping");
+        write_file(&dir, &base, PUSH_TOKEN);
+        let recorder = Arc::new(Recorder::default());
+        let running = start_custom(
+            &dir,
+            recorder.clone(),
+            Duration::from_millis(120),
+            Duration::from_millis(60),
+            vec![
+                Duration::from_millis(30),
+                Duration::from_millis(80),
+                Duration::from_millis(200),
+            ],
+            MAX_SSE_FRAME_BYTES,
+        );
+
+        wait_until(|| acked(&backend) == vec![1] && cursor(&dir) == Some(1));
+        // Hold past > 2x idle_timeout while `: ping` arrives every 35 ms:
+        // the single stream stays open without reconnecting.
+        std::thread::sleep(Duration::from_millis(280));
+        assert_eq!(
+            backend.requests_matching("/push/stream").len(),
+            1,
+            ": ping heartbeats kept the single stream alive past idle_timeout"
+        );
+
+        // Silence heartbeats: the stream hits idle_timeout and reconnects
+        // carrying both ?after=1 and Last-Event-ID: 1.
+        *backend.push_stream_ping.lock().unwrap() = None;
+        wait_until(|| !backend.requests_matching("/push/stream?after=1").is_empty());
+        let heads = backend.push_stream_heads.lock().unwrap().clone();
+        let reconnect_head = heads.last().unwrap();
+        assert!(reconnect_head.contains("last-event-id: 1"));
+
+        backend.add_push(2, "2099-01-01T00:00:00Z");
+        wait_until(|| acked(&backend) == vec![1, 2] && cursor(&dir) == Some(2));
+        running.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exponential_backoff_escalates_on_failures_and_resets_after_stable_stream() {
+        let backend = Backend::new();
+        {
+            let mut statuses = backend.push_stream_statuses.lock().unwrap();
+            statuses.push_back("502 Bad Gateway");
+            statuses.push_back("502 Bad Gateway");
+            statuses.push_back("502 Bad Gateway");
+        }
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-agent-backoff");
+        write_file(&dir, &base, PUSH_TOKEN);
+        let recorder = Arc::new(Recorder::default());
+        let started = Instant::now();
+        let running = start_custom(
+            &dir,
+            recorder.clone(),
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            vec![
+                Duration::from_millis(40),
+                Duration::from_millis(100),
+                Duration::from_millis(220),
+            ],
+            MAX_SSE_FRAME_BYTES,
+        );
+
+        // 4th attempt opens the stream after 3 backoffs (~40 + 100 + 220 ms ±20%).
+        wait_until(|| backend.requests_matching("/push/stream").len() >= 4);
+        assert!(
+            started.elapsed() >= Duration::from_millis(260),
+            "backoff waited across consecutive 502 failures"
+        );
+
+        // Let the 4th stream stay healthy past `stable_after` (50 ms), then
+        // drop it: backoff was reset to the first step (~40 ms).
+        std::thread::sleep(Duration::from_millis(80));
+        let drop_at = Instant::now();
+        backend
+            .push_stream_actions
+            .lock()
+            .unwrap()
+            .push_back(StreamAction::Close);
+        wait_until(|| backend.requests_matching("/push/stream").len() >= 5);
+        assert!(
+            drop_at.elapsed() < Duration::from_millis(180),
+            "backoff reset after stable connected stream"
+        );
+
+        running.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_sse_frame_aborts_without_oom_and_reconnects() {
+        let backend = Backend::new();
+        // Queue a single line exceeding the 4 KiB custom cap without newline.
+        backend
+            .push_stream_actions
+            .lock()
+            .unwrap()
+            .push_back(StreamAction::Raw(vec![b'x'; 8 * 1024]));
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-agent-oversize");
+        write_file(&dir, &base, PUSH_TOKEN);
+        let recorder = Arc::new(Recorder::default());
+        let running = start_custom(
+            &dir,
+            recorder.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            vec![Duration::from_millis(30)],
+            4 * 1024,
+        );
+
+        wait_until(|| backend.requests_matching("/push/stream").len() >= 2);
+        backend.add_push(9, "2099-01-01T00:00:00Z");
+        wait_until(|| acked(&backend) == vec![9]);
+        assert_eq!(recorder.shown_ids(), vec![9]);
+        running.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mid_stream_revoked_event_enters_revoked_and_stops_reconnecting() {
+        let backend = Backend::new();
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-agent-revoked-sse");
+        write_file(&dir, &base, PUSH_TOKEN);
+        let recorder = Arc::new(Recorder::default());
+        let running = start(&dir, recorder.clone());
+
+        wait_until(|| !backend.requests_matching("/push/stream").is_empty());
+        backend
+            .push_stream_actions
+            .lock()
+            .unwrap()
+            .push_back(StreamAction::Revoked("PUSH_TOKEN_INVALID"));
+
+        wait_until(|| recorder.last_state() == Some(PushAgentState::Revoked));
+        let count = backend.requests_matching("/push/stream").len();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            backend.requests_matching("/push/stream").len(),
+            count,
+            "no reconnect after event: revoked"
+        );
+
+        // Re-registration with a rotated token resumes streaming.
+        *backend.push_token.lock().unwrap() = "ppd_rotated".to_string();
+        backend.add_push(15, "2099-01-01T00:00:00Z");
+        write_file(&dir, &base, "ppd_rotated");
+        wait_until(|| recorder.shown_ids() == vec![15]);
+        assert_eq!(recorder.last_state(), Some(PushAgentState::Running));
+        running.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unshown_messages_stay_pending_and_hold_the_cursor_across_reconnects() {
         let backend = Backend::new();
         backend.add_push(1, "2099-01-01T00:00:00Z");
         backend.add_push(2, "2099-01-01T00:00:00Z");
@@ -864,20 +1538,38 @@ mod tests {
         write_file(&dir, &base, PUSH_TOKEN);
         let recorder = Arc::new(Recorder::default());
         recorder.refuse.lock().unwrap().insert(1);
-        let running = start(&dir, recorder.clone());
+        let running = start_custom(
+            &dir,
+            recorder.clone(),
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            vec![Duration::from_millis(30)],
+            MAX_SSE_FRAME_BYTES,
+        );
 
         wait_until(|| acked(&backend) == vec![2]);
-        // 1 is pending: the persisted cursor stays below it.
+        // 1 is pending: the persisted cursor stays at 0.
         wait_until(|| cursor(&dir) == Some(0));
-        std::thread::sleep(Duration::from_millis(100));
         assert_eq!(recorder.shown_ids(), vec![2]);
 
-        // The OS can show it now: retried (and acked) on request.
+        // Force a reconnect while 1 is still pending: reconnects with after=0,
+        // does not re-show 2, and delivers 3 once queued.
+        backend
+            .push_stream_actions
+            .lock()
+            .unwrap()
+            .push_back(StreamAction::Close);
+        wait_until(|| backend.requests_matching("/push/stream?after=0").len() >= 2);
+        backend.add_push(3, "2099-01-01T00:00:00Z");
+        wait_until(|| acked(&backend) == vec![2, 3]);
+        assert_eq!(recorder.shown_ids(), vec![2, 3]);
+
+        // The OS can show 1 now: retried in place and acked, advancing cursor to 3.
         recorder.refuse.lock().unwrap().clear();
-        running.agent.retry_pending();
-        wait_until(|| acked(&backend) == vec![1, 2]);
-        wait_until(|| cursor(&dir) == Some(2));
-        assert_eq!(recorder.shown_ids(), vec![2, 1]);
+        running.retry.notify_one();
+        wait_until(|| acked(&backend) == vec![1, 2, 3]);
+        wait_until(|| cursor(&dir) == Some(3));
+        assert_eq!(recorder.shown_ids(), vec![2, 3, 1]);
         running.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -918,7 +1610,7 @@ mod tests {
         );
         assert_eq!(crate::push_shown::find(Path::new(&dir), 1), None);
 
-        // Shown on retry: recorded then.
+        // Shown on retry while stream remains open: recorded then.
         recorder.refuse.lock().unwrap().clear();
         running.agent.retry_pending();
         wait_until(|| acked(&backend) == vec![1, 2]);
@@ -953,7 +1645,7 @@ mod tests {
         let running = start(&dir, second.clone());
         wait_until(|| second.shown_ids() == vec![1]);
         wait_until(|| acked(&backend) == vec![1, 2]);
-        assert!(backend.requests_matching("/push/pull?after=0&").len() >= 2);
+        assert!(backend.requests_matching("/push/stream?after=0").len() >= 2);
         running.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -978,12 +1670,12 @@ mod tests {
         let running = start(&dir, recorder.clone());
 
         wait_until(|| recorder.last_state() == Some(PushAgentState::Revoked));
-        let pulls = backend.requests_matching("/push/pull").len();
+        let streams = backend.requests_matching("/push/stream").len();
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
-            backend.requests_matching("/push/pull").len(),
-            pulls,
-            "no pulls while revoked"
+            backend.requests_matching("/push/stream").len(),
+            streams,
+            "no stream attempts while revoked"
         );
 
         // The main app registered again and rewrote the file.
@@ -1016,17 +1708,35 @@ mod tests {
     }
 
     #[test]
-    fn stop_interrupts_a_long_poll() {
+    fn stop_interrupts_an_open_stream_and_backoff_promptly() {
         let backend = Backend::new();
         let base = serve(backend.clone());
         let dir = temp_dir("ppvpn-agent-test");
         write_file(&dir, &base, PUSH_TOKEN);
         let recorder = Arc::new(Recorder::default());
         let running = start(&dir, recorder.clone());
-        wait_until(|| !backend.requests_matching("/push/pull").is_empty());
-        std::thread::sleep(Duration::from_millis(100));
-        let took = running.stop();
-        assert!(took < Duration::from_secs(1), "stop took {took:?}");
+        wait_until(|| !backend.requests_matching("/push/stream").is_empty());
+        std::thread::sleep(Duration::from_millis(50));
+        let stream_stop = running.stop();
+        assert!(
+            stream_stop < Duration::from_millis(500),
+            "stop during open stream took {stream_stop:?}"
+        );
+
+        // Also while sleeping in a 60 s rate-limit backoff.
+        backend
+            .push_stream_statuses
+            .lock()
+            .unwrap()
+            .push_back("429 Too Many Requests");
+        let running = start(&dir, Arc::new(Recorder::default()));
+        wait_until(|| backend.requests_matching("/push/stream").len() >= 2);
+        std::thread::sleep(Duration::from_millis(50));
+        let backoff_stop = running.stop();
+        assert!(
+            backoff_stop < Duration::from_millis(500),
+            "stop during backoff took {backoff_stop:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

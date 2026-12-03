@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 NODE_IP = "10.243.0.2"
 NODE_PORT = 8388
@@ -115,12 +115,21 @@ def handler(state, log):
             }
             if url.path in routes:
                 self.reply(200, routes[url.path])
-            elif url.path == "/api/v1/push/pull":
-                # Nothing to push: the long poll ends empty (at most 5 s here).
-                query = parse_qs(url.query)
-                after = int((query.get("after") or ["0"])[0] or 0)
-                time.sleep(min(int((query.get("wait") or ["0"])[0] or 0), 5))
-                self.reply(200, {"items": [], "cursor": after})
+            elif url.path == "/api/v1/push/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+                    while True:
+                        time.sleep(5)
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                except OSError:
+                    return
             else:
                 self.reply(404, {"code": "NOT_FOUND"})
 

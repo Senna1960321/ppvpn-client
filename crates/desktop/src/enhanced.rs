@@ -6,7 +6,10 @@
 //! owner, and every state transition names the generation it belongs to so a
 //! stale background task can never overwrite a newer attempt. While on,
 //! per-generation loops run: lease renewal (15 s; the service stops the core
-//! 45 s after the last renewal), the data-plane health monitor (30 s), and
+//! 45 s after the last renewal), the data-plane health monitor (30 s local
+//! core/entrance checks, with `/api/v1/health` HTTP checks backing off across
+//! consecutive healthy rounds from 30 s → 60 s → 120 s active / 240 s idle
+//! and snapping back immediately on any anomaly or network change), and
 //! the service watch, a long-lived connection over which the service reports
 //! at once that it is stopping or that the core stopped (and whose EOF means
 //! the service is gone). A failed renewal or health check, or such a watch
@@ -1374,10 +1377,24 @@ impl Inner {
         reason: Option<ClientErrorInfo>,
         retryable: bool,
     ) -> bool {
-        let applied = self.with_data(|data| {
-            data.machine
-                .transition(generation, phase, reason, retryable)
+        let (applied, stale_loops) = self.with_data(|data| {
+            let applied = data
+                .machine
+                .transition(generation, phase, reason, retryable);
+            let stale_loops = if applied
+                && phase != ConnectionPhase::On
+                && data.loops_generation == Some(generation)
+            {
+                data.loops_generation = None;
+                std::mem::take(&mut data.loops)
+            } else {
+                Vec::new()
+            };
+            (applied, stale_loops)
         });
+        for task in stale_loops {
+            task.abort();
+        }
         if applied {
             self.emit();
         }
@@ -2077,6 +2094,23 @@ impl Inner {
         first: bool,
         entrance_timeout_ms: u64,
     ) -> Result<(), ClientErrorInfo> {
+        self.run_health_step(core, expected_revision, first, entrance_timeout_ms, true)
+            .await
+            .map(|_| ())
+    }
+
+    /// Runs one periodic or initial health step. `include_control`: whether
+    /// to run the `/api/v1/health` direct + proxied HTTP transaction in
+    /// addition to the local core status and node entrance probe. Returns the
+    /// fresh TUN byte total when read by the capture check.
+    async fn run_health_step(
+        &self,
+        core: &ServiceCoreTransport<dyn ServiceApi>,
+        expected_revision: &str,
+        first: bool,
+        entrance_timeout_ms: u64,
+        include_control: bool,
+    ) -> Result<Option<u64>, ClientErrorInfo> {
         let mut steps = Steps::new("enhanced health", core.session.generation, first);
         // The capture check needs traffic counters read after this (the
         // status read below already gets the engine reading its runtime).
@@ -2122,6 +2156,9 @@ impl Inner {
         {
             return Err(health_error("HEALTH_ENTRANCE_FAILED"));
         }
+        if !include_control {
+            return Ok(None);
+        }
 
         #[cfg(test)]
         {
@@ -2132,19 +2169,20 @@ impl Inner {
                 .clone();
             if let Some(scripted) = scripted {
                 let (direct, proxied) = scripted().await;
-                return official_verdict(direct, proxied);
+                return official_verdict(direct, proxied).map(|()| None);
             }
         }
         let Some(target) = health_url(&self.config.api_base) else {
-            return Ok(());
+            return Ok(None);
         };
 
         let host = target.host_str().unwrap_or("");
         let before = capture_baseline(core, started, host).await?;
-        let direct = checked_direct_health(core, before, target.clone(), &mut steps).await?;
+        let (direct, traffic_total) =
+            checked_direct_health_with_traffic(core, before, target.clone(), &mut steps).await?;
         let proxied = self.proxied_path(&node_id, &target).await;
         steps.done("proxied-path probe");
-        official_verdict(direct, proxied)
+        official_verdict(direct, proxied).map(|()| traffic_total)
     }
 
     /// The proxied-path step: the selected node reached through the standard
@@ -2663,22 +2701,34 @@ async fn direct_health_request(target: reqwest::Url) -> Result<DirectHealth, Cli
     })
 }
 
+#[cfg(test)]
 async fn checked_direct_health(
     core: &dyn CoreTransport,
     before: CoreTraffic,
     target: reqwest::Url,
     steps: &mut Steps,
 ) -> Result<EndpointResult, ClientErrorInfo> {
+    checked_direct_health_with_traffic(core, before, target, steps)
+        .await
+        .map(|(endpoint, _)| endpoint)
+}
+
+async fn checked_direct_health_with_traffic(
+    core: &dyn CoreTransport,
+    before: CoreTraffic,
+    target: reqwest::Url,
+    steps: &mut Steps,
+) -> Result<(EndpointResult, Option<u64>), ClientErrorInfo> {
     let response = direct_health_request(target.clone()).await;
     let done = SystemTime::now();
     steps.done("direct request");
     let response = match response {
         Ok(response) => response,
-        Err(error) => return Ok(Err(error)),
+        Err(error) => return Ok((Err(error), None)),
     };
     // A 5xx exchanged real traffic and must satisfy the same capture check as
     // a 2xx. A control-plane outage cannot hide a leak or stale counters.
-    capture_verdict(
+    let total = capture_verdict_total(
         core,
         before,
         done,
@@ -2687,7 +2737,7 @@ async fn checked_direct_health(
     )
     .await?;
     steps.done("capture check");
-    Ok(Ok(response.endpoint))
+    Ok((Ok(response.endpoint), Some(total)))
 }
 
 /// Detail of the health failure when the TUN core's traffic counters were
@@ -2758,6 +2808,7 @@ async fn capture_baseline(
 
 /// The capture check's verdict: the direct request, done at `done`, must
 /// show in the TUN core's counters as read after it.
+#[cfg(test)]
 async fn capture_verdict(
     core: &dyn CoreTransport,
     before: CoreTraffic,
@@ -2765,6 +2816,18 @@ async fn capture_verdict(
     remote: Option<std::net::SocketAddr>,
     host: &str,
 ) -> Result<(), ClientErrorInfo> {
+    capture_verdict_total(core, before, done, remote, host)
+        .await
+        .map(|_| ())
+}
+
+async fn capture_verdict_total(
+    core: &dyn CoreTransport,
+    before: CoreTraffic,
+    done: SystemTime,
+    remote: Option<std::net::SocketAddr>,
+    host: &str,
+) -> Result<u64, ClientErrorInfo> {
     let mut after = fresh_traffic(core, |at| at > done)
         .await?
         .map_err(|last| traffic_stale("after", done, last, host))?;
@@ -2792,7 +2855,7 @@ async fn capture_verdict(
         );
         return Err(service_unreachable("HEALTH_CAPTURE_PATH_FAILED"));
     }
-    Ok(())
+    Ok(after.total())
 }
 
 /// No sample of the TUN core's counters read after `since` came in time:
@@ -3024,6 +3087,58 @@ async fn watch_loop(inner: Arc<Inner>, session: SessionRef) {
     }
 }
 
+/// Minimum TUN counter growth between two full `/api/v1/health` checks above
+/// which the tunnel counts as carrying active user traffic (a single direct +
+/// proxied probe pair exchanges only a few kilobytes).
+const ACTIVE_TRAFFIC_DELTA_BYTES: u64 = 64 * 1024;
+
+/// Steady-state throttle for the `/api/v1/health` HTTP transaction, counted in
+/// periodic loop ticks (`base`, 30 s in production). Local `get_status` and
+/// `probe_entrances` still run every tick; `/api/v1/health` steps from `1`
+/// tick (30 s) → `2` (60 s) → `4` (120 s active) / `8` (240 s idle), and
+/// resets immediately on any non-healthy check, network change or live update.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ControlHealthCadence {
+    healthy_checks: u32,
+    ticks_until_due: u32,
+    last_traffic_bytes: Option<u64>,
+}
+
+impl ControlHealthCadence {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn due_on_tick(&mut self) -> bool {
+        if self.ticks_until_due <= 1 {
+            self.ticks_until_due = 0;
+            true
+        } else {
+            self.ticks_until_due -= 1;
+            false
+        }
+    }
+
+    fn note_healthy(&mut self, traffic_bytes: Option<u64>) {
+        let active = match (self.last_traffic_bytes, traffic_bytes) {
+            (Some(previous), Some(current)) => {
+                current < previous || current.saturating_sub(previous) > ACTIVE_TRAFFIC_DELTA_BYTES
+            }
+            // Without counter samples (scripted tests or local targets), keep
+            // the tighter active ceiling (4x = 120 s).
+            _ => true,
+        };
+        self.last_traffic_bytes = traffic_bytes;
+        self.healthy_checks = self.healthy_checks.saturating_add(1);
+        self.ticks_until_due = match self.healthy_checks {
+            1 => 2,
+            2 => 4,
+            _ if active => 4,
+            _ => 8,
+        };
+    }
+}
+
 async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
     let generation = session.generation;
     let core = ServiceCoreTransport {
@@ -3031,6 +3146,8 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
         session,
     };
     let mut awaiting_verdict = false;
+    let mut in_alert = false;
+    let mut cadence = ControlHealthCadence::default();
     let mut health = Health::new(health_timing());
     let mut measured_config: Option<Arc<()>> = None;
     loop {
@@ -3043,6 +3160,8 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
             () = tokio::time::sleep(interval) => {}
             () = inner.network_changed.notified() => {
                 health.network_changed(Instant::now().into_std());
+                cadence.reset();
+                in_alert = true;
                 tokio::time::sleep(NETWORK_SETTLE).await;
                 tracing::info!(generation, "enhanced health: network changed; checking now");
             }
@@ -3071,24 +3190,35 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
             .is_some_and(|previous| !Arc::ptr_eq(previous, &config))
         {
             health = Health::new(health_timing());
+            cadence.reset();
+            in_alert = false;
             awaiting_verdict = false;
         }
         measured_config = Some(config.clone());
         let checked_at = Instant::now().into_std();
-        let timeout = if health.settling(checked_at) {
+        let settling = health.settling(checked_at);
+        let timeout = if settling {
             SETTLING_ENTRANCE_PROBE_TIMEOUT_MS
         } else {
             ENTRANCE_PROBE_TIMEOUT_MS
         };
-        let result = inner.run_health(&core, &revision, false, timeout).await;
+        let include_control = if settling || awaiting_verdict || in_alert {
+            true
+        } else {
+            cadence.due_on_tick()
+        };
+        let step = inner
+            .run_health_step(&core, &revision, false, timeout, include_control)
+            .await;
+        let traffic_bytes = match &step {
+            Ok(bytes) => *bytes,
+            Err(_) => None,
+        };
+        let result = step.map(|_| ());
         let round = health_round(&result);
         // Fetch the optional pin verdict without holding the operation lock.
         let pin = match &result {
-            Err(error)
-                if !health.settling(checked_at)
-                    && is_path_cause(error)
-                    && !is_tun_routing_broken(error) =>
-            {
+            Err(error) if !settling && is_path_cause(error) && !is_tun_routing_broken(error) => {
                 Some(pinned_ingress(&core, &inner.config.ingress_pins.get()).await)
             }
             _ => None,
@@ -3098,6 +3228,8 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
         // from that old configuration, including successes and path strikes.
         let Ok(_operation) = inner.operation.try_lock() else {
             health = Health::new(health_timing());
+            cadence.reset();
+            in_alert = false;
             awaiting_verdict = false;
             continue;
         };
@@ -3107,12 +3239,23 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
         });
         if !current {
             health = Health::new(health_timing());
+            cadence.reset();
+            in_alert = false;
             awaiting_verdict = false;
             tracing::debug!(
                 generation,
                 "enhanced health result across a live update discarded"
             );
             continue;
+        }
+        if !include_control && result.is_ok() {
+            // Lightweight tick (status + entrance probe) passed while the
+            // steady-state `/api/v1/health` schedule counts down.
+            continue;
+        }
+        if result.is_err() {
+            cadence.reset();
+            in_alert = true;
         }
         // Traffic that bypasses the TUN (its routing rules gone, e.g.
         // systemd-networkd dropping foreign rules on a link change) is a
@@ -3125,6 +3268,9 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
                     "enhanced health failed while the network settles; checking again in {} ms",
                     NETWORK_RECHECK.as_millis()
                 );
+            } else {
+                in_alert = false;
+                cadence.note_healthy(traffic_bytes);
             }
             continue;
         }
@@ -3188,6 +3334,8 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
                 continue;
             }
             Verdict::Healthy { api_cleared } => {
+                in_alert = false;
+                cadence.note_healthy(traffic_bytes);
                 if api_cleared {
                     inner.note_api_unreachable(generation, false);
                 }
@@ -5156,6 +5304,110 @@ mod tests {
         )));
         assert!(is_leak(&service_unreachable(TUN_ROUTING_BROKEN)));
         assert!(!is_leak(&only_direct));
+    }
+
+    #[test]
+    fn control_health_cadence_stretches_in_steady_state_and_snaps_back_on_reset() {
+        let mut cadence = ControlHealthCadence::default();
+        let due_ticks = |cadence: &mut ControlHealthCadence, bytes: Option<u64>| {
+            let mut ticks = 1u32;
+            while !cadence.due_on_tick() {
+                ticks += 1;
+            }
+            cadence.note_healthy(bytes);
+            ticks
+        };
+        // Active traffic (> 64 KiB growth per round): 1x (30 s) -> 2x (60 s) -> 4x (120 s).
+        assert_eq!(due_ticks(&mut cadence, Some(100_000)), 1);
+        assert_eq!(due_ticks(&mut cadence, Some(300_000)), 2);
+        assert_eq!(due_ticks(&mut cadence, Some(500_000)), 4);
+        assert_eq!(due_ticks(&mut cadence, Some(700_000)), 4);
+
+        // Tunnel goes idle (only probe bytes move): stretches to 8x (240 s).
+        assert_eq!(due_ticks(&mut cadence, Some(704_000)), 4);
+        assert_eq!(due_ticks(&mut cadence, Some(708_000)), 8);
+
+        // Active user traffic resumes: tightens back to 4x.
+        assert_eq!(due_ticks(&mut cadence, Some(900_000)), 8);
+        assert_eq!(due_ticks(&mut cadence, Some(1_100_000)), 4);
+
+        // Any anomaly, network change or config change resets immediately to 1x.
+        cadence.reset();
+        assert_eq!(due_ticks(&mut cadence, None), 1);
+        assert_eq!(due_ticks(&mut cadence, None), 2);
+        assert_eq!(due_ticks(&mut cadence, None), 4);
+    }
+
+    #[tokio::test]
+    async fn steady_state_throttles_control_health_without_delaying_entrance_failures_or_idle_phases(
+    ) {
+        let h = harness(true);
+        let control_checks = Arc::new(AtomicUsize::new(0));
+        h.enhanced.set_official_steps(Arc::new({
+            let control_checks = control_checks.clone();
+            move || {
+                control_checks.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { (Ok(HealthEndpoint::Healthy), Ok(HealthEndpoint::Healthy)) })
+            }
+        }));
+        h.enhanced.set_health_interval(Duration::from_millis(20));
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+
+        // Off: zero control health checks.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(control_checks.load(Ordering::SeqCst), 0);
+
+        // Connect runs 1 immediate check; steady-state periodic checks step
+        // 1x -> 2x -> 4x instead of firing on every 20 ms tick.
+        h.enhanced.enable().await.unwrap();
+        assert_eq!(control_checks.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let while_on = control_checks.load(Ordering::SeqCst);
+        assert!(
+            (3..=6).contains(&while_on),
+            "expected throttled steady-state checks, got {while_on} in ~11 ticks"
+        );
+
+        // Even while `/api/v1/health` is in its 4x steady-state window, a
+        // lasting node entrance failure is still caught on the 1x local tick
+        // and recovered without waiting 4x * 3 rounds.
+        h.service.entrance_failures.store(3, Ordering::SeqCst);
+        wait_connects_above(&h, 1, "recovered promptly from entrance failure").await;
+        wait_phase(&h, ConnectionPhase::On).await;
+
+        // Contended (session taken over): loops cancel at once, zero probes run.
+        let taken = h.enhanced.inner.with_data(|d| d.machine.generation);
+        h.enhanced.inner.transition(
+            taken,
+            ConnectionPhase::Contended,
+            Some(ClientErrorInfo::new(
+                ErrorCode::ServiceBusy,
+                "CONNECTION_OWNED_BY_ANOTHER_SESSION",
+            )),
+            true,
+        );
+        assert!(h.enhanced.inner.with_data(|d| d.loops.is_empty()));
+        let settled = control_checks.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            control_checks.load(Ordering::SeqCst),
+            settled,
+            "no control health probes while Contended"
+        );
+
+        // Error: zero probes run.
+        h.enhanced.inner.transition(
+            taken,
+            ConnectionPhase::Error,
+            Some(health_error("CORE_NOT_RUNNING")),
+            true,
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            control_checks.load(Ordering::SeqCst),
+            settled,
+            "no control health probes while Error"
+        );
     }
 
     /// Waits until the controller's state matches `done`.
