@@ -2257,4 +2257,42 @@ mod tests {
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }
+
+    #[test]
+    fn device_login_resolves_relative_verification_uri_against_api_origin() {
+        let (base, _) = serve_with(|_| {
+            let mut responses = vec![
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"device_code":"{}","user_code":"ABCD-EFGH","verification_uri":"/dashboard/device/authorize","verification_uri_complete":"/dashboard/device/authorize?user_code=ABCD-EFGH","expires_in":600,"interval":1}}"#,
+                        "d".repeat(43)
+                    ),
+                ),
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"status":"authorized","refresh_token":"jyr_{}"}}"#,
+                        "p".repeat(48)
+                    ),
+                ),
+                ("200 OK", token_set("jyr_active")),
+            ];
+            responses.extend(signed_in_data());
+            responses
+        });
+        let platform = Arc::new(MemoryPlatform::default());
+        let prefixed = format!("{base}/api/prefix");
+        let (client, data_dir) = client(&prefixed, platform.clone());
+        wait_for(&client, |s| matches!(s.auth, AuthState::SignedOut));
+
+        let code = block_on(client.auth_start()).unwrap();
+        let expected = format!("{base}/dashboard/device/authorize?user_code=ABCD-EFGH");
+        assert_eq!(code.verification_url, expected);
+        assert_eq!(platform.opened.lock().unwrap().as_slice(), [expected]);
+
+        client.auth_cancel();
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
 }

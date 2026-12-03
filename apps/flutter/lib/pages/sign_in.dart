@@ -267,7 +267,8 @@ class _WaitingState extends State<_Waiting> {
               kind: ButtonKind.primary,
               fontSize: 14,
               label: s('reopen'),
-              onPress: () => unawaited(openUrl(widget.code.verificationUrl)),
+              onPress: () =>
+                  unawaited(openAuthenticationUrl(widget.code.verificationUrl)),
             ),
           ],
         ),

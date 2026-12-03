@@ -225,7 +225,7 @@ IPv4 `10/8`、`172.16/12`、`192.168/16`、`100.64/10`（CGNAT）、`0/8`、`127
 | 字段 | 约束 |
 | --- | --- |
 | `id` | 必填，`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，在 `rule_sets` 内唯一（`RULE_SET_ID_INVALID` / `RULE_SET_ID_DUPLICATE`） |
-| `url` | 必填，绝对 `https` URL，不含 userinfo/fragment（`RULE_SET_URL_INVALID`）；主机必须等于宿主下发 Profile 所用的 API 主机（`RULE_SET_HOST_NOT_ALLOWED`，见 core-api.md 的 `allowed_rule_set_hosts`） |
+| `url` | 必填。核心层（`ppvpn-core`）要求绝对 `https` URL，不含 userinfo、fragment 或 `.`/`..` 路径穿越段（`RULE_SET_URL_INVALID`），且主机必须等于宿主下发 Profile 所用的 API 主机（`RULE_SET_HOST_NOT_ALLOWED`，见 core-api.md 的 `allowed_rule_set_hosts`）；账号拉取层（`ppvpn-account` `Api::proxy_profile`，#667）同时接受以单斜杠 `/` 开头的同源相对路径并在传给核心前按 `https` `api_base` 补全为规范同源绝对 URL |
 | `sha256` | 必填，文件内容的 SHA-256，64 位 hex（大小写均可；`RULE_SET_SHA256_INVALID`） |
 | `update_interval_seconds` | 可选；缺省或 0 为 24 小时；负数拒绝（`RULE_SET_INTERVAL_INVALID`）；其余钳制到 [1 小时, 7 天] |
 

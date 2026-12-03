@@ -46,4 +46,59 @@ void main() {
     expect(await openAuthenticationUrl(url), isFalse);
     expect(calls.map((call) => call.method), ['openAuthenticationUrl']);
   });
+
+  test('relative authentication paths resolve onto the configured site origin', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          calls.add(call);
+          return true;
+        });
+    expect(
+      resolveAuthenticationUrl(
+        '/dashboard/device/authorize?user_code=TEST-CODE',
+        siteOrigin: 'https://mirror.example.net:8443/',
+      ),
+      'https://mirror.example.net:8443/dashboard/device/authorize?user_code=TEST-CODE',
+    );
+    expect(
+      await openAuthenticationUrl(
+        '/dashboard/device/authorize?user_code=TEST-CODE',
+        siteOrigin: 'https://mirror.example.com/',
+      ),
+      isTrue,
+    );
+    expect(
+      calls.single.arguments,
+      'https://mirror.example.com/dashboard/device/authorize?user_code=TEST-CODE',
+    );
+  });
+
+  test('untrusted or malformed authentication URLs are refused before channel invocation', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          calls.add(call);
+          return true;
+        });
+    const site = 'https://mirror.example.com/';
+    for (final bad in [
+      'https://evil.example.com/dashboard/device/authorize?user_code=TEST-CODE',
+      '//evil.example.com/dashboard/device/authorize?user_code=TEST-CODE',
+      r'/\evil.example.com/dashboard/device/authorize?user_code=TEST-CODE',
+      '/evil/../dashboard/device/authorize?user_code=TEST-CODE',
+      '/./dashboard/device/authorize?user_code=TEST-CODE',
+      '/%2e%2e/dashboard/device/authorize?user_code=TEST-CODE',
+      '/dashboard/device/authorize?user_code=TEST-CODE#frag',
+      '/dashboard/device/authorize?user_code=TEST-CODE&next=https://evil.example',
+      '/dashboard/device/authorize',
+      '/dashboard/subscriptions?user_code=TEST-CODE',
+      'javascript:alert(1)',
+    ]) {
+      expect(
+        await openAuthenticationUrl(bad, siteOrigin: site),
+        isFalse,
+        reason: bad,
+      );
+    }
+    expect(calls, isEmpty);
+  });
 }

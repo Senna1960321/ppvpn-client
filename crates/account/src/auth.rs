@@ -21,9 +21,9 @@ use serde_json::{json, Value};
 use crate::api::{self, Api, ApiError, UserInfo};
 
 /// Where the backend's browser authorization page may live: on the
-/// configured API base (its scheme, host and port), the host the backend
-/// returns `verification_uri` on (#517). No other host is trusted, and
-/// none is built in.
+/// configured API base's origin (its scheme, host and port), resolved from
+/// either a same-origin URL or a `/`-relative path (#517, #667). No other
+/// host is trusted, and none is built in.
 #[derive(Clone, Debug)]
 pub struct AuthConfig {
     /// The page's accepted paths; the URL must carry exactly one
@@ -366,6 +366,9 @@ pub struct Started {
 struct DeviceCodeResponse {
     device_code: String,
     user_code: String,
+    #[serde(default)]
+    verification_uri: String,
+    #[serde(default)]
     verification_uri_complete: String,
     expires_in: u64,
     interval: u64,
@@ -541,8 +544,9 @@ impl Auth {
         {
             return Err(AuthError::Untrusted("invalid device transaction"));
         }
-        let verification_url = validate_verification_url(
+        let verification_url = validate_device_verification_urls(
             &self.config,
+            &created.verification_uri,
             &created.verification_uri_complete,
             &created.user_code,
             self.api.base(),
@@ -836,6 +840,126 @@ impl Auth {
 // Validation
 // ---------------------------------------------------------------------------
 
+fn trusted_api_origin(configured_api_base: &str, trust_local: bool) -> Result<Url, AuthError> {
+    let untrusted = AuthError::Untrusted("untrusted verification URL");
+    let Ok(mut base) = Url::parse(configured_api_base.trim()) else {
+        return Err(untrusted);
+    };
+    let scheme_ok = base.scheme() == "https"
+        || (base.scheme() == "http" && (cfg!(debug_assertions) || trust_local));
+    if !scheme_ok
+        || base.host_str().is_none_or(str::is_empty)
+        || !base.username().is_empty()
+        || base.password().is_some()
+    {
+        return Err(untrusted);
+    }
+    base.set_path("/");
+    base.set_query(None);
+    base.set_fragment(None);
+    Ok(base)
+}
+
+fn raw_verification_path_is_clean(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains("//")
+        && !path.bytes().any(|b| b <= b' ' || b == b'\\' || b == b'%')
+        && !path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+/// Resolves `raw` (either a `/`-relative path or an absolute URL) onto
+/// `origin`, checking raw path segments before `Url` normalises dot segments.
+fn parse_same_origin_verification_url(raw: &str, origin: &Url) -> Result<Url, AuthError> {
+    let untrusted = AuthError::Untrusted("untrusted verification URL");
+    if raw.is_empty() || raw.bytes().any(|b| b <= b' ' || b == b'\\' || b == b'#') {
+        return Err(untrusted);
+    }
+    if raw.starts_with('/') {
+        let (raw_path, raw_query) = match raw.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (raw, None),
+        };
+        if !raw_verification_path_is_clean(raw_path) {
+            return Err(untrusted);
+        }
+        let mut url = origin.clone();
+        url.set_path(raw_path);
+        url.set_query(raw_query);
+        return Ok(url);
+    }
+    let before_query = raw.split_once('?').map_or(raw, |(prefix, _)| prefix);
+    let Some((_, after_scheme)) = before_query.split_once("://") else {
+        return Err(untrusted);
+    };
+    let Some(slash) = after_scheme.find('/') else {
+        return Err(untrusted);
+    };
+    if !raw_verification_path_is_clean(&after_scheme[slash..]) {
+        return Err(untrusted);
+    }
+    let Ok(url) = Url::parse(raw) else {
+        return Err(untrusted);
+    };
+    if url.scheme() != origin.scheme()
+        || url.host_str() != origin.host_str()
+        || url.port_or_known_default() != origin.port_or_known_default()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(untrusted);
+    }
+    Ok(url)
+}
+
+fn validate_device_verification_urls(
+    config: &AuthConfig,
+    verification_uri: &str,
+    verification_uri_complete: &str,
+    expected_user_code: &str,
+    configured_api_base: &str,
+    trust_local: bool,
+) -> Result<Url, AuthError> {
+    let untrusted = AuthError::Untrusted("untrusted verification URL");
+    if expected_user_code.trim().is_empty() {
+        return Err(untrusted);
+    }
+    if !verification_uri_complete.is_empty() {
+        let complete = validate_verification_url(
+            config,
+            verification_uri_complete,
+            expected_user_code,
+            configured_api_base,
+            trust_local,
+        )?;
+        if !verification_uri.is_empty() {
+            let origin = trusted_api_origin(configured_api_base, trust_local)?;
+            let page = parse_same_origin_verification_url(verification_uri, &origin)?;
+            if page.query().is_some() || page.path() != complete.path() {
+                return Err(untrusted);
+            }
+        }
+        return Ok(complete);
+    }
+    if verification_uri.is_empty() {
+        return Err(untrusted);
+    }
+    let origin = trusted_api_origin(configured_api_base, trust_local)?;
+    let mut page = parse_same_origin_verification_url(verification_uri, &origin)?;
+    if page.query().is_some()
+        || !config
+            .verification_paths
+            .iter()
+            .any(|path| page.path() == path)
+    {
+        return Err(untrusted);
+    }
+    page.query_pairs_mut()
+        .append_pair("user_code", expected_user_code);
+    Ok(page)
+}
+
 /// `trust_local`: the test switch applies to the (loopback) configured base,
 /// so its own `http` authorization page is trusted.
 fn validate_verification_url(
@@ -846,26 +970,19 @@ fn validate_verification_url(
     trust_local: bool,
 ) -> Result<Url, AuthError> {
     let untrusted = AuthError::Untrusted("untrusted verification URL");
-    let Ok(url) = Url::parse(raw) else {
+    if expected_user_code.trim().is_empty() {
         return Err(untrusted);
-    };
+    }
     // The configured backend is trusted for everything else already, so its
     // own authorization page is too, and only it. Outside debug builds it
     // must be HTTPS.
-    let configured = Url::parse(configured_api_base.trim())
-        .ok()
-        .is_some_and(|base| {
-            (url.scheme() == "https" || cfg!(debug_assertions) || trust_local)
-                && url.scheme() == base.scheme()
-                && url.host_str() == base.host_str()
-                && url.port_or_known_default() == base.port_or_known_default()
-        });
+    let origin = trusted_api_origin(configured_api_base, trust_local)?;
+    let url = parse_same_origin_verification_url(raw, &origin)?;
     let query = url.query_pairs().collect::<Vec<_>>();
-    if !configured
-        || !config
-            .verification_paths
-            .iter()
-            .any(|path| url.path() == path)
+    if !config
+        .verification_paths
+        .iter()
+        .any(|path| url.path() == path)
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
@@ -1783,5 +1900,124 @@ mod tests {
             trust_local_backend: false,
         });
         assert_eq!(api.token_audience(), "cli");
+    }
+
+    #[test]
+    fn relative_verification_paths_resolve_onto_the_configured_api_origin() {
+        let config = AuthConfig::production();
+        for (base, expected) in [
+            (
+                "https://www.example.com",
+                "https://www.example.com/dashboard/device/authorize?user_code=ABCD-EFGH",
+            ),
+            (
+                "https://mirror.example.net:8443/api/prefix/",
+                "https://mirror.example.net:8443/dashboard/device/authorize?user_code=ABCD-EFGH",
+            ),
+            (
+                "https://WWW.EXAMPLE.COM:443",
+                "https://www.example.com/dashboard/device/authorize?user_code=ABCD-EFGH",
+            ),
+        ] {
+            let resolved = validate_verification_url(
+                &config,
+                "/dashboard/device/authorize?user_code=ABCD-EFGH",
+                "ABCD-EFGH",
+                base,
+                false,
+            )
+            .unwrap();
+            assert_eq!(resolved.as_str(), expected, "{base}");
+
+            let from_uri_only = validate_device_verification_urls(
+                &config,
+                "/dashboard/device/authorize",
+                "",
+                "ABCD-EFGH",
+                base,
+                false,
+            )
+            .unwrap();
+            assert_eq!(from_uri_only.as_str(), expected, "{base}");
+        }
+    }
+
+    #[test]
+    fn verification_url_rejects_traversal_open_redirects_and_mismatched_pairs() {
+        let config = AuthConfig::production();
+        let base = "https://mirror.example.com";
+        for bad in [
+            "//evil.example/dashboard/device/authorize?user_code=ABCD-EFGH",
+            r"/\evil.example/dashboard/device/authorize?user_code=ABCD-EFGH",
+            "/evil/../dashboard/device/authorize?user_code=ABCD-EFGH",
+            "/./dashboard/device/authorize?user_code=ABCD-EFGH",
+            "/%2e%2e/dashboard/device/authorize?user_code=ABCD-EFGH",
+            "/dashboard/device/%61uthorize?user_code=ABCD-EFGH",
+            "//dashboard/device/authorize?user_code=ABCD-EFGH",
+            "/dashboard//device/authorize?user_code=ABCD-EFGH",
+            "/dashboard/device/authorize?user_code=ABCD-EFGH#frag",
+            "/dashboard/device/authorize?user_code=ABCD-EFGH&next=https://evil.example",
+            "https://mirror.example.com/a/../dashboard/device/authorize?user_code=ABCD-EFGH",
+            r"https://mirror.example.com/\evil?user_code=ABCD-EFGH",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+        ] {
+            assert!(
+                validate_verification_url(&config, bad, "ABCD-EFGH", base, false).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(validate_verification_url(
+            &config,
+            "/dashboard/device/authorize?user_code=ABCD-EFGH",
+            "ABCD-EFGH",
+            "javascript:alert(1)",
+            true,
+        )
+        .is_err());
+        // Disagreement between verification_uri and verification_uri_complete is refused.
+        assert!(validate_device_verification_urls(
+            &config,
+            "https://evil.example/dashboard/device/authorize",
+            "/dashboard/device/authorize?user_code=ABCD-EFGH",
+            "ABCD-EFGH",
+            base,
+            false,
+        )
+        .is_err());
+        assert!(validate_device_verification_urls(
+            &config,
+            "/dashboard/device/authorize?extra=1",
+            "/dashboard/device/authorize?user_code=ABCD-EFGH",
+            "ABCD-EFGH",
+            base,
+            false,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn start_accepts_relative_verification_uri_from_backend() {
+        let (base, _) = serve(vec![(
+            "200 OK",
+            format!(
+                r#"{{"device_code":"{}","user_code":"ABCD-EFGH","verification_uri":"/dashboard/device/authorize","verification_uri_complete":"/dashboard/device/authorize?user_code=ABCD-EFGH","expires_in":600,"interval":5}}"#,
+                "d".repeat(43)
+            ),
+        )]);
+        let api = api_with(&base, true);
+        let auth = Auth::new(
+            Arc::new(api),
+            Arc::new(MemoryStore::default()),
+            AuthConfig::production(),
+        );
+        let started = auth
+            .start("Test Device", "linux", "0.0.0-test")
+            .await
+            .unwrap();
+        assert_eq!(
+            started.verification_url,
+            format!("{base}/dashboard/device/authorize?user_code=ABCD-EFGH")
+        );
     }
 }

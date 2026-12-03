@@ -600,7 +600,9 @@ impl Api {
         Ok(())
     }
 
-    /// `GET /me/proxy-profile` as raw bytes; the core validates the document.
+    /// `GET /me/proxy-profile` as raw bytes (with any valid `/`-relative
+    /// `routing.rule_sets[].url` resolved against `self.base`); the core
+    /// validates the document.
     pub async fn proxy_profile(&self, token: &str) -> Result<Vec<u8>, ApiError> {
         let request = self
             .http
@@ -610,7 +612,151 @@ impl Api {
         let response = self.send(request).await.map_err(ApiError::Transport)?;
         let response = check_status("GET", response).await?;
         let bytes = response.bytes().await.map_err(ApiError::Transport)?;
-        Ok(bytes.to_vec())
+        Ok(resolve_profile_rule_set_urls(&bytes, &self.base))
+    }
+}
+
+fn has_encoded_traversal_char(s: &str) -> bool {
+    s.as_bytes().windows(3).any(|w| {
+        w[0] == b'%'
+            && (w[1..].eq_ignore_ascii_case(b"2e")
+                || w[1..].eq_ignore_ascii_case(b"2f")
+                || w[1..].eq_ignore_ascii_case(b"5c"))
+    })
+}
+
+fn clean_rule_set_path(path: &str, allow_empty: bool) -> bool {
+    if path.is_empty() {
+        return allow_empty;
+    }
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains("//")
+        && !path.bytes().any(|b| b <= b' ' || b == b'\\' || b == b'#')
+        && !path.split('/').any(|seg| seg == "." || seg == "..")
+        && !has_encoded_traversal_char(path)
+}
+
+fn https_rule_set_base(api_base: &str) -> Result<(Url, String), &'static str> {
+    let trimmed = api_base.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= b' ' || b == b'\\' || b == b'#' || b == b'?')
+    {
+        return Err("API base URL is invalid");
+    }
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        return Err("API base URL is invalid");
+    };
+    if let Some(slash) = after_scheme.find('/') {
+        let raw_prefix = after_scheme[slash..].trim_end_matches('/');
+        if !clean_rule_set_path(raw_prefix, true) {
+            return Err("API base URL path is invalid");
+        }
+    }
+    let mut url = Url::parse(trimmed).map_err(|_| "API base URL is invalid")?;
+    if url.scheme() != "https" {
+        return Err("API base URL must use HTTPS");
+    }
+    if url.host_str().is_none_or(str::is_empty)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("API base URL is invalid");
+    }
+    let prefix = url.path().trim_end_matches('/').to_string();
+    if !clean_rule_set_path(&prefix, true) {
+        return Err("API base URL path is invalid");
+    }
+    url.set_path("/");
+    Ok((url, prefix))
+}
+
+/// Resolves a `/`-relative rule-set path or validates a same-origin `https://`
+/// rule-set URL against `api_base` (#667).
+pub fn resolve_rule_set_url(api_base: &str, raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.bytes().any(|b| b <= b' ' || b == b'\\' || b == b'#') {
+        return Err("rule set URL is invalid");
+    }
+    let (mut base, prefix) = https_rule_set_base(api_base)?;
+    if raw.starts_with('/') {
+        let (raw_path, raw_query) = match raw.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (raw, None),
+        };
+        if !clean_rule_set_path(raw_path, false) {
+            return Err("rule set relative path is invalid");
+        }
+        base.set_path(&format!("{prefix}{raw_path}"));
+        base.set_query(raw_query);
+        return Ok(base.into());
+    }
+    let before_query = raw.split_once('?').map_or(raw, |(path, _)| path);
+    let Some((_, after_scheme)) = before_query.split_once("://") else {
+        return Err("rule set URL must be an absolute https URL");
+    };
+    if let Some(slash) = after_scheme.find('/') {
+        let raw_path = &after_scheme[slash..];
+        if raw_path != "/" && !clean_rule_set_path(raw_path, false) {
+            return Err("rule set URL path is invalid");
+        }
+    }
+    let url = Url::parse(raw).map_err(|_| "rule set URL is invalid")?;
+    if url.scheme() != "https"
+        || url.host_str() != base.host_str()
+        || url.port_or_known_default() != base.port_or_known_default()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("rule set URL must match the API base origin");
+    }
+    Ok(raw.to_string())
+}
+
+/// Rewrites valid `/`-relative `routing.rule_sets[].url` entries onto `api_base`
+/// (`https://` only). Profiles whose rule-set URLs are already non-relative are
+/// returned byte-for-byte unchanged; malformed or unsafe relative paths stay
+/// untouched so `ppvpn-core` rejects them with `RULE_SET_URL_INVALID`.
+pub fn resolve_profile_rule_set_urls(raw: &[u8], api_base: &str) -> Vec<u8> {
+    let Ok(mut doc) = serde_json::from_slice::<Value>(raw) else {
+        return raw.to_vec();
+    };
+    let Some(sets) = doc
+        .pointer_mut("/routing/rule_sets")
+        .and_then(Value::as_array_mut)
+    else {
+        return raw.to_vec();
+    };
+    if !sets.iter().any(|set| {
+        set.get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| url.starts_with('/'))
+    }) {
+        return raw.to_vec();
+    }
+    let mut changed = false;
+    for set in sets {
+        let Some(current) = set.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        if !current.starts_with('/') {
+            continue;
+        }
+        if let Ok(resolved) = resolve_rule_set_url(api_base, current) {
+            if let Some(obj) = set.as_object_mut() {
+                obj.insert("url".to_string(), Value::String(resolved));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        serde_json::to_vec(&doc).unwrap_or_else(|_| raw.to_vec())
+    } else {
+        raw.to_vec()
     }
 }
 
@@ -1074,5 +1220,74 @@ mod tests {
         assert!(api("http://127.0.0.1:8080", true)
             .endpoint(PATH_USERS_ME)
             .is_ok());
+    }
+
+    #[test]
+    fn rule_set_relative_urls_resolve_onto_https_api_base() {
+        let sha = "b2dd6474ef2e88c1e1d7c143fdae5eab913149e34acd47c53061b5fa64e45da6";
+        let rel = format!("/api/v1/proxy-profile/rule-sets/ads/{sha}.srs");
+        assert_eq!(
+            resolve_rule_set_url("https://mirror.example.com", &rel).unwrap(),
+            format!("https://mirror.example.com{rel}")
+        );
+        assert_eq!(
+            resolve_rule_set_url("https://203.0.113.9:8443/base/", &rel).unwrap(),
+            format!("https://203.0.113.9:8443/base{rel}")
+        );
+        assert_eq!(
+            resolve_rule_set_url(
+                "https://WWW.EXAMPLE.COM:443",
+                "https://www.example.com/api/v1/proxy-profile/rule-sets/ads/x.srs"
+            )
+            .unwrap(),
+            "https://www.example.com/api/v1/proxy-profile/rule-sets/ads/x.srs"
+        );
+
+        for bad in [
+            "//evil.example/ads.srs",
+            r"/\evil.example/ads.srs",
+            "/api/v1/../admin",
+            "/./api/v1/ads.srs",
+            "/api/v1/%2e%2e/admin",
+            "/api/v1/%2F../admin",
+            "/api/v1/%5c../admin",
+            "/api/v1/ads.srs#frag",
+            "http://mirror.example.com/ads.srs",
+            "https://evil.example.com/ads.srs",
+            "https://mirror.example.com/api/../ads.srs",
+        ] {
+            assert!(
+                resolve_rule_set_url("https://mirror.example.com", bad).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(resolve_rule_set_url("http://127.0.0.1:8080", &rel).is_err());
+        assert!(resolve_rule_set_url("https://u:p@mirror.example.com", &rel).is_err());
+    }
+
+    #[test]
+    fn profile_rule_set_rewriting_preserves_existing_bytes_and_leaves_bad_paths_for_core() {
+        let absolute = include_bytes!("../tests/fixtures/proxy-profile.json");
+        assert_eq!(
+            resolve_profile_rule_set_urls(absolute, "https://example.com"),
+            absolute,
+            "profiles without relative rule-set URLs stay byte-for-byte identical"
+        );
+
+        let raw = br#"{"schema_version":1,"revision":"r1","routing":{"rule_sets":[
+            {"id":"ads","url":"/api/v1/proxy-profile/rule-sets/ads/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.srs","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+            {"id":"bad","url":"//evil.example/x.srs","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+        ]}}"#;
+        let rewritten =
+            resolve_profile_rule_set_urls(raw, "https://mirror.example.net:8443/prefix");
+        let doc: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(
+            doc["routing"]["rule_sets"][0]["url"],
+            "https://mirror.example.net:8443/prefix/api/v1/proxy-profile/rule-sets/ads/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.srs"
+        );
+        assert_eq!(
+            doc["routing"]["rule_sets"][1]["url"],
+            "//evil.example/x.srs"
+        );
     }
 }
