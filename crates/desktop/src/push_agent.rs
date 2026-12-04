@@ -3,7 +3,9 @@
 //!
 //! It never signs in and never starts a proxy core. It reads what the main
 //! app wrote to `<data_dir>/push-agent.json` (api base, device id, push
-//! token), opens an SSE stream on `GET /api/v1/push/stream`, hands each
+//! token), opens an SSE stream on `GET /api/v1/push/stream` (falling back to
+//! bounded `GET /api/v1/push/pull` windows only when SSE repeatedly fails to
+//! establish `: connected`, and periodically re-probing SSE), hands each
 //! message to [`PushAgentListener::on_push`] and acknowledges those that were
 //! shown.
 //!
@@ -45,18 +47,41 @@ use crate::notifications::{absolute_link, category, severity};
 use crate::{MessageCategory, MessageSeverity};
 
 const PATH_PUSH_STREAM: &str = "/api/v1/push/stream";
+const PATH_PUSH_PULL: &str = "/api/v1/push/pull";
 const PATH_PUSH_ACK: &str = "/api/v1/push/ack";
 const HEARTBEAT_FILE: &str = "push-agent.heartbeat";
 /// Connect and response-header deadline when opening `GET /api/v1/push/stream`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Deadline for receiving `: connected` after `200 text/event-stream` headers
+/// arrive, so buffering proxies fail fast instead of stalling for 100 s.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-request deadline for `POST /api/v1/push/ack`.
 const ACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// Idle read deadline on an open SSE stream: comfortably above the server's
 /// 45 s `: ping` heartbeat so a single delayed heartbeat does not drop it.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(100);
 /// Minimum healthy uptime after `: connected` that resets reconnect backoff
-/// even if no `: ping` or `event: push` arrived yet.
+/// even if no `: ping` or `event: push` arrived yet (covers 60–120 s edge
+/// gateway rotations).
 const STREAM_STABLE_AFTER: Duration = Duration::from_secs(30);
+/// Consecutive SSE attempts ending before `: connected` that switch the agent
+/// to a bounded `GET /api/v1/push/pull` fallback window.
+const SSE_FALLBACK_THRESHOLD: u32 = 3;
+/// Duration of one long-poll fallback window before re-probing SSE.
+const SSE_RECOVERY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Preferred `wait` seconds during long-poll fallback (server max 90 s).
+const PULL_FALLBACK_WAIT_SECS: u64 = 55;
+/// Legacy `wait` cap used when an older server answers 422 to `wait=55`.
+const PULL_LEGACY_WAIT_SECS: u64 = 25;
+/// Extra HTTP deadline margin above `wait` on `GET /api/v1/push/pull`.
+const PULL_HTTP_MARGIN_SECS: u64 = 15;
+/// Minimum pause after an immediate empty `GET /api/v1/push/pull` response
+/// (when server hold slots are full) so requests stay well below 20/min.
+const FAST_EMPTY_PULL_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(3)
+};
 /// Hard cap on buffered bytes of a single SSE line or unfinished event.
 const MAX_SSE_FRAME_BYTES: usize = 256 * 1024;
 const ACK_BATCH: usize = 100;
@@ -235,6 +260,12 @@ struct PushItem {
 struct RevokedPayload {
     #[serde(default)]
     code: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct PullResponse {
+    #[serde(default)]
+    items: Vec<PushItem>,
 }
 
 fn to_push_message(item: &PushItem, api_base: &str) -> PushMessage {
@@ -539,10 +570,31 @@ enum StreamOutcome {
 
 enum StreamError {
     Unauthorized,
+    RateLimited { established: bool },
+    Unprocessable { established: bool },
+    FirstFrameTimeout,
+    IdleTimeout { established: bool },
+    FrameTooLarge { established: bool },
+    Other { detail: String, established: bool },
+}
+
+impl StreamError {
+    fn established(&self) -> bool {
+        match self {
+            Self::Unauthorized | Self::FirstFrameTimeout => false,
+            Self::RateLimited { established }
+            | Self::Unprocessable { established }
+            | Self::IdleTimeout { established }
+            | Self::FrameTooLarge { established }
+            | Self::Other { established, .. } => *established,
+        }
+    }
+}
+
+enum PullError {
+    Unauthorized,
     RateLimited,
     Unprocessable,
-    IdleTimeout,
-    FrameTooLarge,
     Other(String),
 }
 
@@ -556,9 +608,15 @@ struct Engine {
     session: Option<Session>,
     backoff_step: usize,
     backoff_steps: Vec<Duration>,
+    first_frame_timeout: Duration,
     idle_timeout: Duration,
     stable_after: Duration,
     max_frame_bytes: usize,
+    sse_fallback_threshold: u32,
+    sse_recovery_interval: Duration,
+    unestablished_sse: u32,
+    fallback_until: Option<tokio::time::Instant>,
+    pull_wait_secs: u64,
 }
 
 impl Engine {
@@ -583,9 +641,15 @@ impl Engine {
             session: None,
             backoff_step: 0,
             backoff_steps: BACKOFF_STEPS.to_vec(),
+            first_frame_timeout: FIRST_FRAME_TIMEOUT,
             idle_timeout: STREAM_IDLE_TIMEOUT,
             stable_after: STREAM_STABLE_AFTER,
             max_frame_bytes: MAX_SSE_FRAME_BYTES,
+            sse_fallback_threshold: SSE_FALLBACK_THRESHOLD,
+            sse_recovery_interval: SSE_RECOVERY_INTERVAL,
+            unestablished_sse: 0,
+            fallback_until: None,
+            pull_wait_secs: PULL_FALLBACK_WAIT_SECS,
         }
     }
 
@@ -638,6 +702,9 @@ impl Engine {
         let data_dir = self.data_dir.to_string_lossy().into_owned();
         let Some(file) = read_agent_file(&data_dir) else {
             self.session = None;
+            self.unestablished_sse = 0;
+            self.fallback_until = None;
+            self.pull_wait_secs = PULL_FALLBACK_WAIT_SECS;
             self.set_state(PushAgentState::Idle {
                 reason: "not registered (no push-agent.json)".to_string(),
             });
@@ -657,6 +724,9 @@ impl Engine {
                 revoked: false,
             });
             self.backoff_step = 0;
+            self.unestablished_sse = 0;
+            self.fallback_until = None;
+            self.pull_wait_secs = PULL_FALLBACK_WAIT_SECS;
         }
         if self.session.as_ref().is_some_and(|session| session.revoked) {
             self.set_state(PushAgentState::Revoked);
@@ -671,46 +741,182 @@ impl Engine {
             return false;
         }
 
+        if let Some(until) = self.fallback_until {
+            if tokio::time::Instant::now() < until {
+                return self.pull_tick().await;
+            }
+            tracing::info!("push agent: long-poll fallback window ended; probing SSE stream");
+            self.fallback_until = None;
+            self.unestablished_sse = 0;
+            self.pull_wait_secs = PULL_FALLBACK_WAIT_SECS;
+            self.backoff_step = 0;
+        }
+
         match self.stream_once().await {
             Ok(StreamOutcome::Stopped) => true,
             Ok(StreamOutcome::FileChanged) => false,
             Ok(StreamOutcome::Revoked) | Err(StreamError::Unauthorized) => {
-                tracing::info!(
-                    "push agent: push token rejected or revoked; waiting for re-registration"
-                );
-                if let Some(session) = self.session.as_mut() {
-                    session.revoked = true;
-                }
-                self.set_state(PushAgentState::Revoked);
+                self.mark_revoked();
                 false
             }
-            Err(StreamError::RateLimited) => {
-                tracing::info!("push agent: rate limited (429)");
+            Err(error) => {
+                if !error.established() {
+                    self.unestablished_sse = self.unestablished_sse.saturating_add(1);
+                    if self.unestablished_sse >= self.sse_fallback_threshold {
+                        tracing::info!(
+                            attempts = self.unestablished_sse,
+                            recovery_secs = self.sse_recovery_interval.as_secs(),
+                            "push agent: SSE unavailable before `: connected`; falling back to long-poll"
+                        );
+                        self.fallback_until =
+                            Some(tokio::time::Instant::now() + self.sse_recovery_interval);
+                        self.pull_wait_secs = PULL_FALLBACK_WAIT_SECS;
+                        self.backoff_step = 0;
+                        return if matches!(error, StreamError::RateLimited { .. }) {
+                            self.wait(RATE_LIMITED_WAIT).await
+                        } else {
+                            false
+                        };
+                    }
+                }
+                match error {
+                    StreamError::Unauthorized => unreachable!(),
+                    StreamError::RateLimited { .. } => {
+                        tracing::info!("push agent: rate limited (429)");
+                        self.wait(RATE_LIMITED_WAIT).await
+                    }
+                    StreamError::Unprocessable { .. } => {
+                        tracing::error!(
+                            "push agent: stream rejected as invalid (422) - a client bug"
+                        );
+                        let backoff = self.next_backoff();
+                        self.wait(backoff).await
+                    }
+                    StreamError::FirstFrameTimeout => {
+                        tracing::info!(
+                            "push agent: SSE `: connected` frame timed out; reconnecting"
+                        );
+                        let backoff = self.next_backoff();
+                        self.wait(backoff).await
+                    }
+                    StreamError::IdleTimeout { .. } => {
+                        tracing::info!("push agent: stream idle timeout; reconnecting");
+                        let backoff = self.next_backoff();
+                        self.wait(backoff).await
+                    }
+                    StreamError::FrameTooLarge { .. } => {
+                        tracing::warn!(
+                            max_bytes = self.max_frame_bytes,
+                            "push agent: SSE frame exceeded size cap; reconnecting"
+                        );
+                        let backoff = self.next_backoff();
+                        self.wait(backoff).await
+                    }
+                    StreamError::Other { detail, .. } => {
+                        tracing::info!("push agent: stream ended: {detail}");
+                        let backoff = self.next_backoff();
+                        self.wait(backoff).await
+                    }
+                }
+            }
+        }
+    }
+
+    fn mark_revoked(&mut self) {
+        tracing::info!("push agent: push token rejected or revoked; waiting for re-registration");
+        if let Some(session) = self.session.as_mut() {
+            session.revoked = true;
+        }
+        self.set_state(PushAgentState::Revoked);
+    }
+
+    async fn pull_tick(&mut self) -> bool {
+        let mut stop = self.stop.clone();
+        let retry = self.retry.clone();
+        let started = tokio::time::Instant::now();
+        let pulled = tokio::select! {
+            result = self.pull_once(self.pull_wait_secs) => Some(result),
+            _ = stop.wait_for(|stopped| *stopped) => return true,
+            _ = retry.notified() => None,
+        };
+        let Some(pulled) = pulled else {
+            self.force_retry();
+            return false;
+        };
+        match pulled {
+            Ok(response) => {
+                self.backoff_step = 0;
+                let empty = response.items.is_empty();
+                for item in response.items {
+                    self.deliver_item(item).await;
+                }
+                self.flush_acks().await;
+                if self.session.as_ref().is_some_and(|session| session.revoked) {
+                    self.set_state(PushAgentState::Revoked);
+                    return false;
+                }
+                if empty && started.elapsed() < Duration::from_secs(1) {
+                    return self.wait(FAST_EMPTY_PULL_PAUSE).await;
+                }
+                false
+            }
+            Err(PullError::Unauthorized) => {
+                self.mark_revoked();
+                false
+            }
+            Err(PullError::RateLimited) => {
+                tracing::info!("push agent: long-poll rate limited (429)");
                 self.wait(RATE_LIMITED_WAIT).await
             }
-            Err(StreamError::Unprocessable) => {
-                tracing::error!("push agent: stream rejected as invalid (422) - a client bug");
-                let backoff = self.next_backoff();
-                self.wait(backoff).await
-            }
-            Err(StreamError::IdleTimeout) => {
-                tracing::info!("push agent: stream idle timeout; reconnecting");
-                let backoff = self.next_backoff();
-                self.wait(backoff).await
-            }
-            Err(StreamError::FrameTooLarge) => {
-                tracing::warn!(
-                    max_bytes = self.max_frame_bytes,
-                    "push agent: SSE frame exceeded size cap; reconnecting"
+            Err(PullError::Unprocessable) if self.pull_wait_secs > PULL_LEGACY_WAIT_SECS => {
+                tracing::info!(
+                    legacy_wait = PULL_LEGACY_WAIT_SECS,
+                    "push agent: server rejected wait={}; clamping to legacy wait",
+                    self.pull_wait_secs
                 );
+                self.pull_wait_secs = PULL_LEGACY_WAIT_SECS;
+                false
+            }
+            Err(PullError::Unprocessable) => {
+                tracing::error!("push agent: pull rejected as invalid (422)");
                 let backoff = self.next_backoff();
                 self.wait(backoff).await
             }
-            Err(StreamError::Other(detail)) => {
-                tracing::info!("push agent: stream ended: {detail}");
+            Err(PullError::Other(detail)) => {
+                tracing::info!("push agent: pull failed: {detail}");
                 let backoff = self.next_backoff();
                 self.wait(backoff).await
             }
+        }
+    }
+
+    async fn pull_once(&self, wait_secs: u64) -> Result<PullResponse, PullError> {
+        let session = self.session.as_ref().ok_or(PullError::Unauthorized)?;
+        let mut url = crate::api::client_api(&session.file.api_base)
+            .endpoint(PATH_PUSH_PULL)
+            .map_err(|_| PullError::Other("api base unusable".to_string()))?;
+        let cursor = session.resume_cursor();
+        url.query_pairs_mut()
+            .append_pair("after", &cursor.to_string())
+            .append_pair("wait", &wait_secs.to_string());
+        let timeout = Duration::from_secs(wait_secs.saturating_add(PULL_HTTP_MARGIN_SECS));
+        let response = self
+            .http
+            .get(url)
+            .timeout(timeout)
+            .header("X-Push-Token", &session.file.push_token)
+            .send()
+            .await
+            .map_err(|error| PullError::Other(error.without_url().to_string()))?;
+        match response.status().as_u16() {
+            200 => response
+                .json::<PullResponse>()
+                .await
+                .map_err(|error| PullError::Other(format!("decode pull: {error}"))),
+            401 | 403 => Err(PullError::Unauthorized),
+            429 => Err(PullError::RateLimited),
+            422 => Err(PullError::Unprocessable),
+            status => Err(PullError::Other(format!("HTTP {status}"))),
         }
     }
 
@@ -735,7 +941,10 @@ impl Engine {
         let session = self.session.as_ref().ok_or(StreamError::Unauthorized)?;
         crate::api::client_api(&session.file.api_base)
             .endpoint(path)
-            .map_err(|_| StreamError::Other("api base unusable".to_string()))
+            .map_err(|_| StreamError::Other {
+                detail: "api base unusable".to_string(),
+                established: false,
+            })
     }
 
     async fn stream_once(&mut self) -> Result<StreamOutcome, StreamError> {
@@ -768,26 +977,44 @@ impl Engine {
         };
         let response = match opened {
             Ok(Ok(response)) => response,
-            Ok(Err(error)) => return Err(StreamError::Other(error.without_url().to_string())),
-            Err(_) => return Err(StreamError::Other("connect timeout".to_string())),
+            Ok(Err(error)) => {
+                return Err(StreamError::Other {
+                    detail: error.without_url().to_string(),
+                    established: false,
+                })
+            }
+            Err(_) => {
+                return Err(StreamError::Other {
+                    detail: "connect timeout".to_string(),
+                    established: false,
+                })
+            }
         };
 
         match response.status().as_u16() {
             200 => {}
             401 | 403 => return Err(StreamError::Unauthorized),
-            429 => return Err(StreamError::RateLimited),
-            422 => return Err(StreamError::Unprocessable),
-            status => return Err(StreamError::Other(format!("HTTP {status}"))),
+            429 => return Err(StreamError::RateLimited { established: false }),
+            422 => return Err(StreamError::Unprocessable { established: false }),
+            status => {
+                return Err(StreamError::Other {
+                    detail: format!("HTTP {status}"),
+                    established: false,
+                })
+            }
         }
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());
         if !is_event_stream(content_type) {
-            return Err(StreamError::Other(format!(
-                "unexpected content-type: {}",
-                content_type.unwrap_or("missing")
-            )));
+            return Err(StreamError::Other {
+                detail: format!(
+                    "unexpected content-type: {}",
+                    content_type.unwrap_or("missing")
+                ),
+                established: false,
+            });
         }
 
         self.consume_stream(response, &expected_file).await
@@ -799,6 +1026,7 @@ impl Engine {
         expected_file: &AgentFile,
     ) -> Result<StreamOutcome, StreamError> {
         let mut parser = SseParser::new(self.max_frame_bytes);
+        let first_frame_deadline = tokio::time::Instant::now() + self.first_frame_timeout;
         let mut idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
         let mut file_check = tokio::time::Instant::now() + IDLE_RECHECK;
         let mut saw_connected = false;
@@ -807,6 +1035,11 @@ impl Engine {
 
         loop {
             let mut stop = self.stop.clone();
+            let read_deadline = if saw_connected {
+                idle_deadline
+            } else {
+                first_frame_deadline
+            };
             let pending_deadline = self
                 .session
                 .as_ref()
@@ -815,7 +1048,7 @@ impl Engine {
 
             enum Wake {
                 Bytes(Result<Option<Vec<u8>>, reqwest::Error>),
-                Idle,
+                ReadDeadline,
                 Stop,
                 RetryNow,
                 PendingDue,
@@ -824,7 +1057,7 @@ impl Engine {
 
             let wake = tokio::select! {
                 chunk = response.chunk() => Wake::Bytes(chunk.map(|opt| opt.map(|b| b.to_vec()))),
-                _ = tokio::time::sleep_until(idle_deadline) => Wake::Idle,
+                _ = tokio::time::sleep_until(read_deadline) => Wake::ReadDeadline,
                 _ = stop.wait_for(|stopped| *stopped) => Wake::Stop,
                 _ = retry.notified() => Wake::RetryNow,
                 _ = async {
@@ -838,13 +1071,14 @@ impl Engine {
 
             match wake {
                 Wake::Stop => return Ok(StreamOutcome::Stopped),
-                Wake::Idle => {
-                    if saw_connected
-                        && connected_at.is_some_and(|since| since.elapsed() >= self.stable_after)
-                    {
+                Wake::ReadDeadline => {
+                    if !saw_connected {
+                        return Err(StreamError::FirstFrameTimeout);
+                    }
+                    if connected_at.is_some_and(|since| since.elapsed() >= self.stable_after) {
                         self.backoff_step = 0;
                     }
-                    return Err(StreamError::IdleTimeout);
+                    return Err(StreamError::IdleTimeout { established: true });
                 }
                 Wake::RetryNow => {
                     self.force_retry();
@@ -872,15 +1106,21 @@ impl Engine {
                     if bytes.is_empty() {
                         continue;
                     }
-                    idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                    if saw_connected {
+                        idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                    }
                     let frames = parser
                         .feed(&bytes)
-                        .map_err(|SseParseError::FrameTooLarge| StreamError::FrameTooLarge)?;
+                        .map_err(|SseParseError::FrameTooLarge| StreamError::FrameTooLarge {
+                            established: saw_connected,
+                        })?;
                     for frame in frames {
                         match frame {
                             SseFrame::Connected => {
                                 saw_connected = true;
+                                self.unestablished_sse = 0;
                                 connected_at.get_or_insert_with(tokio::time::Instant::now);
+                                idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
                             }
                             SseFrame::Comment => {
                                 if saw_connected {
@@ -889,9 +1129,11 @@ impl Engine {
                             }
                             SseFrame::Event { event, data } => match event.as_str() {
                                 "push" => {
-                                    if saw_connected {
-                                        self.backoff_step = 0;
-                                    }
+                                    saw_connected = true;
+                                    self.unestablished_sse = 0;
+                                    connected_at.get_or_insert_with(tokio::time::Instant::now);
+                                    idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                                    self.backoff_step = 0;
                                     match serde_json::from_str::<PushItem>(&data) {
                                         Ok(item) => {
                                             self.deliver_item(item).await;
@@ -937,7 +1179,10 @@ impl Engine {
                     {
                         self.backoff_step = 0;
                     }
-                    return Err(StreamError::Other("EOF".to_string()));
+                    return Err(StreamError::Other {
+                        detail: "EOF".to_string(),
+                        established: saw_connected,
+                    });
                 }
                 Wake::Bytes(Err(error)) => {
                     if saw_connected
@@ -945,7 +1190,10 @@ impl Engine {
                     {
                         self.backoff_step = 0;
                     }
-                    return Err(StreamError::Other(error.without_url().to_string()));
+                    return Err(StreamError::Other {
+                        detail: error.without_url().to_string(),
+                        established: saw_connected,
+                    });
                 }
             }
         }
@@ -1238,14 +1486,36 @@ mod tests {
         }
     }
 
-    fn start_custom(
-        dir: &str,
-        recorder: Arc<Recorder>,
+    #[derive(Clone)]
+    struct CustomOptions {
+        first_frame_timeout: Duration,
         idle_timeout: Duration,
         stable_after: Duration,
         backoff_steps: Vec<Duration>,
         max_frame_bytes: usize,
-    ) -> CustomRunning {
+        sse_fallback_threshold: u32,
+        sse_recovery_interval: Duration,
+    }
+
+    impl Default for CustomOptions {
+        fn default() -> Self {
+            Self {
+                first_frame_timeout: Duration::from_secs(5),
+                idle_timeout: Duration::from_secs(5),
+                stable_after: Duration::from_millis(50),
+                backoff_steps: vec![
+                    Duration::from_millis(30),
+                    Duration::from_millis(80),
+                    Duration::from_millis(200),
+                ],
+                max_frame_bytes: MAX_SSE_FRAME_BYTES,
+                sse_fallback_threshold: SSE_FALLBACK_THRESHOLD,
+                sse_recovery_interval: Duration::from_secs(60),
+            }
+        }
+    }
+
+    fn start_with(dir: &str, recorder: Arc<Recorder>, opts: CustomOptions) -> CustomRunning {
         let (stop_tx, stop_rx) = watch::channel(false);
         let retry = Arc::new(Notify::new());
         let retry_handle = retry.clone();
@@ -1256,10 +1526,13 @@ mod tests {
                 .build()
                 .unwrap();
             let mut engine = Engine::new(&data_dir, recorder, stop_rx, retry_handle);
-            engine.idle_timeout = idle_timeout;
-            engine.stable_after = stable_after;
-            engine.backoff_steps = backoff_steps;
-            engine.max_frame_bytes = max_frame_bytes;
+            engine.first_frame_timeout = opts.first_frame_timeout;
+            engine.idle_timeout = opts.idle_timeout;
+            engine.stable_after = opts.stable_after;
+            engine.backoff_steps = opts.backoff_steps;
+            engine.max_frame_bytes = opts.max_frame_bytes;
+            engine.sse_fallback_threshold = opts.sse_fallback_threshold;
+            engine.sse_recovery_interval = opts.sse_recovery_interval;
             rt.block_on(engine.run());
         });
         CustomRunning {
@@ -1267,6 +1540,27 @@ mod tests {
             retry,
             thread: Some(thread),
         }
+    }
+
+    fn start_custom(
+        dir: &str,
+        recorder: Arc<Recorder>,
+        idle_timeout: Duration,
+        stable_after: Duration,
+        backoff_steps: Vec<Duration>,
+        max_frame_bytes: usize,
+    ) -> CustomRunning {
+        start_with(
+            dir,
+            recorder,
+            CustomOptions {
+                idle_timeout,
+                stable_after,
+                backoff_steps,
+                max_frame_bytes,
+                ..CustomOptions::default()
+            },
+        )
     }
 
     fn acked(backend: &Backend) -> Vec<u64> {
@@ -1417,7 +1711,6 @@ mod tests {
             let mut statuses = backend.push_stream_statuses.lock().unwrap();
             statuses.push_back("502 Bad Gateway");
             statuses.push_back("502 Bad Gateway");
-            statuses.push_back("502 Bad Gateway");
         }
         let base = serve(backend.clone());
         let dir = temp_dir("ppvpn-agent-backoff");
@@ -1430,22 +1723,23 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_millis(50),
             vec![
-                Duration::from_millis(40),
-                Duration::from_millis(100),
-                Duration::from_millis(220),
+                Duration::from_millis(50),
+                Duration::from_millis(140),
+                Duration::from_millis(300),
             ],
             MAX_SSE_FRAME_BYTES,
         );
 
-        // 4th attempt opens the stream after 3 backoffs (~40 + 100 + 220 ms ±20%).
-        wait_until(|| backend.requests_matching("/push/stream").len() >= 4);
+        // 3rd attempt opens the stream after 2 escalating backoffs (~50 + 140 ms ±20%).
+        wait_until(|| backend.requests_matching("/push/stream").len() >= 3);
         assert!(
-            started.elapsed() >= Duration::from_millis(260),
+            started.elapsed() >= Duration::from_millis(140),
             "backoff waited across consecutive 502 failures"
         );
+        assert!(backend.requests_matching("/push/pull").is_empty());
 
-        // Let the 4th stream stay healthy past `stable_after` (50 ms), then
-        // drop it: backoff was reset to the first step (~40 ms).
+        // Let the 3rd stream stay healthy past `stable_after` (50 ms), then
+        // drop it: backoff was reset to the first step (~50 ms).
         std::thread::sleep(Duration::from_millis(80));
         let drop_at = Instant::now();
         backend
@@ -1453,12 +1747,150 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(StreamAction::Close);
-        wait_until(|| backend.requests_matching("/push/stream").len() >= 5);
+        wait_until(|| backend.requests_matching("/push/stream").len() >= 4);
         assert!(
             drop_at.elapsed() < Duration::from_millis(180),
             "backoff reset after stable connected stream"
         );
 
+        running.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gateway_normal_eof_rotation_keeps_short_backoff_without_falling_back() {
+        let backend = Backend::new();
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-agent-rotation");
+        write_file(&dir, &base, PUSH_TOKEN);
+        let recorder = Arc::new(Recorder::default());
+        let running = start_with(
+            &dir,
+            recorder.clone(),
+            CustomOptions {
+                stable_after: Duration::from_millis(30),
+                backoff_steps: vec![Duration::from_millis(25), Duration::from_millis(500)],
+                sse_fallback_threshold: 3,
+                ..CustomOptions::default()
+            },
+        );
+
+        wait_until(|| !backend.requests_matching("/push/stream").is_empty());
+        // Simulate 5 normal edge-gateway rotations after `: connected` + `stable_after`.
+        for expected in 2..=6 {
+            std::thread::sleep(Duration::from_millis(45));
+            let closed_at = Instant::now();
+            backend
+                .push_stream_actions
+                .lock()
+                .unwrap()
+                .push_back(StreamAction::Close);
+            wait_until(|| backend.requests_matching("/push/stream").len() >= expected);
+            assert!(
+                closed_at.elapsed() < Duration::from_millis(200),
+                "rotation {expected} reconnected on 0th-step short delay"
+            );
+        }
+        assert!(
+            backend.requests_matching("/push/pull").is_empty(),
+            "normal gateway rotations after `: connected` never trigger pull fallback"
+        );
+        backend.add_push(4, "2099-01-01T00:00:00Z");
+        wait_until(|| acked(&backend) == vec![4]);
+        running.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn repeated_unestablished_sse_falls_back_to_pull_and_recovers_sse() {
+        let backend = Backend::new();
+        *backend.push_pull_hold_cap.lock().unwrap() = Some(Duration::from_millis(40));
+        {
+            let mut statuses = backend.push_stream_statuses.lock().unwrap();
+            // Simulate 3 consecutive 503 PUSH_STREAM_BUSY responses before `: connected`.
+            statuses.push_back("503 Service Unavailable");
+            statuses.push_back("503 Service Unavailable");
+            statuses.push_back("503 Service Unavailable");
+        }
+        backend.add_push(1, "2099-01-01T00:00:00Z");
+        backend.add_push(2, "2099-01-01T00:00:00Z");
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-agent-fallback");
+        write_file(&dir, &base, PUSH_TOKEN);
+        let recorder = Arc::new(Recorder::default());
+        let running = start_with(
+            &dir,
+            recorder.clone(),
+            CustomOptions {
+                backoff_steps: vec![Duration::from_millis(20)],
+                sse_fallback_threshold: 3,
+                sse_recovery_interval: Duration::from_millis(180),
+                ..CustomOptions::default()
+            },
+        );
+
+        // After 3 failed SSE opens, falls back to /push/pull?after=0&wait=55 and delivers 1 & 2.
+        wait_until(|| {
+            !backend
+                .requests_matching("/push/pull?after=0&wait=55")
+                .is_empty()
+        });
+        wait_until(|| acked(&backend) == vec![1, 2] && cursor(&dir) == Some(2));
+        assert_eq!(recorder.last_state(), Some(PushAgentState::Running));
+
+        // Once the fallback window (180 ms) ends, automatically re-probes SSE
+        // with ?after=2 and Last-Event-ID: 2, and delivers live push 3 over SSE.
+        wait_until(|| !backend.requests_matching("/push/stream?after=2").is_empty());
+        let heads = backend.push_stream_heads.lock().unwrap().clone();
+        assert!(heads.last().unwrap().contains("last-event-id: 2"));
+        backend.add_push(3, "2099-01-01T00:00:00Z");
+        wait_until(|| acked(&backend) == vec![1, 2, 3] && cursor(&dir) == Some(3));
+        running.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_buffered_sse_times_out_first_frame_and_clamps_wait_for_legacy_pull() {
+        let backend = Backend::new();
+        // Simulate a proxy buffering SSE body (200 headers sent, `: connected` withheld)
+        // AND an un-upgraded server whose /push/pull rejects wait > 25 with 422.
+        backend
+            .push_stream_buffer_body
+            .store(true, Ordering::SeqCst);
+        *backend.push_pull_max_wait.lock().unwrap() = 25;
+        *backend.push_pull_hold_cap.lock().unwrap() = Some(Duration::from_millis(30));
+        backend.add_push(8, "2099-01-01T00:00:00Z");
+
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-agent-buffered-legacy");
+        write_file(&dir, &base, PUSH_TOKEN);
+        let recorder = Arc::new(Recorder::default());
+        let running = start_with(
+            &dir,
+            recorder.clone(),
+            CustomOptions {
+                first_frame_timeout: Duration::from_millis(35),
+                idle_timeout: Duration::from_secs(10),
+                backoff_steps: vec![Duration::from_millis(15)],
+                sse_fallback_threshold: 3,
+                sse_recovery_interval: Duration::from_secs(30),
+                ..CustomOptions::default()
+            },
+        );
+
+        // 3 fast first-frame timeouts -> tries wait=55 (422) -> clamps to wait=25 (200) -> delivers 8!
+        wait_until(|| {
+            !backend
+                .requests_matching("/push/pull?after=0&wait=55")
+                .is_empty()
+        });
+        wait_until(|| {
+            !backend
+                .requests_matching("/push/pull?after=0&wait=25")
+                .is_empty()
+        });
+        wait_until(|| acked(&backend) == vec![8] && cursor(&dir) == Some(8));
+        assert_eq!(recorder.shown_ids(), vec![8]);
         running.stop();
         let _ = std::fs::remove_dir_all(dir);
     }

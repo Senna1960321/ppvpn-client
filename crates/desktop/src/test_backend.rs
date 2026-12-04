@@ -47,6 +47,12 @@ pub(crate) struct Backend {
     pub(crate) push_stream_ping: Mutex<Option<Duration>>,
     /// Format `event: push` payloads across multiple `data:` lines.
     pub(crate) push_stream_multiline: AtomicBool,
+    /// Send `200 text/event-stream` headers and withhold `: connected` (proxy buffering).
+    pub(crate) push_stream_buffer_body: AtomicBool,
+    /// Maximum `wait` accepted by `GET /api/v1/push/pull` (`90` new, `25` legacy).
+    pub(crate) push_pull_max_wait: Mutex<u64>,
+    /// Optional cap on how long `GET /api/v1/push/pull` actually blocks in tests.
+    pub(crate) push_pull_hold_cap: Mutex<Option<Duration>>,
     /// Status for `POST /devices/register` (e.g. 403 before the scope).
     pub(crate) register_status: Mutex<Option<&'static str>>,
     /// Bodies of `POST /devices/register` and `/devices/unregister`.
@@ -73,6 +79,7 @@ impl Backend {
         let backend = Self::default();
         *backend.push_token.lock().unwrap() = PUSH_TOKEN.to_string();
         *backend.push_stream_ping.lock().unwrap() = Some(Duration::from_secs(45));
+        *backend.push_pull_max_wait.lock().unwrap() = 90;
         Arc::new(backend)
     }
 
@@ -269,6 +276,37 @@ impl Backend {
                 ("200 OK", r#"{"message":"device unregistered"}"#.into())
             }
             ("DELETE", "/api/v1/devices/42") => ("204 No Content", String::new()),
+            ("GET", "/api/v1/push/pull") => {
+                let after = param("after").unwrap_or(0);
+                let wait = param("wait").unwrap_or(25);
+                let max_wait = *self.push_pull_max_wait.lock().unwrap();
+                if wait > max_wait {
+                    return ("422 Unprocessable Entity", "{}".into());
+                }
+                let requested = Duration::from_secs(wait);
+                let hold = self
+                    .push_pull_hold_cap
+                    .lock()
+                    .unwrap()
+                    .map_or(requested, |cap| requested.min(cap));
+                let deadline = Instant::now() + hold;
+                loop {
+                    let items = self.pending_push(after);
+                    if !items.is_empty() || Instant::now() >= deadline {
+                        let items: Vec<Value> = items.into_iter().take(50).collect();
+                        let cursor = items
+                            .iter()
+                            .filter_map(|item| item["id"].as_u64())
+                            .max()
+                            .unwrap_or(after);
+                        return (
+                            "200 OK",
+                            json!({"items": items, "cursor": cursor}).to_string(),
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
             ("POST", "/api/v1/push/ack") => {
                 let request: Value = serde_json::from_str(body).unwrap_or_default();
                 let ids: Vec<u64> = request["ids"]
@@ -326,11 +364,31 @@ impl Backend {
             .and_then(|value| value.trim().parse::<u64>().ok());
         let mut sent_up_to = after_query.or(after_header).unwrap_or(0);
 
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n: connected\n\n";
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
         if socket.write_all(head.as_bytes()).is_err() || socket.flush().is_err() {
             return;
         }
         let _ = socket.set_read_timeout(Some(Duration::from_millis(15)));
+        if self.push_stream_buffer_body.load(Ordering::SeqCst) {
+            let mut probe = [0u8; 1];
+            loop {
+                match socket.read(&mut probe) {
+                    Ok(0) => return,
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => return,
+                }
+            }
+        }
+        if socket.write_all(b": connected\n\n").is_err() || socket.flush().is_err() {
+            return;
+        }
         let mut last_ping = Instant::now();
         loop {
             for item in self.pending_push(sent_up_to) {

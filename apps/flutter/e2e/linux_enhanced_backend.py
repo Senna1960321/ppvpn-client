@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 NODE_IP = "10.243.0.2"
 NODE_PORT = 8388
@@ -130,6 +130,11 @@ def handler(state, log):
                         self.wfile.flush()
                 except OSError:
                     return
+            elif url.path == "/api/v1/push/pull":
+                query = parse_qs(url.query)
+                after = int((query.get("after") or ["0"])[0] or 0)
+                time.sleep(min(int((query.get("wait") or ["0"])[0] or 0), 5))
+                self.reply(200, {"items": [], "cursor": after})
             else:
                 self.reply(404, {"code": "NOT_FOUND"})
 
