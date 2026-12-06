@@ -31,6 +31,7 @@ Copy-Item (Join-Path $PSScriptRoot 'update_fullscreen.h') (Join-Path $source 'sr
 $nugetFeed = Join-Path $Work 'winsparkle-nuget-feed'
 Remove-Item -Recurse -Force $nugetFeed -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $nugetFeed | Out-Null
+$nugetFeed = (Resolve-Path -LiteralPath $nugetFeed).Path
 $pinnedNuGetPackages = @(
   @{ Id = 'gettext.tools'; Version = '0.23.1'; Sha256 = '5ebe03ccaacf61adb1854e444627ff41c8f03945e48a3af08c21d5c80e4a33fe' },
   @{ Id = 'microsoft.web.webview2'; Version = '1.0.3124.44'; Sha256 = '31d61a59a5d5ae2ef5dcb9f175b626c1d64218217f879701ec73ed8fd74b65ae' }
@@ -40,22 +41,24 @@ foreach ($pkg in $pinnedNuGetPackages) {
   $dest = Join-Path $nugetFeed $file
   Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$($pkg.Id)/$($pkg.Version)/$file" -OutFile $dest
   $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash.ToLowerInvariant()
-  if ($actual -ne $pkg.Sha256) { throw "$file: sha256 mismatch ($actual != $($pkg.Sha256))" }
+  if ($actual -ne $pkg.Sha256) { throw "${file}: sha256 mismatch ($actual != $($pkg.Sha256))" }
 }
 $nugetConfig = Join-Path $nugetFeed 'NuGet.Config'
+$escapedFeed = [System.Security.SecurityElement]::Escape($nugetFeed)
 [System.IO.File]::WriteAllText($nugetConfig, @"
 <?xml version="1.0" encoding="utf-8"?>
 <configuration>
   <packageSources>
     <clear />
-    <add key="pinned" value="." />
+    <add key="pinned" value="$escapedFeed" />
   </packageSources>
 </configuration>
 "@, [System.Text.UTF8Encoding]::new($false))
-Remove-Item -Recurse -Force (Join-Path $source 'packages') -ErrorAction SilentlyContinue
+$packagesDir = Join-Path (Resolve-Path -LiteralPath $source).Path 'packages'
+Remove-Item -Recurse -Force $packagesDir -ErrorAction SilentlyContinue
 Push-Location $source
 try {
-  nuget restore WinSparkle.sln -NonInteractive -ConfigFile $nugetConfig -PackagesDirectory (Join-Path $source 'packages')
+  nuget restore WinSparkle.sln -NonInteractive -ConfigFile $nugetConfig -PackagesDirectory $packagesDir
   if ($LASTEXITCODE) { throw 'WinSparkle NuGet restore failed' }
   # Same supported MSBuild path as upstream. Dwmapi supplies physical frame bounds.
   $msbuild = Get-Command MSBuild.exe -ErrorAction SilentlyContinue
