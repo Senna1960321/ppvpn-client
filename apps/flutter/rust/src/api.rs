@@ -631,6 +631,14 @@ pub fn api_override_allowed() -> bool {
     crate::settings::API_OVERRIDE_ALLOWED
 }
 
+/// Whether this build honours end-to-end test environment variables
+/// (`PPVPN_FLUTTER_E2E`, `PPVPN_FLUTTER_HOME`, `PPVPN_API_BASE` override):
+/// debug and CI test builds only; off in shipping release builds.
+#[frb(sync)]
+pub fn test_env_allowed() -> bool {
+    crate::dirs::TEST_ENV_ALLOWED
+}
+
 /// The saved settings, defaults when there are none. Works before
 /// [`start`] (the API override is for it).
 #[frb(sync)]

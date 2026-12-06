@@ -13,6 +13,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import 'app_state.dart';
 import 'src/rust/api.dart' as rust;
 
@@ -21,6 +23,7 @@ void _say(String line) => stdout.writeln('E2E $line');
 /// Starts the switch's driver when PPVPN_FLUTTER_E2E asks for it; [quit] is
 /// the tray's Quit.
 void startE2e(AppState app, Future<void> Function() quit) {
+  if (!kDebugMode && !rust.testEnvAllowed()) return;
   final mode = Platform.environment['PPVPN_FLUTTER_E2E'];
   if (mode == null || mode.isEmpty) return;
   if (mode != 'enhanced') {

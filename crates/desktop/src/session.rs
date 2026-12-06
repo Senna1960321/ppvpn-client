@@ -1746,7 +1746,11 @@ mod tests {
             );
             assert_eq!(
                 store.stored().unwrap(),
-                serde_json::json!({"version": 1, "active_refresh": "jyr_new_session"})
+                serde_json::json!({
+                    "version": 1,
+                    "api_base": client.config.api_base,
+                    "active_refresh": "jyr_new_session"
+                })
             );
             assert_eq!(client.snapshot().auth, AuthState::SignedIn);
             assert_eq!(crate::device::read_agent_file(&dir), Some(registration));

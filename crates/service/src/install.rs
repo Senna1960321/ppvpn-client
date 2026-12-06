@@ -421,7 +421,11 @@ const INSTALL_DIR: &str = "/usr/lib/ppvpn-service";
 // protocol.rs, core.rs and logfile.rs (systemd keeps LogsDirectory= when the
 // service stops; the uninstaller leaves it too). On SIGTERM the service
 // refuses new Connects (stopping state) and shuts its TUN instance down.
-#[cfg(target_os = "linux")]
+// ProtectProc/ProcSubset, PrivateDevices and ProtectKernelTunables stay off:
+// peer validation reads /proc/<pid>/{exe,ns/mnt} and /proc/1/ns/mnt, sail
+// opens /dev/net/tun and checks systemd-resolved's netns, and IPv6 bring-up
+// writes /proc/sys/net/ipv6/conf/<tun>/disable_ipv6.
+#[cfg(any(target_os = "linux", test))]
 const UNIT: &str = r#"[Unit]
 Description=PPVPN privileged service
 After=network-online.target
@@ -444,6 +448,15 @@ StateDirectory=ppvpn
 StateDirectoryMode=0700
 LogsDirectory=ppvpn
 LogsDirectoryMode=0700
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
 
 [Install]
 WantedBy=multi-user.target
@@ -609,5 +622,33 @@ mod tests {
         assert_eq!(after.mode() & 0o777, 0o544);
         assert!(!dir.join(".target.new").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn systemd_unit_enables_sandboxing_compatible_with_tun_and_peer_checks() {
+        for required in [
+            "NoNewPrivileges=yes",
+            "RestrictSUIDSGID=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "PrivateTmp=yes",
+            "ProtectKernelModules=yes",
+            "ProtectKernelLogs=yes",
+            "ProtectControlGroups=yes",
+            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE",
+            "RuntimeDirectory=ppvpn",
+            "StateDirectory=ppvpn",
+            "LogsDirectory=ppvpn",
+        ] {
+            assert!(super::UNIT.contains(required), "missing {required}");
+        }
+        for forbidden in [
+            "ProtectProc=",
+            "ProcSubset=",
+            "PrivateDevices=yes",
+            "ProtectKernelTunables=yes",
+        ] {
+            assert!(!super::UNIT.contains(forbidden), "incompatible {forbidden}");
+        }
     }
 }

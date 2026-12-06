@@ -127,6 +127,65 @@ fn allow_unsigned_windows_client() -> bool {
 struct Caller {
     pid: u32,
     user: Option<String>,
+    /// Linux only: `/proc/<pid>/exe` carried a `" (deleted)"` suffix after an
+    /// in-place package upgrade. Such a process may only query, renew, watch or
+    /// disconnect an active session it already owns, and must restart before
+    /// starting a new connection.
+    replaced_image: bool,
+}
+
+/// `(session_id, client_pid)` of the most recently connected session, used to
+/// verify that a replaced-on-disk Linux client (`" (deleted)"`) only manages
+/// the active session it established before the package upgrade.
+static ACTIVE_OWNER_PID: Lazy<Mutex<Option<(String, u32)>>> = Lazy::new(|| Mutex::new(None));
+
+pub const CLIENT_IMAGE_REPLACED: &str = "CLIENT_IMAGE_REPLACED";
+
+/// Pure policy check for a client whose on-disk executable was replaced since
+/// launch (`Caller::replaced_image == true`).
+fn replaced_client_command_allowed(
+    command: &Command,
+    request_session_id: Option<&str>,
+    caller_pid: u32,
+    active_session: Option<(&str, u32)>,
+) -> bool {
+    let Some((active_id, active_pid)) = active_session else {
+        return false;
+    };
+    if active_pid != caller_pid {
+        return false;
+    }
+    match command {
+        Command::Handshake => true,
+        Command::GetVersion | Command::GetStatus => true,
+        Command::RenewLease | Command::Disconnect | Command::Watch | Command::CoreApi => {
+            request_session_id == Some(active_id)
+        }
+        Command::Connect | Command::UpdateProfile | Command::InstallUpdate => false,
+    }
+}
+
+fn request_session_id(req: &Request) -> Option<String> {
+    req.payload
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+fn check_replaced_client(req: &Request, caller: &Caller) -> bool {
+    if !caller.replaced_image {
+        return true;
+    }
+    let recorded = ACTIVE_OWNER_PID.lock().clone();
+    let live_session_id = CORE.lock().status(caller.user.as_deref()).session_id;
+    let active = match (recorded.as_ref(), live_session_id.as_deref()) {
+        (Some((recorded_id, pid)), Some(live_id)) if recorded_id == live_id => {
+            Some((recorded_id.as_str(), *pid))
+        }
+        _ => None,
+    };
+    let req_session = request_session_id(req);
+    replaced_client_command_allowed(&req.command, req_session.as_deref(), caller.pid, active)
 }
 
 #[derive(Clone)]
@@ -254,6 +313,13 @@ fn admit(req: &Request, caller: &Caller, stopping: bool) -> Result<Admission> {
             &auth.key,
         )?));
     }
+    if !check_replaced_client(req, caller) {
+        return Ok(Admission::Refused(signed_error(
+            req.id.clone(),
+            CLIENT_IMAGE_REPLACED,
+            &auth.key,
+        )?));
+    }
     Ok(Admission::Authorized(auth))
 }
 
@@ -289,8 +355,12 @@ fn handle_with(req: Request, caller: &Caller, stopping: bool) -> Result<Response
                 Ok(p) => p,
                 Err(e) => return signed_error(req.id, format!("bad payload: {e}"), &auth.key),
             };
+            let connected_session = payload.session.session_id.clone();
             match crate::update::guard_connect(|| CORE.lock().connect(payload, caller_user)) {
-                Ok(pid) => signed_ok(req.id, serde_json::json!({ "pid": pid }), &auth.key),
+                Ok(pid) => {
+                    *ACTIVE_OWNER_PID.lock() = Some((connected_session, caller.pid));
+                    signed_ok(req.id, serde_json::json!({ "pid": pid }), &auth.key)
+                }
                 Err(e) => signed_error(req.id, e.to_string(), &auth.key),
             }
         }
@@ -325,8 +395,18 @@ fn handle_with(req: Request, caller: &Caller, stopping: bool) -> Result<Response
                     return signed_error(req.id, format!("bad payload: {error}"), &auth.key)
                 }
             };
+            let disconnected_session = session.session_id.clone();
             match CORE.lock().disconnect(&session, caller_user) {
-                Ok(()) => signed_ok(req.id, serde_json::json!({}), &auth.key),
+                Ok(()) => {
+                    let mut owner = ACTIVE_OWNER_PID.lock();
+                    if owner
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == &disconnected_session)
+                    {
+                        *owner = None;
+                    }
+                    signed_ok(req.id, serde_json::json!({}), &auth.key)
+                }
                 Err(error) => signed_error(req.id, error.to_string(), &auth.key),
             }
         }
@@ -719,175 +799,334 @@ fn signed_error(id: String, error: impl Into<String>, key: &[u8]) -> Result<Resp
     Response::signed_with(id, false, None, Some(error.into()), key)
 }
 
+/// Client access mask granted to `Authenticated Users` on the Windows named
+/// pipe: read/write framing bytes, read pipe attributes, and wait/synchronize.
+/// Excludes `FILE_CREATE_PIPE_INSTANCE` (`0x0004`, included in `GENERIC_WRITE`
+/// and `FILE_GENERIC_WRITE`), `WRITE_DAC`, and `WRITE_OWNER`.
+#[cfg(any(windows, test))]
+const PIPE_CLIENT_ACCESS: u32 = 0x0001 | 0x0002 | 0x0080 | 0x0010_0000;
+
 #[cfg(windows)]
-pub async fn run_ipc_server() -> Result<()> {
-    use log::{error, info};
+const _: () = {
+    use winapi::um::winnt::{
+        FILE_CREATE_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA,
+        SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    };
+    assert!(
+        PIPE_CLIENT_ACCESS
+            == (FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+    );
+    assert!(PIPE_CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE == 0);
+    assert!(PIPE_CLIENT_ACCESS & WRITE_DAC == 0);
+    assert!(PIPE_CLIENT_ACCESS & WRITE_OWNER == 0);
+};
+
+#[cfg(windows)]
+struct PipeHandle(winapi::shared::ntdef::HANDLE);
+
+// SAFETY: a Win32 kernel named-pipe handle is process-wide and safe to move
+// across threads between async suspension points and blocking workers.
+#[cfg(windows)]
+unsafe impl Send for PipeHandle {}
+
+#[cfg(windows)]
+impl PipeHandle {
+    fn into_raw(self) -> winapi::shared::ntdef::HANDLE {
+        let raw = self.0;
+        std::mem::forget(self);
+        raw
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PipeHandle {
+    fn drop(&mut self) {
+        use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Creates one server instance of `pipe_name` with a protected least-privilege
+/// DACL (`LocalSystem` and `Administrators`: `GENERIC_ALL`; `Authenticated Users`:
+/// [`PIPE_CLIENT_ACCESS`]). When `first_instance` is `true`, passes
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE` so creation fails if another process has
+/// pre-created or still holds an instance of the same pipe name.
+#[cfg(windows)]
+fn create_pipe_instance(
+    pipe_name: &str,
+    first_instance: bool,
+) -> std::result::Result<PipeHandle, u32> {
     use std::ffi::OsStr;
-    use std::fs::File;
     use std::mem;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawHandle;
     use std::ptr;
-    use tokio::task::spawn_blocking;
-    use winapi::shared::winerror::ERROR_PIPE_CONNECTED;
     use winapi::um::accctrl::{
         EXPLICIT_ACCESS_W, SET_ACCESS, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
     };
     use winapi::um::aclapi::SetEntriesInAclW;
     use winapi::um::errhandlingapi::GetLastError;
-    use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
+    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
     use winapi::um::minwinbase::SECURITY_ATTRIBUTES;
-    use winapi::um::namedpipeapi::{ConnectNamedPipe, CreateNamedPipeW};
+    use winapi::um::namedpipeapi::CreateNamedPipeW;
     use winapi::um::securitybaseapi::{
-        AllocateAndInitializeSid, FreeSid, InitializeSecurityDescriptor, SetSecurityDescriptorDacl,
+        AllocateAndInitializeSid, FreeSid, InitializeSecurityDescriptor,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
     };
     use winapi::um::winbase::{
-        LocalFree, PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        LocalFree, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use winapi::um::winnt::{
-        GENERIC_ALL, PSID, SECURITY_AUTHENTICATED_USER_RID, SECURITY_DESCRIPTOR,
-        SECURITY_DESCRIPTOR_REVISION, SECURITY_NT_AUTHORITY, SID_IDENTIFIER_AUTHORITY,
+        DOMAIN_ALIAS_RID_ADMINS, GENERIC_ALL, PACL, PSID, SECURITY_AUTHENTICATED_USER_RID,
+        SECURITY_BUILTIN_DOMAIN_RID, SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_REVISION,
+        SECURITY_LOCAL_SYSTEM_RID, SECURITY_NT_AUTHORITY, SE_DACL_PROTECTED,
+        SID_IDENTIFIER_AUTHORITY,
     };
 
+    struct FreeSidGuard(PSID);
+    impl Drop for FreeSidGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    FreeSid(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalFreeGuard(PACL);
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0.cast());
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let mut sd: SECURITY_DESCRIPTOR = mem::zeroed();
+        if InitializeSecurityDescriptor(
+            (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+            SECURITY_DESCRIPTOR_REVISION,
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
+
+        let mut nt_authority = SID_IDENTIFIER_AUTHORITY {
+            Value: SECURITY_NT_AUTHORITY,
+        };
+
+        let mut system_sid: PSID = ptr::null_mut();
+        if AllocateAndInitializeSid(
+            &mut nt_authority,
+            1,
+            SECURITY_LOCAL_SYSTEM_RID,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut system_sid,
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
+        let system_sid = FreeSidGuard(system_sid);
+
+        let mut admins_sid: PSID = ptr::null_mut();
+        if AllocateAndInitializeSid(
+            &mut nt_authority,
+            2,
+            SECURITY_BUILTIN_DOMAIN_RID,
+            DOMAIN_ALIAS_RID_ADMINS,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut admins_sid,
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
+        let admins_sid = FreeSidGuard(admins_sid);
+
+        let mut auth_users_sid: PSID = ptr::null_mut();
+        if AllocateAndInitializeSid(
+            &mut nt_authority,
+            1,
+            SECURITY_AUTHENTICATED_USER_RID,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut auth_users_sid,
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
+        let auth_users_sid = FreeSidGuard(auth_users_sid);
+
+        let entry = |sid: PSID, permissions: u32| EXPLICIT_ACCESS_W {
+            grfAccessPermissions: permissions,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: 0,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: ptr::null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                ptstrName: sid.cast(),
+            },
+        };
+        let mut entries = [
+            entry(system_sid.0, GENERIC_ALL),
+            entry(admins_sid.0, GENERIC_ALL),
+            entry(auth_users_sid.0, PIPE_CLIENT_ACCESS),
+        ];
+
+        let mut acl: PACL = ptr::null_mut();
+        let acl_status = SetEntriesInAclW(
+            entries.len() as u32,
+            entries.as_mut_ptr(),
+            ptr::null_mut(),
+            &mut acl,
+        );
+        let acl = LocalFreeGuard(acl);
+        if acl_status != 0 {
+            return Err(acl_status);
+        }
+
+        if SetSecurityDescriptorDacl((&mut sd as *mut SECURITY_DESCRIPTOR).cast(), 1, acl.0, 0) == 0
+        {
+            return Err(GetLastError());
+        }
+        if SetSecurityDescriptorControl(
+            (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+            SE_DACL_PROTECTED,
+            SE_DACL_PROTECTED,
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
+
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+            bInheritHandle: 0,
+        };
+        let wide: Vec<u16> = OsStr::new(pipe_name).encode_wide().chain(Some(0)).collect();
+        let open_mode = PIPE_ACCESS_DUPLEX
+            | if first_instance {
+                FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                0
+            };
+        let handle = CreateNamedPipeW(
+            wide.as_ptr(),
+            open_mode,
+            // Byte mode: a frame's length and body may arrive in one
+            // write or two, and reads may return partial data; the
+            // framing below does not depend on message boundaries.
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            4096,
+            4096,
+            0,
+            &mut sa,
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(GetLastError());
+        }
+        Ok(PipeHandle(handle))
+    }
+}
+
+#[cfg(windows)]
+async fn acquire_first_pipe_instance() -> PipeHandle {
+    loop {
+        match create_pipe_instance(IPC_PIPE_NAME, true) {
+            Ok(pipe) => return pipe,
+            Err(err) => {
+                log::error!(
+                    "CreateNamedPipeW (first instance) on {IPC_PIPE_NAME} failed (win32 error {err}); \
+                     refusing to share an existing pipe instance, retrying in 200ms"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub async fn run_ipc_server() -> Result<()> {
+    use log::{error, info};
+    use std::fs::File;
+    use std::os::windows::io::FromRawHandle;
+    use std::ptr;
+    use tokio::task::spawn_blocking;
+    use winapi::shared::winerror::ERROR_PIPE_CONNECTED;
+    use winapi::um::errhandlingapi::GetLastError;
+    use winapi::um::namedpipeapi::ConnectNamedPipe;
+
+    // Claim the initial instance exclusively (`FILE_FLAG_FIRST_PIPE_INSTANCE`)
+    // and always create the successor listener before releasing the current
+    // handle so the kernel pipe object never drops to zero server instances.
+    let mut listening = acquire_first_pipe_instance().await;
     info!("IPC server listening on {IPC_PIPE_NAME}");
 
     loop {
-        let pipe_handle = unsafe {
-            let mut sd: SECURITY_DESCRIPTOR = mem::zeroed();
-            let mut authenticated_users_sid: PSID = ptr::null_mut();
-            let mut acl = ptr::null_mut();
+        let connect = unsafe { ConnectNamedPipe(listening.0, ptr::null_mut()) };
+        let last_err = unsafe { GetLastError() };
 
-            if InitializeSecurityDescriptor(
-                &mut sd as *mut SECURITY_DESCRIPTOR as *mut _,
-                SECURITY_DESCRIPTOR_REVISION,
-            ) == 0
-            {
-                error!("InitializeSecurityDescriptor failed: {}", GetLastError());
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                continue;
+        // Create the replacement listener while `listening` is still open.
+        let next_listening = match create_pipe_instance(IPC_PIPE_NAME, false) {
+            Ok(next) => Some(next),
+            Err(err) => {
+                error!("CreateNamedPipeW (next instance) failed: {err}");
+                None
             }
-
-            let mut sia = SID_IDENTIFIER_AUTHORITY {
-                Value: SECURITY_NT_AUTHORITY,
-            };
-
-            if AllocateAndInitializeSid(
-                &mut sia as *mut SID_IDENTIFIER_AUTHORITY,
-                1,
-                SECURITY_AUTHENTICATED_USER_RID,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                &mut authenticated_users_sid,
-            ) == 0
-            {
-                error!("AllocateAndInitializeSid failed: {}", GetLastError());
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                continue;
-            }
-
-            let mut ea = EXPLICIT_ACCESS_W {
-                grfAccessPermissions: GENERIC_ALL,
-                grfAccessMode: SET_ACCESS,
-                grfInheritance: 0,
-                Trustee: TRUSTEE_W {
-                    pMultipleTrustee: ptr::null_mut(),
-                    MultipleTrusteeOperation: 0,
-                    TrusteeForm: TRUSTEE_IS_SID,
-                    TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
-                    ptstrName: authenticated_users_sid as *mut _,
-                },
-            };
-
-            if SetEntriesInAclW(
-                1,
-                &mut ea as *mut EXPLICIT_ACCESS_W,
-                ptr::null_mut(),
-                &mut acl,
-            ) != 0
-            {
-                error!("SetEntriesInAclW failed");
-                FreeSid(authenticated_users_sid);
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                continue;
-            }
-
-            if SetSecurityDescriptorDacl(&mut sd as *mut SECURITY_DESCRIPTOR as *mut _, 1, acl, 0)
-                == 0
-            {
-                error!("SetSecurityDescriptorDacl failed: {}", GetLastError());
-                LocalFree(acl as *mut _);
-                FreeSid(authenticated_users_sid);
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                continue;
-            }
-
-            let mut sa = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: &mut sd as *mut SECURITY_DESCRIPTOR as *mut _,
-                bInheritHandle: 0,
-            };
-
-            let wide: Vec<u16> = OsStr::new(IPC_PIPE_NAME)
-                .encode_wide()
-                .chain(Some(0))
-                .collect();
-
-            let handle = CreateNamedPipeW(
-                wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                // Byte mode: a frame's length and body may arrive in one
-                // write or two, and reads may return partial data; the
-                // framing below does not depend on message boundaries.
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                4096,
-                4096,
-                0,
-                &mut sa,
-            );
-
-            if !acl.is_null() {
-                LocalFree(acl as *mut _);
-            }
-            if !authenticated_users_sid.is_null() {
-                FreeSid(authenticated_users_sid);
-            }
-            handle
         };
 
-        if pipe_handle == INVALID_HANDLE_VALUE {
-            let err = unsafe { GetLastError() };
-            error!("CreateNamedPipeW failed: {err}");
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            continue;
-        }
-
-        let connect = unsafe { ConnectNamedPipe(pipe_handle, ptr::null_mut()) };
-        let last_err = unsafe { GetLastError() };
+        let connected = listening;
         if connect == 0 && last_err != ERROR_PIPE_CONNECTED {
             error!("ConnectNamedPipe failed: {last_err}");
-            unsafe { CloseHandle(pipe_handle) };
+            drop(connected);
+            listening = match next_listening {
+                Some(next) => next,
+                None => acquire_first_pipe_instance().await,
+            };
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             continue;
         }
 
-        let caller = match validate_windows_client(pipe_handle) {
+        let caller = match validate_windows_client(connected.0) {
             Ok(caller) => caller,
             Err(error) => {
                 error!("reject named-pipe client: {error}");
-                unsafe { CloseHandle(pipe_handle) };
+                drop(connected);
+                listening = match next_listening {
+                    Some(next) => next,
+                    None => acquire_first_pipe_instance().await,
+                };
                 continue;
             }
         };
 
-        let mut pipe = unsafe { File::from_raw_handle(pipe_handle as _) };
-
+        let mut pipe = unsafe { File::from_raw_handle(connected.into_raw() as _) };
         spawn_blocking(move || {
             if let Err(error) = serve_connection(&mut pipe, &caller, None) {
                 error!(
@@ -896,6 +1135,11 @@ pub async fn run_ipc_server() -> Result<()> {
                 );
             }
         });
+
+        listening = match next_listening {
+            Some(next) => next,
+            None => acquire_first_pipe_instance().await,
+        };
     }
 }
 
@@ -971,6 +1215,7 @@ fn validate_windows_client(pipe_handle: winapi::shared::ntdef::HANDLE) -> Result
     Ok(Caller {
         pid: process_id,
         user,
+        replaced_image: false,
     })
 }
 
@@ -1414,7 +1659,11 @@ pub async fn run_ipc_server() -> Result<()> {
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
                     spawn_unix_connection(stream, (), &inflight, |()| {
-                        Ok(Caller { pid: 0, user: None })
+                        Ok(Caller {
+                            pid: 0,
+                            user: None,
+                            replaced_image: false,
+                        })
                     });
                 }
             }
@@ -1509,6 +1758,7 @@ fn validate_macos_peer(peer: &MacosPeer) -> Result<Caller> {
     let caller = Caller {
         pid: pid as u32,
         user: Some(peer.euid.to_string()),
+        replaced_image: false,
     };
     let bytes: Vec<u8> = peer
         .audit_token
@@ -1628,46 +1878,95 @@ fn peer_linux_credentials(stream: &std::os::unix::net::UnixStream) -> Result<Lin
     })
 }
 
+#[cfg(target_os = "linux")]
+fn linux_mnt_ns_id(path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// Rejects unprivileged mount-namespace bind-mount spoofing (`CLONE_NEWUSER |
+/// CLONE_NEWNS`): the peer must share either the host PID 1 initial mount
+/// namespace (when `ppvpn-service` runs in its own systemd sandbox mount
+/// namespace) or `ppvpn-service`'s own privileged mount namespace (direct root
+/// launch or `ip netns exec` end-to-end tests).
+#[cfg(any(target_os = "linux", test))]
+fn linux_mount_ns_allowed(
+    peer: (u64, u64),
+    pid1: Option<(u64, u64)>,
+    service: Option<(u64, u64)>,
+) -> bool {
+    pid1.is_some_and(|id| id == peer) || service.is_some_and(|id| id == peer)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_inode_matches(exe: (u64, u64), installed: (u64, u64)) -> bool {
+    exe == installed
+}
+
 /// Same policy as macOS: the peer PID must be running the installed PPVPN
-/// executable, which only root can replace.
+/// executable in a trusted mount namespace, verified by `(dev, ino)` against
+/// `/usr/lib/ppvpn/ppvpn`.
 #[cfg(target_os = "linux")]
 fn validate_linux_peer(peer: &LinuxPeer) -> Result<Caller> {
     use anyhow::anyhow;
     use std::os::unix::fs::MetadataExt;
 
     let pid = peer.pid;
+    let peer_mnt = linux_mnt_ns_id(&format!("/proc/{pid}/ns/mnt"))
+        .ok_or_else(|| anyhow!("CLIENT_MOUNT_NS_UNAVAILABLE"))?;
+    let pid1_mnt = linux_mnt_ns_id("/proc/1/ns/mnt");
+    let self_mnt = linux_mnt_ns_id("/proc/self/ns/mnt");
+    if !linux_mount_ns_allowed(peer_mnt, pid1_mnt, self_mnt) {
+        return Err(anyhow!("CLIENT_MOUNT_NS_MISMATCH"));
+    }
+
     let exe = format!("/proc/{pid}/exe");
     let link = std::fs::read_link(&exe).map_err(|_| anyhow!("CLIENT_PROCESS_PATH_UNAVAILABLE"))?;
     // After a package upgrade the running app still executes the replaced
     // binary, which reads back as "<path> (deleted)": judge the path it was
-    // started from, and ownership by the inode it actually runs.
-    let path = linux_client_image(&link);
+    // started from, and restrict replaced binaries to their existing session.
+    let (path, replaced_image) = linux_client_image_state(&link);
     if !linux_client_path_allowed(&path) {
         return Err(anyhow!("CLIENT_IMAGE_NOT_ALLOWED:{}", link.display()));
     }
-    if !cfg!(debug_assertions) {
-        // /proc/<pid>/exe resolves to the executing inode even when deleted.
-        let metadata = std::fs::metadata(&exe)
+    let exe_meta = std::fs::metadata(&exe)
+        .map_err(|_| anyhow!("CLIENT_IMAGE_NOT_ALLOWED:{}", path.display()))?;
+    if !replaced_image {
+        let installed_meta = std::fs::metadata(&path)
             .map_err(|_| anyhow!("CLIENT_IMAGE_NOT_ALLOWED:{}", path.display()))?;
-        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err(anyhow!("CLIENT_IMAGE_NOT_ROOT_OWNED:{}", path.display()));
+        if !linux_inode_matches(
+            (exe_meta.dev(), exe_meta.ino()),
+            (installed_meta.dev(), installed_meta.ino()),
+        ) {
+            return Err(anyhow!("CLIENT_IMAGE_INODE_MISMATCH:{}", path.display()));
         }
+    }
+    if !cfg!(debug_assertions) && (exe_meta.uid() != 0 || exe_meta.mode() & 0o022 != 0) {
+        return Err(anyhow!("CLIENT_IMAGE_NOT_ROOT_OWNED:{}", path.display()));
     }
     Ok(Caller {
         pid: pid as u32,
         user: Some(peer.uid.to_string()),
+        replaced_image,
     })
+}
+
+/// Returns `(original_path, was_deleted)` for `/proc/<pid>/exe`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_client_image_state(link: &std::path::Path) -> (std::path::PathBuf, bool) {
+    let text = link.to_string_lossy();
+    match text.strip_suffix(" (deleted)") {
+        Some(original) => (std::path::PathBuf::from(original), true),
+        None => (link.to_path_buf(), false),
+    }
 }
 
 /// The path a client was started from: `/proc/<pid>/exe` of a binary that was
 /// replaced since (a package upgrade) reads back with a " (deleted)" suffix.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn linux_client_image(link: &std::path::Path) -> std::path::PathBuf {
-    let text = link.to_string_lossy();
-    match text.strip_suffix(" (deleted)") {
-        Some(original) => std::path::PathBuf::from(original),
-        None => link.to_path_buf(),
-    }
+    linux_client_image_state(link).0
 }
 
 /// The deb/rpm install location.
@@ -1700,6 +1999,7 @@ mod tests {
         Caller {
             pid,
             user: Some("501".to_string()),
+            replaced_image: false,
         }
     }
 
@@ -1954,6 +2254,7 @@ mod tests {
             &Caller {
                 pid: 4242,
                 user: Some("502".to_string()),
+                replaced_image: false,
             },
         )
         .unwrap();
@@ -2494,6 +2795,224 @@ mod tests {
         assert!(!linux_client_path_allowed(&linux_client_image(Path::new(
             "/tmp/ppvpn (deleted)"
         ))));
+    }
+
+    #[test]
+    fn linux_mount_ns_and_inode_checks_reject_spoofed_namespaces_and_inodes() {
+        use super::{linux_client_image_state, linux_inode_matches, linux_mount_ns_allowed};
+        use std::path::Path;
+
+        let init_ns = (3, 4026531840);
+        let systemd_sandbox_ns = (3, 4026532200);
+        let unpriv_attacker_ns = (3, 4026532999);
+
+        // Production systemd sandbox: service is in `systemd_sandbox_ns`, client in `init_ns`.
+        assert!(linux_mount_ns_allowed(
+            init_ns,
+            Some(init_ns),
+            Some(systemd_sandbox_ns)
+        ));
+        // `ip netns exec` test harness: service and client share the root test mount ns.
+        assert!(linux_mount_ns_allowed(
+            systemd_sandbox_ns,
+            Some(init_ns),
+            Some(systemd_sandbox_ns)
+        ));
+        // Unprivileged `CLONE_NEWUSER | CLONE_NEWNS` bind-mount spoof matches neither.
+        assert!(!linux_mount_ns_allowed(
+            unpriv_attacker_ns,
+            Some(init_ns),
+            Some(systemd_sandbox_ns)
+        ));
+        assert!(!linux_mount_ns_allowed(init_ns, None, None));
+
+        assert!(linux_inode_matches((2049, 12345), (2049, 12345)));
+        assert!(!linux_inode_matches((2049, 99999), (2049, 12345)));
+        assert!(!linux_inode_matches((2050, 12345), (2049, 12345)));
+
+        let (p1, deleted1) = linux_client_image_state(Path::new("/usr/lib/ppvpn/ppvpn"));
+        assert_eq!(
+            (p1.as_path(), deleted1),
+            (Path::new("/usr/lib/ppvpn/ppvpn"), false)
+        );
+        let (p2, deleted2) = linux_client_image_state(Path::new("/usr/lib/ppvpn/ppvpn (deleted)"));
+        assert_eq!(
+            (p2.as_path(), deleted2),
+            (Path::new("/usr/lib/ppvpn/ppvpn"), true)
+        );
+    }
+
+    #[test]
+    fn replaced_linux_client_may_only_manage_its_existing_active_session() {
+        use super::{replaced_client_command_allowed, CLIENT_IMAGE_REPLACED};
+
+        let active = Some(("s-active", 7001u32));
+        // Existing session owner PID may handshake, inspect status/version, renew, watch, and disconnect.
+        for allowed_cmd in [
+            Command::Handshake,
+            Command::GetVersion,
+            Command::GetStatus,
+            Command::RenewLease,
+            Command::Disconnect,
+            Command::Watch,
+            Command::CoreApi,
+        ] {
+            assert!(
+                replaced_client_command_allowed(&allowed_cmd, Some("s-active"), 7001, active),
+                "{allowed_cmd:?}"
+            );
+        }
+        // Cannot start a new connection, update profile, install updates, or touch another session.
+        for denied_cmd in [
+            Command::Connect,
+            Command::UpdateProfile,
+            Command::InstallUpdate,
+        ] {
+            assert!(!replaced_client_command_allowed(
+                &denied_cmd,
+                Some("s-active"),
+                7001,
+                active
+            ));
+        }
+        assert!(!replaced_client_command_allowed(
+            &Command::Disconnect,
+            Some("s-other"),
+            7001,
+            active
+        ));
+        // A deleted binary PID without an active session (or another PID) is refused.
+        assert!(!replaced_client_command_allowed(
+            &Command::GetStatus,
+            None,
+            7002,
+            active
+        ));
+        assert!(!replaced_client_command_allowed(
+            &Command::GetStatus,
+            None,
+            7001,
+            None
+        ));
+
+        // End-to-end admission check: handshake succeeds so the client receives a signed
+        // `CLIENT_IMAGE_REPLACED` error when attempting a new `Connect` without an active session.
+        let replaced_caller = Caller {
+            pid: 7788,
+            user: Some("1000".to_string()),
+            replaced_image: true,
+        };
+        let (token, key) = authenticate(&replaced_caller);
+        let req = Request::signed(
+            uuid::Uuid::new_v4().to_string(),
+            Command::GetVersion,
+            serde_json::json!({}),
+            Some(token),
+            &key,
+        )
+        .unwrap();
+        let resp = handle_with(req, &replaced_caller, false).unwrap();
+        assert!(!resp.success);
+        assert_eq!(resp.error.as_deref(), Some(CLIENT_IMAGE_REPLACED));
+        assert!(resp.verify_with(&key).unwrap());
+    }
+
+    #[test]
+    fn pipe_client_access_grants_io_without_instance_or_acl_rights() {
+        const FILE_READ_DATA: u32 = 0x0001;
+        const FILE_WRITE_DATA: u32 = 0x0002;
+        const FILE_CREATE_PIPE_INSTANCE: u32 = 0x0004;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const WRITE_OWNER: u32 = 0x0008_0000;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+
+        assert_eq!(
+            super::PIPE_CLIENT_ACCESS,
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        );
+        assert_eq!(super::PIPE_CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0);
+        assert_eq!(super::PIPE_CLIENT_ACCESS & WRITE_DAC, 0);
+        assert_eq!(super::PIPE_CLIENT_ACCESS & WRITE_OWNER, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_service_pipe_enforces_first_instance_and_least_privilege_dacl() {
+        use std::ptr;
+        use winapi::shared::winerror::{ERROR_ACCESS_DENIED, ERROR_SUCCESS};
+        use winapi::um::accctrl::{SE_KERNEL_OBJECT, TRUSTEE_IS_SID};
+        use winapi::um::aclapi::{GetExplicitEntriesFromAclW, GetSecurityInfo};
+        use winapi::um::securitybaseapi::IsWellKnownSid;
+        use winapi::um::winbase::LocalFree;
+        use winapi::um::winnt::{
+            WinAuthenticatedUserSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+            DACL_SECURITY_INFORMATION, FILE_CREATE_PIPE_INSTANCE, PACL, PSECURITY_DESCRIPTOR,
+            WRITE_DAC, WRITE_OWNER,
+        };
+
+        let pipe_name = format!(r"\\.\pipe\ppvpn-svc-dacl-test-{}", uuid::Uuid::new_v4());
+        let first = super::create_pipe_instance(&pipe_name, true).expect("first pipe instance");
+
+        // A second `first_instance = true` call must fail with ERROR_ACCESS_DENIED while `first` lives.
+        assert_eq!(
+            super::create_pipe_instance(&pipe_name, true).err(),
+            Some(ERROR_ACCESS_DENIED)
+        );
+        // Relay creation (`first_instance = false`) succeeds while `first` keeps the pipe alive.
+        let second = super::create_pipe_instance(&pipe_name, false).expect("relay pipe instance");
+
+        // Inspect the kernel pipe DACL and verify all three explicit ACEs.
+        let mut dacl: PACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                first.0,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+        let mut count = 0u32;
+        let mut entries_ptr = ptr::null_mut();
+        let entries_status =
+            unsafe { GetExplicitEntriesFromAclW(dacl, &mut count, &mut entries_ptr) };
+        assert_eq!(entries_status, ERROR_SUCCESS);
+        assert_eq!(count, 3);
+
+        let entries = unsafe { std::slice::from_raw_parts(entries_ptr, count as usize) };
+        let mut saw_system = false;
+        let mut saw_admins = false;
+        let mut saw_auth_users = false;
+        for entry in entries {
+            assert_eq!(entry.Trustee.TrusteeForm, TRUSTEE_IS_SID);
+            let sid = entry.Trustee.ptstrName.cast();
+            unsafe {
+                if IsWellKnownSid(sid, WinLocalSystemSid) != 0 {
+                    saw_system = true;
+                } else if IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 {
+                    saw_admins = true;
+                } else if IsWellKnownSid(sid, WinAuthenticatedUserSid) != 0 {
+                    saw_auth_users = true;
+                    assert_eq!(entry.grfAccessPermissions, super::PIPE_CLIENT_ACCESS);
+                    assert_eq!(entry.grfAccessPermissions & FILE_CREATE_PIPE_INSTANCE, 0);
+                    assert_eq!(entry.grfAccessPermissions & WRITE_DAC, 0);
+                    assert_eq!(entry.grfAccessPermissions & WRITE_OWNER, 0);
+                }
+            }
+        }
+        unsafe {
+            LocalFree(entries_ptr.cast());
+            LocalFree(sd);
+        }
+        drop(second);
+        drop(first);
+        assert!(saw_system && saw_admins && saw_auth_users);
     }
 }
 

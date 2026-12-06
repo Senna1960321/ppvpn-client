@@ -160,6 +160,26 @@ pub(crate) fn running() -> Option<&'static Bridge> {
     BRIDGE.get()
 }
 
+/// Resolves the backend base URL. Like `crates/cli/src/buildinfo.rs`, a
+/// production release build with a compiled-in `DEFAULT_API_BASE` ignores
+/// `PPVPN_API_BASE` from the process environment unless `test_env_allowed` is on.
+fn resolve_api_base(
+    env_override: Option<String>,
+    settings_override: Option<String>,
+    default_base: Option<&str>,
+    test_env_allowed: bool,
+) -> Result<String, &'static str> {
+    let env_base = if test_env_allowed || default_base.is_none() {
+        env_override.filter(|base| !base.is_empty())
+    } else {
+        None
+    };
+    env_base
+        .or(settings_override)
+        .or_else(|| default_base.map(str::to_string))
+        .ok_or("this build has no backend: build it with PPVPN_API_BASE_DEFAULT")
+}
+
 /// Creates the client once. The connection mode is the client's persisted
 /// one: the overview's two switches choose it (`api::set_connection_mode`).
 pub(crate) fn start() -> Result<&'static Bridge, String> {
@@ -180,12 +200,12 @@ pub(crate) fn start() -> Result<&'static Bridge, String> {
     } else {
         "linux"
     };
-    let api_base = std::env::var("PPVPN_API_BASE")
-        .ok()
-        .filter(|base| !base.is_empty())
-        .or_else(|| crate::settings::api_override(&data_dir))
-        .or_else(|| DEFAULT_API_BASE.map(str::to_string))
-        .ok_or("this build has no backend: build it with PPVPN_API_BASE_DEFAULT")?;
+    let api_base = resolve_api_base(
+        std::env::var("PPVPN_API_BASE").ok(),
+        crate::settings::api_override(&data_dir),
+        DEFAULT_API_BASE,
+        crate::dirs::TEST_ENV_ALLOWED,
+    )?;
     let config = ClientConfig {
         api_base,
         data_dir: data_dir.clone(),
@@ -205,7 +225,9 @@ pub(crate) fn start() -> Result<&'static Bridge, String> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    if std::env::var("PPVPN_FLUTTER_SYNTHETIC_TRAFFIC").is_ok_and(|value| value == "1") {
+    if crate::dirs::TEST_ENV_ALLOWED
+        && std::env::var("PPVPN_FLUTTER_SYNTHETIC_TRAFFIC").is_ok_and(|value| value == "1")
+    {
         runtime.spawn(synthetic_traffic(events.clone()));
     }
     // Two first calls at once: the loser's client is dropped unused.
@@ -582,5 +604,34 @@ mod tests {
         assert!(events.check_proxy_generation(third.unwrap()).is_err());
         snapshot.auth = AuthState::SignedIn;
         assert_ne!(events.snapshot(&snapshot).local_proxy_generation, third);
+    }
+
+    #[test]
+    fn release_builds_ignore_runtime_api_base_when_default_is_baked_in() {
+        assert_eq!(
+            resolve_api_base(
+                Some("http://127.0.0.1:18090".into()),
+                None,
+                Some("https://api.example.com"),
+                false,
+            )
+            .unwrap(),
+            "https://api.example.com"
+        );
+        assert_eq!(
+            resolve_api_base(
+                Some("http://127.0.0.1:18090".into()),
+                None,
+                Some("https://api.example.com"),
+                true,
+            )
+            .unwrap(),
+            "http://127.0.0.1:18090"
+        );
+        // Local builds without `PPVPN_API_BASE_DEFAULT` still accept `PPVPN_API_BASE`.
+        assert_eq!(
+            resolve_api_base(Some("https://dev.example.com".into()), None, None, false).unwrap(),
+            "https://dev.example.com"
+        );
     }
 }

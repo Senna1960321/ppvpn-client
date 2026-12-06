@@ -51,6 +51,20 @@ Profile 可能由宿主暂存以完成进程间交接，但这属于宿主责任
   没有钉时：发布构建（即使已签名）把 `PPVPN_WINDOWS_ALLOW_UNSIGNED_CLIENT` 设为 1，只认安装目录里的
   `ppvpn.exe`（Program Files 只有管理员能写）加会话握手；第一次签名的构建就是这样，从它的日志读出
   EKU 后设上钉。debug 构建签了名但没有钉时只要求 `WinVerifyTrust` 通过（记一条 warn）。
+- Windows 特权命名管道（`\\.\pipe\ppvpn-service`）：服务启动时使用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 独占创建首个管道实例，
+  并在每次接纳连接后预创建下一个监听实例常驻接力，防止管道对象实例数归零产生抢注窗口；管道使用受保护 DACL（`SE_DACL_PROTECTED`），
+  授予 `LocalSystem` 与 `Administrators` `GENERIC_ALL`，对 `Authenticated Users` 仅授予
+  `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE`（不含 `FILE_CREATE_PIPE_INSTANCE`、
+  `WRITE_DAC` 与 `WRITE_OWNER`）。客户端打开命名管道句柄后通过 `GetSecurityInfo`（`SE_KERNEL_OBJECT`）校验内核对象所有者
+  SID 必须为 `LocalSystem` 或 `Administrators`，不满足即拒绝发送业务载荷。
+- Linux 特权服务认客户端与服务沙箱（`crates/service/src/{ipc.rs,install.rs}`）：用 `SO_PEERCRED` 取连接端 PID 与 UID，
+  要求对端挂载命名空间（`/proc/<pid>/ns/mnt`）与宿主机初始挂载命名空间（`/proc/1/ns/mnt`）或服务自身特权挂载命名空间一致，
+  阻断非特权 `CLONE_NEWUSER | CLONE_NEWNS` 绑定挂载欺骗；执行路径必须为 `/usr/lib/ppvpn/ppvpn`，未替换时校核
+  `/proc/<pid>/exe` 与宿主机 `/usr/lib/ppvpn/ppvpn` 的 `(dev, ino)` 相等且归属 `root`、其他用户不可写，包原地升级后带
+  `" (deleted)"` 后缀的旧客户端进程仅允许查询、续租或断开其既有活跃会话，禁止新建连接。`ppvpn-service.service` 启用
+  `NoNewPrivileges=yes`、`RestrictSUIDSGID=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、
+  `ProtectKernelModules=yes`、`ProtectKernelLogs=yes`、`ProtectControlGroups=yes` 及最小
+  `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE`。
 - macOS 的应用包属于用户（拖进「应用程序」的安装如此，.pkg 安装也由 postinstall 交给用户，见下），用户身份的代码
   能改动包里的文件。所以以 root 运行的东西都先核对签名：
   - 应用请求管理员授权时，root 的 shell 先把 `ppvpn-service-install`/`ppvpn-service-uninstall`（安装时连同

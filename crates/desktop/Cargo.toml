@@ -54,6 +54,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     # PeekNamedPipe: the service watch polls its pipe instead of blocking.
     "Win32_System_Pipes",
     # Cancel outstanding request writes before dropping a timed-out pipe.

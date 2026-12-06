@@ -660,7 +660,8 @@ fn blocking_watch(
 ) -> WatchEnd {
     match open_pipe(endpoint) {
         Ok(pipe) => run_watch(&mut PolledPipe(pipe), body, request_id, key, cancel),
-        Err(error) => WatchEnd::Lost(error),
+        Err(error @ ServiceError::Rejected(_)) => WatchEnd::Refused(error),
+        Err(error) => WatchEnd::Lost(error.detail()),
     }
 }
 
@@ -1291,9 +1292,11 @@ pub(crate) fn forwarded_core_error(error: ServiceError) -> CoreCallError {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Opens a named pipe, retrying while every server instance is busy.
+/// Opens a named pipe, retrying while every server instance is busy, and
+/// verifies that the kernel pipe object is owned by `SYSTEM` or `Administrators`.
 #[cfg(windows)]
-fn open_pipe(name: &str) -> Result<std::fs::File, String> {
+fn open_pipe(name: &str) -> Result<std::fs::File, ServiceError> {
+    use std::os::windows::io::AsRawHandle;
     const ERROR_PIPE_BUSY: i32 = 231;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -1302,16 +1305,95 @@ fn open_pipe(name: &str) -> Result<std::fs::File, String> {
             .write(true)
             .open(name)
         {
-            Ok(pipe) => return Ok(pipe),
+            Ok(pipe) => {
+                verify_pipe_owner(pipe.as_raw_handle(), name)?;
+                return Ok(pipe);
+            }
             Err(error)
                 if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
                     && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(error) => return Err(format!("open pipe {name}: {error}")),
+            Err(error) => {
+                return Err(ServiceError::Unavailable(format!(
+                    "open pipe {name}: {error}"
+                )))
+            }
         }
     }
+}
+
+/// Defense-in-depth check against unprivileged named-pipe squatting / additional
+/// instance hijacking: the kernel pipe object must be owned by `LocalSystem` or
+/// `Administrators`. Unit tests using synthetic per-test pipe names under a
+/// non-elevated runner skip this only when `endpoint != SERVICE_ENDPOINT`.
+#[cfg(windows)]
+pub(super) fn verify_pipe_owner(
+    handle: std::os::windows::io::RawHandle,
+    endpoint: &str,
+) -> Result<(), ServiceError> {
+    use windows_sys::Win32::Security::{WinBuiltinAdministratorsSid, WinLocalSystemSid};
+    if cfg!(test) && endpoint != SERVICE_ENDPOINT {
+        return Ok(());
+    }
+    verify_pipe_owner_sids(handle, &[WinLocalSystemSid, WinBuiltinAdministratorsSid])
+}
+
+#[cfg(windows)]
+pub(super) fn verify_pipe_owner_sids(
+    handle: std::os::windows::io::RawHandle,
+    allowed: &[windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE],
+) -> Result<(), ServiceError> {
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `handle` is an open named-pipe handle owned by the caller;
+    // `descriptor` is freed unconditionally by `SdGuard`.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle as _,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    let _guard = SdGuard(descriptor);
+    if status != ERROR_SUCCESS || owner.is_null() {
+        return Err(ServiceError::Rejected(format!(
+            "SERVICE_PIPE_UNTRUSTED_OWNER: could not read named-pipe owner (win32 error {status})"
+        )));
+    }
+    let trusted = allowed
+        .iter()
+        .any(|&well_known| unsafe { IsWellKnownSid(owner, well_known) != 0 });
+    if !trusted {
+        return Err(ServiceError::Rejected(
+            "SERVICE_PIPE_UNTRUSTED_OWNER: named pipe is not owned by SYSTEM or Administrators"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

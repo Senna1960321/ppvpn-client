@@ -34,6 +34,7 @@ async fn within_deadline(
 
 #[cfg(windows)]
 async fn open_pipe(endpoint: &str) -> Result<OwnedPipe, ServiceError> {
+    use std::os::windows::io::AsRawHandle;
     use tokio::net::windows::named_pipe::ClientOptions;
     const ERROR_PIPE_BUSY: i32 = 231;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -41,7 +42,11 @@ async fn open_pipe(endpoint: &str) -> Result<OwnedPipe, ServiceError> {
         // Like std::fs::OpenOptions, Tokio defaults to byte mode and
         // SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT.
         match ClientOptions::new().open(endpoint) {
-            Ok(pipe) => return Ok(OwnedPipe(pipe)),
+            Ok(pipe) => {
+                let owned = OwnedPipe(pipe);
+                super::verify_pipe_owner(owned.0.as_raw_handle(), endpoint)?;
+                return Ok(owned);
+            }
             Err(error)
                 if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
                     && tokio::time::Instant::now() < deadline =>
@@ -403,5 +408,61 @@ mod tests {
             let (result, ()) = tokio::join!(transaction, service);
             assert_timeout(result);
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pipe_owner_verification_rejects_untrusted_owner_sids() {
+        use std::os::windows::io::AsRawHandle;
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows_sys::Win32::Security::{
+            WinNetworkServiceSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        };
+
+        let endpoint = format!(r"\\.\pipe\ppvpn-owner-test-{}", uuid::Uuid::new_v4());
+        let _server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&endpoint)
+            .unwrap();
+        let client = ClientOptions::new().open(&endpoint).unwrap();
+
+        // Kernel owner SID is readable on a client pipe handle.
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                client.as_raw_handle() as _,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
+        assert_eq!(status, 0);
+        assert!(!owner.is_null());
+
+        // A pipe whose owner does not match the allowed SID list is rejected immediately.
+        let rejected =
+            super::super::verify_pipe_owner_sids(client.as_raw_handle(), &[WinNetworkServiceSid]);
+        assert!(
+            matches!(rejected, Err(ServiceError::Rejected(ref detail)) if detail.starts_with("SERVICE_PIPE_UNTRUSTED_OWNER:")),
+            "{rejected:?}"
+        );
+
+        // An invalid / closed handle fails closed instead of allowing the pipe.
+        let invalid: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+        let bad = super::super::verify_pipe_owner_sids(
+            invalid as std::os::windows::io::RawHandle,
+            &[WinNetworkServiceSid],
+        );
+        assert!(matches!(bad, Err(ServiceError::Rejected(_))), "{bad:?}");
     }
 }
