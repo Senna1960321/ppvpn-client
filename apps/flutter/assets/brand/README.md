@@ -1,5 +1,5 @@
-The PP mark is copied unchanged from ppvpn-web `apps/web/public/img/icon.png`
-(commit 4e419bc2dc33ae4a5f3d4430dc1b44a9266d510b). It is the shared Web
+The PP mark is copied unchanged from the official web site's `icon.png` brand
+asset. It is the shared Web
 identity, not the mountain symbol previously drawn by this client.
 
 `lib/widgets.dart` uses it directly; `scripts/app-icons.swift` renders the same

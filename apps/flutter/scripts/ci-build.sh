@@ -107,7 +107,12 @@ replace() {
 }
 
 # The runner for this platform, then without the counter sample's test.
-flutter create --platforms="$os" --org com.peakpassvpn --project-name ppvpn_flutter . >/dev/null
+# flutter create overwrites pubspec.lock with its template's: preserve the
+# committed lockfile across --no-pub so --enforce-lockfile below enforces it.
+lock_backup=$(mktemp)
+cp pubspec.lock "$lock_backup"
+flutter create --no-pub --platforms="$os" --org com.peakpassvpn --project-name ppvpn_flutter . >/dev/null
+mv "$lock_backup" pubspec.lock
 rm -rf test
 # The native app's icon replaces the template's (other file names).
 if [ "$os" = macos ]; then
@@ -129,7 +134,7 @@ fi
 if [ -d "runner/$os" ]; then
   cp -R "runner/$os/." "$os/"
 fi
-flutter pub get
+flutter pub get --enforce-lockfile
 cc=linux/runner/my_application.cc
 [ -f "$cc" ] || cc=linux/my_application.cc
 

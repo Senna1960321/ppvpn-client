@@ -260,8 +260,11 @@ Write-Host "wintun.dll $wintunVersion staged"
 # (rust/src/update.rs loads it from beside ppvpn.exe), its winsparkle-tool.exe for the
 # feed's signature (step 7).
 $winSparkleVersion = "0.9.2"
+$winSparkleSha256 = "6704c56d8ccb018521b2084c4ded70827bd11cacc999508f42311e6e33bedcb7"
+$winSparkleToolSha256 = "62ca67bbccfa17d3b4183ae0d7d93cd8a5f9c3e568619b98c9d5de9bfbb90eba"
 $winSparklePackage = Join-Path $work "winsparkle.$winSparkleVersion.zip"
 Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/winsparkle/$winSparkleVersion/winsparkle.$winSparkleVersion.nupkg" -OutFile $winSparklePackage
+if ((Get-Sha256 $winSparklePackage) -ne $winSparkleSha256) { throw "winsparkle.$winSparkleVersion.nupkg: not the pinned sha256" }
 $winSparkleDir = Join-Path $work "winsparkle"
 Expand-Archive -LiteralPath $winSparklePackage -DestinationPath $winSparkleDir -Force
 $winSparkleDll = Join-Path $work "winsparkle-patched\WinSparkle.dll"
@@ -388,6 +391,7 @@ try {
     # native and this one, check the feed's signatures with WinSparkle.
     $tool = Join-Path $winSparkleDir "tools\winsparkle-tool.exe"
     if (-not (Test-Path -LiteralPath $tool)) { throw "winsparkle-tool.exe not found in WinSparkle $winSparkleVersion" }
+    if ((Get-Sha256 $tool) -ne $winSparkleToolSha256) { throw "winsparkle-tool.exe: not the pinned sha256" }
     $edSignature = (& $tool sign --private-key-file $keyFile $installer | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $edSignature -notmatch '^[A-Za-z0-9+/]{86}==$') {
       throw "winsparkle-tool sign failed: $edSignature"

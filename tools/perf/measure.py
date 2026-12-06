@@ -73,7 +73,7 @@ engine a physical core, loadgen one and fakenode two, as the fake node is
 the busiest). report.py merges the parts'
 logs of one engine.
 A first `ENV {...}` line says where: the CPU model, cores, memory, kernel,
-the cores each part was pinned to, and --label's (the hostq job). The
+the cores each part was pinned to, and --label's (for example job=<id>). The
 engine, the load and the fake node run on the cores given (taskset), so
 that they do not take each other's.
 
@@ -553,7 +553,7 @@ def main():
     parser.add_argument("--load-cpus", help="tiers B and C: loadgen's cores")
     parser.add_argument("--node-cpus", help="tier B: fakenode's cores")
     parser.add_argument("--label", action="append", metavar="KEY=VALUE",
-                        help="tiers B and C: recorded in the ENV line (hostq_job=...)")
+                        help="tiers B and C: recorded in the ENV line (job=...)")
     parser.add_argument("--part", choices=("all", "light", "throughput"), default="all",
                         help="tier B: light (idle, latency, connections, CPU at 100 Mbit/s: two "
                              "physical cores do) or throughput (unpaced: each part its own cores)")

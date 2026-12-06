@@ -1,6 +1,6 @@
 # Backend Profile
 
-本文是 `ppvpn-backend` 生成 Profile 的规范。代码定义以 [`profile/model.go`](../profile/model.go) 和 [`profile/validate.go`](../profile/validate.go) 为准。
+本文是后端服务生成 Profile 的规范。代码定义以 [`profile/model.go`](../profile/model.go) 和 [`profile/validate.go`](../profile/validate.go) 为准。
 
 只有一种 Profile 格式：`schema_version` 必须为 `1`，没有版本协商，也没有迁移路径；其他任何值都会以 `SCHEMA_UNSUPPORTED` 拒绝。
 

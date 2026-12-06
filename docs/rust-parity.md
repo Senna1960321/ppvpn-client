@@ -142,7 +142,7 @@ lab 用例里也有一项偏离（#214 待定项 D4，2026-10-03 决定：Rust �
 
 **state_dir 持久化（G8）**：`crates/core/tests/state_dir.rs`，在 ci.yml 的 `unit` 作业（Linux，`make test-unit`）里跑；按 `docs/testing.md` 它属于 L2（进程内的真 Sail），随 `it-sail` 的搬迁一起移过去。重启：引擎在自己的进程里对同一个 state_dir 跑两次，本地代理的端口、用户名、密码和节点凭据两次相同。新版本：`testdata/golden/state_dir` 是这一版写出的状态，以后任何一版读它都必须得到同样的凭据和端口（端口被占时只跳过端口这一项），读完写回的内容也不变；状态格式一变，这里先失败，逼着写迁移。不考虑 Go 版到 Rust 版的升级（Go 版客户端没有对外发过）。宿主侧的设置和登录在 Desktop 的 G5 实机检查里。
 
-**不在 CI 里的**（继续在共享测试主机上用 hostq 跑，见 `test/lab/engine`）：
+**不在 CI 里的**（继续在独立测试主机上手工跑，见 `test/lab/engine`）：
 - 真实节点、弱网（netem）、长时间运行和内存（G4、G6）；
 - Docker 多节点 lab 的场景（G2：B1–B7、t3/t4/t56/t9），在移植到 runner 之前都在这里；
 - systemd-networkd 管理的链路抖动（`TestTUNRulesSurviveNetworkdLinkFlap`），runner 上没有 networkd 管理的链路。

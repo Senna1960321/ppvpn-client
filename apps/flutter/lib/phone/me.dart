@@ -135,11 +135,11 @@ class PhoneMe extends StatelessWidget {
           PhoneCard(
             inset: 58,
             children: [
-              // The website's console (ppvpn-web apps/client, under
-              // /dashboard): subscriptions, and tickets for help. It has no
-              // device page. Not on iOS: a way to buy a plan outside in-app
-              // purchase is refused by App Review (guideline 3.1.1, #473); a
-              // plan bought elsewhere still works in the app.
+              // The website's console (under /dashboard): subscriptions, and
+              // tickets for help. It has no device page. Not on iOS: a way to
+              // buy a plan outside in-app purchase is refused by App Review
+              // (guideline 3.1.1, #473); a plan bought elsewhere still works
+              // in the app.
               if (externalPurchases)
                 _Row(
                   icon: AppIcons.creditCard,

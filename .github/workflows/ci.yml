@@ -232,9 +232,11 @@ jobs:
     if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     name: advisories
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - id: scope
         env:
           GH_TOKEN: ${{ github.token }}
@@ -260,6 +262,28 @@ jobs:
         run: cargo deny --all-features --locked check advisories
       - name: sources
         run: cargo deny --all-features --locked check sources
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: test/go.mod
+          cache: false
+      - uses: ./.github/actions/go-modules
+      - name: govulncheck (test/go.mod)
+        env:
+          GOVULNCHECK_VERSION: v1.10.0
+          DEPS_SCOPE: ${{ steps.scope.outputs.deps }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" GOMODCACHE="$RUNNER_TEMP/govulncheck-modcache" \
+            GOPROXY=https://proxy.golang.org,direct \
+            go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
+          strict=$DEPS_SCOPE
+          if [ -n "$PR_BASE_SHA" ] && git diff --name-only "$PR_BASE_SHA" HEAD -- test/go.mod test/go.sum | grep -q .; then
+            strict=true
+          fi
+          if ! (cd test && "$RUNNER_TEMP/bin/govulncheck" ./...) ; then
+            if [ "$strict" = true ]; then exit 1; fi
+            echo "::warning::govulncheck reported advisories in test/go.mod (non-blocking outside dependency changes)"
+          fi
 
   # L1 on Linux.
   unit:
@@ -1163,12 +1187,16 @@ jobs:
         timeout-minutes: 30
         env:
           NFPM_VERSION: '2.47.0'
+          NFPM_SHA256: '0660ca602b2d2d2ae4781a06c692b3eeb9d437ffea05b831d76e41f4a3188783'
           PPVPN_GLIBC_FLOOR: ''
           PPVPN_DIST_DIR: ${{ runner.temp }}/flutter-pkg
           NATIVE_DEB: ${{ steps.native.outputs.installer }}
         run: |
-          curl -sSfL "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin nfpm
+          curl -sSfL -o "$RUNNER_TEMP/nfpm.tar.gz" \
+            "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          sudo tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C /usr/local/bin nfpm
+          rm -f "$RUNNER_TEMP/nfpm.tar.gz"
           apps/flutter/scripts/package-linux.sh "${{ steps.build.outputs.bundle }}"
           cat "$PPVPN_DIST_DIR"/release-meta-linux-*.json
           native=()
