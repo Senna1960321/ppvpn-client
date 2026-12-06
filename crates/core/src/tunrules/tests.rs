@@ -7,6 +7,7 @@ fn scope() -> Scope {
     Scope {
         interface: "tun0".into(),
         table: 2091,
+        dns_table: 2092,
         rule_start: 9091,
         rule_end: 9101,
     }
@@ -291,18 +292,66 @@ fn names_prefix_routes() {
         oif: 7,
         metric: 0,
     }];
+    let dns = [Route {
+        dst: prefix("::/0"),
+        gateway: None,
+        oif: 7,
+        metric: 0,
+    }];
     assert_eq!(
         names(&sing_tun_rules()[6..7], &routes),
         ["9101/v4 nop", "route 0.0.0.0/0 dev#7 metric 0"]
     );
+    assert_eq!(
+        names_all(&sing_tun_rules()[6..7], &routes, &dns),
+        [
+            "9101/v4 nop",
+            "route 0.0.0.0/0 dev#7 metric 0",
+            "dns route ::/0 dev#7 metric 0",
+        ]
+    );
+}
+
+#[test]
+fn dns_rules_cover_dual_stack_and_ipv4_only_idempotently() {
+    let scope = scope();
+    let dual = scope.dns_rules(&sail_rules());
+    let dual_strings: Vec<String> = dual.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        dual_strings,
+        [
+            "9095/v4 dport 53-53 lookup 2092",
+            "9092/v6 iif lo dport 53-53 lookup 2092",
+            "9095/v6 dport 53-53 lookup 2092",
+        ]
+    );
+    let mut combined = sail_rules();
+    combined.extend(dual.clone());
+    let (owned, foreign) = scope.owned(&combined);
+    assert!(foreign.is_empty(), "{foreign:?}");
+    assert_eq!(owned, combined);
+    assert_eq!(scope.dns_rules(&owned), dual, "idempotent once installed");
+
+    // IPv4-only strict_route (IPv6 has only `unreachable`, no `lookup 2091`):
+    // only IPv4 port 53 enters table 2092.
+    let v4_only = scope.dns_rules(&sing_tun_rules());
+    let v4_strings: Vec<String> = v4_only.iter().map(ToString::to_string).collect();
+    assert_eq!(v4_strings, ["9095/v4 dport 53-53 lookup 2092"]);
+
+    assert!(scope.dns_rules(&[]).is_empty());
 }
 
 #[test]
 fn the_desktop_scope_is_the_translation_s() {
     let scope = Scope::desktop("ppvpn0");
     assert_eq!(
-        (scope.table, scope.rule_start, scope.rule_end),
-        (2091, 9091, 9101)
+        (
+            scope.table,
+            scope.dns_table,
+            scope.rule_start,
+            scope.rule_end
+        ),
+        (2091, 2092, 9091, 9101)
     );
     assert_eq!(scope.interface, "ppvpn0");
 }

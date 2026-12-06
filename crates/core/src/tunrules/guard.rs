@@ -3,6 +3,7 @@
 
 use std::ffi::CString;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,8 +13,12 @@ use tokio::task::JoinHandle;
 
 use super::netlink::{Netlink, Notification, Watch};
 use super::{
-    missing, names, restore_order, route_restore_order, Route, Rule, Scope, TunRoutingStatus,
+    dns_routes, missing, names_all, restore_order, route_restore_order, Action, Family, Route,
+    Rule, Scope, TunRoutingStatus,
 };
+
+const TUNSETIFF: libc::Ioctl = 0x4004_54ca;
+const TUNSETPERSIST: libc::Ioctl = 0x4004_54cb;
 
 /// Timing, and whether to put back at all; tests shorten and switch off.
 #[derive(Debug, Clone)]
@@ -138,15 +143,151 @@ impl Drop for Guard {
     }
 }
 
-/// Removes every rule of either family in the scope's priorities and every
-/// route of its table, whatever made them: what a previous instance left
-/// (a crash before sail's cleanup). Nothing else is touched.
+/// Removes any unattached persistent TUN of the scope, every rule of either
+/// family in the scope's priorities, and every route of its tables, whatever
+/// made them: what a previous instance left (a crash before cleanup). Nothing
+/// else is touched.
 pub(crate) fn sweep(scope: &Scope) -> io::Result<usize> {
-    let deleted = Netlink::open()?.delete_scope(scope.rule_start..=scope.rule_end, scope.table)?;
+    reap_unattached_tun(&scope.interface)?;
+    let deleted = Netlink::open()?.delete_scope(
+        scope.rule_start..=scope.rule_end,
+        &[scope.table, scope.dns_table],
+    )?;
     if deleted > 0 {
         tracing::info!(deleted, "tun routing leftovers removed");
     }
     Ok(deleted)
+}
+
+/// Cleans up what [`prepare_tun_ipv6`] and [`Guard`] added (or restored while
+/// a failing runtime was tearing down) once the runtime has stopped: an
+/// unattached persistent TUN device and any leftover rules or routes in the
+/// scope.
+pub(crate) fn teardown_after_stop(scope: &Scope) -> io::Result<()> {
+    let tun_err = reap_unattached_tun(&scope.interface).err();
+    let scope_err = Netlink::open()
+        .and_then(|mut nl| {
+            nl.delete_scope(
+                scope.rule_start..=scope.rule_end,
+                &[scope.table, scope.dns_table],
+            )
+        })
+        .err();
+    if let Some(e) = tun_err.or(scope_err) {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Pre-creates `interface` as a persistent TUN with per-interface IPv6 enabled
+/// (`/proc/sys/net/ipv6/conf/<interface>/disable_ipv6 = 0`) before sail opens
+/// it. Needed when `net.ipv6.conf.default.disable_ipv6 = 1` while another host
+/// interface has active IPv6: without this, the kernel inherits
+/// `default.disable_ipv6 = 1` onto a newly created TUN inside `tun-rs` before
+/// `SIOCSIFADDR` runs, causing IPv6 address assignment to fail with `EACCES`.
+pub(crate) fn prepare_tun_ipv6(interface: &str) -> io::Result<()> {
+    let file = match open_tun(interface) {
+        Ok(file) => file,
+        // A live owner holds the device; leave it untouched so sail surfaces
+        // its normal conflict error.
+        Err(e) if e.raw_os_error() == Some(libc::EBUSY) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    // Enable IPv6 before setting IFF_PERSIST: if /proc/sys is read-only or
+    // rejects the write, dropping `file` destroys the transient device at once.
+    std::fs::write(
+        format!("/proc/sys/net/ipv6/conf/{interface}/disable_ipv6"),
+        b"0\n",
+    )?;
+    // SAFETY: `file` is a valid TUN character device fd after `TUNSETIFF`;
+    // the kernel reads `TUNSETPERSIST`'s argument as an integer (0 or non-0),
+    // not a pointer.
+    if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETPERSIST, 1 as libc::c_ulong) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Destroys `interface` if it is a persistent TUN with no open file descriptor
+/// attached. If a live instance holds it open (`EBUSY`), or if it does not
+/// exist or is not a TUN device (`EINVAL`), nothing is touched.
+pub(crate) fn reap_unattached_tun(interface: &str) -> io::Result<()> {
+    validate_tun_name(interface)?;
+    if link_index(interface).is_err() {
+        return Ok(());
+    }
+    let file = match open_tun(interface) {
+        Ok(file) => file,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EINVAL)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    // SAFETY: `file` is a valid TUN fd attached to `interface`; passing
+    // integer `0` clears `IFF_PERSIST` so dropping `file` removes the device.
+    if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETPERSIST, 0 as libc::c_ulong) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn validate_tun_name(interface: &str) -> io::Result<()> {
+    if interface.is_empty() || interface.len() >= libc::IFNAMSIZ || interface.contains(['/', '\0'])
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid tun interface name {interface:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn open_tun(interface: &str) -> io::Result<std::fs::File> {
+    validate_tun_name(interface)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")?;
+    // SAFETY: `ifreq` is plain C data; zeroing initializes every union arm and
+    // leaves `ifr_name` NUL-terminated for `len < IFNAMSIZ`.
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, &src) in req.ifr_name.iter_mut().zip(interface.as_bytes()) {
+        *dst = src as libc::c_char;
+    }
+    req.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
+    // SAFETY: `file` is `/dev/net/tun` and `req` is a valid `ifreq`.
+    if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &mut req) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// Installs the unsplit default routes in `scope.dns_table` and the port 53
+/// policy rules pointing at it when sail has installed its table's rules.
+fn install_dns(scope: &Scope, netlink: &mut Netlink, link: u32) -> io::Result<()> {
+    let (owned, _) = scope.owned(&netlink.rules()?);
+    let has_family = |family| {
+        owned
+            .iter()
+            .any(|r| r.family == family && r.action == Action::Table(scope.table))
+    };
+    let want_routes = dns_routes(link, has_family(Family::V4), has_family(Family::V6));
+    let have_routes = netlink.routes(scope.dns_table, link)?;
+    let exists = |e: &io::Error| e.raw_os_error() == Some(libc::EEXIST);
+    for route in missing(&want_routes, &have_routes) {
+        if let Err(e) = netlink.add_route(&route, scope.dns_table) {
+            if !exists(&e) {
+                return Err(io::Error::new(e.kind(), format!("dns route {route}: {e}")));
+            }
+        }
+    }
+    let want_rules = scope.dns_rules(&owned);
+    for rule in missing(&want_rules, &owned) {
+        if let Err(e) = netlink.add_rule(&rule) {
+            if !exists(&e) {
+                return Err(io::Error::new(e.kind(), format!("dns rule {rule}: {e}")));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Worker {
@@ -156,17 +297,20 @@ struct Worker {
     netlink: Netlink,
     rules: Vec<Rule>,
     routes: Vec<Route>,
+    dns_routes: Vec<Route>,
     broken: bool,
     restores: Vec<Instant>,
     stopped: Arc<Mutex<bool>>,
 }
 
 impl Worker {
-    /// Subscribes first, so no deletion after the snapshot goes unheard.
+    /// Installs the DNS table and rules, subscribes before snapshotting so no
+    /// deletion after the snapshot goes unheard, and records both tables.
     fn new(scope: Scope, tuning: Tuning, stopped: Arc<Mutex<bool>>) -> io::Result<(Worker, Watch)> {
         let link = link_index(&scope.interface)?;
-        let watch = Watch::open()?;
         let mut netlink = Netlink::open()?;
+        install_dns(&scope, &mut netlink, link)?;
+        let watch = Watch::open()?;
         let (owned, foreign) = scope.owned(&netlink.rules()?);
         for rule in &foreign {
             tracing::info!(rule = %rule, "tun routing rule not ours");
@@ -178,6 +322,7 @@ impl Worker {
             )));
         }
         let routes = netlink.routes(scope.table, link)?;
+        let dns_routes = netlink.routes(scope.dns_table, link)?;
         let worker = Worker {
             scope,
             tuning,
@@ -185,6 +330,7 @@ impl Worker {
             netlink,
             rules: owned,
             routes,
+            dns_routes,
             broken: false,
             restores: Vec::new(),
             stopped,
@@ -273,7 +419,9 @@ impl Worker {
             Notification::RuleDeleted { priority, sender } if self.scope.in_range(priority) => {
                 ("rule deleted", sender)
             }
-            Notification::RouteDeleted { table, sender } if table == self.scope.table => {
+            Notification::RouteDeleted { table, sender }
+                if table == self.scope.table || table == self.scope.dns_table =>
+            {
                 ("route deleted", sender)
             }
             _ => return None,
@@ -285,10 +433,15 @@ impl Worker {
         })
     }
 
-    fn missing(&mut self) -> io::Result<(Vec<Rule>, Vec<Route>)> {
+    fn missing(&mut self) -> io::Result<(Vec<Rule>, Vec<Route>, Vec<Route>)> {
         let rules = self.netlink.rules()?;
         let routes = self.netlink.routes(self.scope.table, self.link)?;
-        Ok((missing(&self.rules, &rules), missing(&self.routes, &routes)))
+        let dns_routes = self.netlink.routes(self.scope.dns_table, self.link)?;
+        Ok((
+            missing(&self.rules, &rules),
+            missing(&self.routes, &routes),
+            missing(&self.dns_routes, &dns_routes),
+        ))
     }
 
     fn check(&mut self, request: &Request, status: &watch::Sender<TunRoutingStatus>) {
@@ -297,14 +450,21 @@ impl Worker {
         if *stopped {
             return;
         }
-        let (rules, routes) = match self.missing() {
+        // If the TUN device itself is gone or recreated with a new index (for
+        // example, sail's own teardown is running after an internal failure
+        // before the Engine receives `RuntimeState::Failed`), do not put
+        // detached rules back or overwrite a runtime failure with `Broken`.
+        if link_index(&self.scope.interface).ok() != Some(self.link) {
+            return;
+        }
+        let (rules, routes, dns_routes) = match self.missing() {
             Ok(found) => found,
             Err(e) => {
                 tracing::warn!(reason = %request.reason, error = %e, "tun routing check");
                 return;
             }
         };
-        if rules.is_empty() && routes.is_empty() {
+        if rules.is_empty() && routes.is_empty() && dns_routes.is_empty() {
             if self.broken {
                 self.broken = false;
                 tracing::info!("tun routing ok again");
@@ -314,7 +474,7 @@ impl Worker {
             }
             return;
         }
-        let missing_names = names(&rules, &routes);
+        let missing_names = names_all(&rules, &routes, &dns_routes);
         if !self.tuning.restore {
             self.set_broken(missing_names, "restoring disabled".into(), status);
             return;
@@ -324,10 +484,12 @@ impl Worker {
                 missing: missing_names.clone(),
             });
         }
-        let added = self.restore(&rules, &routes);
+        let added = self.restore(&rules, &routes, &dns_routes);
         match self.missing() {
-            Ok((still_rules, still_routes))
-                if still_rules.is_empty() && still_routes.is_empty() =>
+            Ok((still_rules, still_routes, still_dns_routes))
+                if still_rules.is_empty()
+                    && still_routes.is_empty()
+                    && still_dns_routes.is_empty() =>
             {
                 self.flapped();
                 self.broken = false;
@@ -339,11 +501,15 @@ impl Worker {
                 drop(stopped);
                 let _diagnostic = log_restored(request.clone(), missing_names, sender_name);
             }
-            Ok((still_rules, still_routes)) => {
+            Ok((still_rules, still_routes, still_dns_routes)) => {
                 let error = added
                     .err()
                     .map_or("still missing after restoring".into(), |e| e.to_string());
-                self.set_broken(names(&still_rules, &still_routes), error, status);
+                self.set_broken(
+                    names_all(&still_rules, &still_routes, &still_dns_routes),
+                    error,
+                    status,
+                );
             }
             Err(e) => self.set_broken(missing_names, e.to_string(), status),
         }
@@ -376,16 +542,30 @@ impl Worker {
         }
     }
 
-    /// Routes first (the rules point at their table), then rules; EEXIST is
-    /// not an error: the entry came back meanwhile. Goes on past a failure
-    /// and returns the first.
-    fn restore(&mut self, rules: &[Rule], routes: &[Route]) -> io::Result<()> {
+    /// Routes first (the rules point at their tables), each into its own
+    /// table so unsplit DNS routes never enter the split TUN table, then
+    /// rules; EEXIST is not an error: the entry came back meanwhile. Goes on
+    /// past a failure and returns the first.
+    fn restore(
+        &mut self,
+        rules: &[Rule],
+        routes: &[Route],
+        dns_routes: &[Route],
+    ) -> io::Result<()> {
         let mut first = None;
         let exists = |e: &io::Error| e.raw_os_error() == Some(libc::EEXIST);
         for route in route_restore_order(routes) {
             if let Err(e) = self.netlink.add_route(&route, self.scope.table) {
                 if !exists(&e) {
                     first.get_or_insert(io::Error::new(e.kind(), format!("route {route}: {e}")));
+                }
+            }
+        }
+        for route in route_restore_order(dns_routes) {
+            if let Err(e) = self.netlink.add_route(&route, self.scope.dns_table) {
+                if !exists(&e) {
+                    first
+                        .get_or_insert(io::Error::new(e.kind(), format!("dns route {route}: {e}")));
                 }
             }
         }

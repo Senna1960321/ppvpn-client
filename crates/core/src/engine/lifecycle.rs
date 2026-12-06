@@ -361,6 +361,9 @@ impl Inner {
         self.probe_host_ipv6();
         timer.mark("host_ipv6");
         // Translated again: select and pin may have moved since the apply.
+        if !self.prepare_linux_tun_ipv6() {
+            // `prepare_linux_tun_ipv6` updated `tun.host` to IPv4-only.
+        }
         let mut translation =
             translate::translate(&profile, &self.options(mode, &selected, &pins))?;
         timer.mark("build");
@@ -371,6 +374,7 @@ impl Inner {
             // checked: the run goes without it (section 4.6).
             if e.code != "panicked" && self.leave_out_local_proxy() {
                 tracing::warn!(error = %e, "start failed with the local proxy listener, starting without it");
+                let _ = self.prepare_linux_tun_ipv6();
                 translation =
                     translate::translate(&profile, &self.options(mode, &selected, &pins))?;
                 started = self.runtime.start(&translation.json).await;
@@ -380,6 +384,7 @@ impl Inner {
         // and its routes included); not divided further.
         timer.mark("engine_start");
         if let Err(e) = started {
+            self.cleanup_linux_tun_best_effort();
             return Err(self.runtime_error(&e));
         }
         self.kernel_started();
@@ -426,6 +431,7 @@ impl Inner {
             self.sync_pinned_checks();
             return Err(error);
         }
+        self.cleanup_linux_tun_best_effort();
         self.network_stopped();
         self.local_proxy_stopped();
         let mut live = self.live();

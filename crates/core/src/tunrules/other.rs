@@ -25,3 +25,15 @@ impl Guard {
 pub(crate) fn sweep(_scope: &Scope) -> io::Result<usize> {
     Ok(0)
 }
+
+pub(crate) fn teardown_after_stop(_scope: &Scope) -> io::Result<()> {
+    Ok(())
+}
+
+pub(crate) fn prepare_tun_ipv6(_interface: &str) -> io::Result<()> {
+    Ok(())
+}
+
+pub(crate) fn reap_unattached_tun(_interface: &str) -> io::Result<()> {
+    Ok(())
+}

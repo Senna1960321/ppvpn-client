@@ -60,7 +60,15 @@ pub(super) fn signal(status: TunRoutingStatus) -> Option<TunRoutingSignal> {
 
 impl Inner {
     /// Only the Linux desktop TUN routes by policy rules.
-    fn guards_routing(&self) -> bool {
+    pub(super) fn guards_routing(&self) -> bool {
+        #[cfg(test)]
+        if !self
+            .routing
+            .enabled
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
         cfg!(target_os = "linux")
             && self.config.role == Role::Tun
             && self.config.platform == Platform::Linux
@@ -70,14 +78,6 @@ impl Inner {
     /// in place until [`guard_stopped`](Self::guard_stopped).
     pub(super) fn guard_started(self: &Arc<Self>) {
         if !self.guards_routing() {
-            return;
-        }
-        #[cfg(test)]
-        if !self
-            .routing
-            .enabled
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {

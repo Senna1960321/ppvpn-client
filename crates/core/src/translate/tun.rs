@@ -95,10 +95,14 @@ const TUN_ROUTE_EXCLUDED_PRIVATE: &[&str] = &[
     "100.64.0.0/10",
     "fc00::/7",
 ];
-/// Our own Linux policy-routing table and rule range, apart from sing-tun's
+/// Our own Linux policy-routing tables and rule range, apart from sing-tun's
 /// defaults (shared by mihomo, Clash Verge, ...), Tailscale and wg-quick.
-/// The guard (`tunrules::Scope::desktop`) watches the same.
+/// [`IPROUTE2_DNS_TABLE_INDEX`] holds unsplit default routes into the TUN for
+/// port 53 DNS traffic so private/LAN resolvers excluded from
+/// [`IPROUTE2_TABLE_INDEX`] still reach `hijack-dns`. The guard
+/// (`tunrules::Scope::desktop`) watches both tables.
 pub(crate) const IPROUTE2_TABLE_INDEX: u32 = 2091;
+pub(crate) const IPROUTE2_DNS_TABLE_INDEX: u32 = 2092;
 pub(crate) const IPROUTE2_RULE_INDEX: u32 = 9091;
 
 /// The TUN inbound and its DNS.
@@ -225,7 +229,7 @@ fn local_dns_server(entry: &str) -> Option<Server> {
     })
 }
 
-fn in_tunnel(ip: IpAddr) -> bool {
+pub(crate) fn in_tunnel(ip: IpAddr) -> bool {
     TUN_PREFIXES
         .iter()
         .chain(TUN_LEGACY_PREFIXES)

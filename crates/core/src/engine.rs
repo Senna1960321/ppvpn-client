@@ -138,9 +138,14 @@ impl Drop for Inner {
             .unwrap_or(true);
         if !shut_down {
             // The lock goes with the teardown: released when it is done.
+            let steps = if running && self.guards_routing() {
+                cleanup::tun_teardown_steps(&self.config)
+            } else {
+                Vec::new()
+            };
             let parts = cleanup::Parts {
                 runtime: running.then(|| self.runtime.clone()),
-                steps: Vec::new(),
+                steps,
                 state_dir: self.state_dir.get_mut().ok().and_then(Option::take),
                 secrets: self
                     .live
@@ -189,6 +194,12 @@ impl Engine {
             .runtime(sail_runtime());
         let runtime = SailRuntime::new(options).map_err(|e| e.to_error_on(config.platform))?;
         let engine = Engine::assemble(config, Arc::new(runtime), log)?;
+        #[cfg(test)]
+        engine
+            .inner
+            .routing
+            .enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         *engine.inner.state_dir.lock().expect("state dir lock") = Some(state_dir);
         engine.inner.start_local_dns().await?;
         Ok(engine)
@@ -272,9 +283,14 @@ impl Engine {
             live.running || live.needs_stop
         };
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let steps = if running && inner.guards_routing() {
+            cleanup::tun_teardown_steps(&inner.config)
+        } else {
+            Vec::new()
+        };
         let parts = cleanup::Parts {
             runtime: running.then(|| inner.runtime.clone()),
-            steps: Vec::new(),
+            steps,
             // Released by the teardown when it is done: another instance
             // may take the directory once it is free.
             state_dir: inner.state_dir.lock().expect("state dir lock").take(),
@@ -561,6 +577,16 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn on_tun_routing(&self, signal: TunRoutingSignal) {
         self.inner.on_tun_routing(signal);
+    }
+
+    /// Turns the Linux TUN routing guard and teardown on for an engine built
+    /// with `with_runtime` over a real `SailRuntime` (netns fault tests).
+    #[cfg(all(test, target_os = "linux", feature = "fault-injection"))]
+    pub(crate) fn enable_routing_for_test(&self) {
+        self.inner
+            .routing
+            .enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn standard(&self) -> Result<(), Error> {

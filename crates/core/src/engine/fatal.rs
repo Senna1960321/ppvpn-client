@@ -32,7 +32,19 @@ impl Inner {
         self.cancel_dns_queries();
         let task = handle.spawn(async move {
             let until = std::time::Instant::now() + cleanup::SHUTDOWN_LIMIT;
-            let left = cleanup::stop_runtime(inner.runtime.as_ref(), until).await;
+            let mut left = cleanup::stop_runtime(inner.runtime.as_ref(), until).await;
+            if inner.guards_routing() {
+                let scope = crate::tunrules::Scope::desktop(crate::translate::interface_name(
+                    inner.config.platform,
+                ));
+                if let Err(e) = crate::tunrules::teardown_after_stop(&scope) {
+                    left.push(Leftover::new(
+                        crate::types::LeftoverKind::Route,
+                        "tun-routing",
+                        e.to_string(),
+                    ));
+                }
+            }
             for leftover in &left {
                 tracing::warn!(kind = ?leftover.kind, name = %leftover.name,
                     "not cleaned up after the runtime failed");
