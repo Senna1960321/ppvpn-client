@@ -14,9 +14,14 @@ function values() {
   return { needs, inputs: { channel: "stable", publish_mobile: true }, vars: { ANDROID_APK_SIGNER_SHA256: "ab".repeat(32) } };
 }
 
+function expressionSource(job) {
+  assert.equal(typeof jobs[job].if, "string", `${job} must declare an explicit if predicate`);
+  return jobs[job].if.trim().replace(/^\$\{\{\s*/, "").replace(/\s*\}\}$/, "");
+}
+
 function enabled(job, context, cancelled = false) {
   const functions = [{ name: "cancelled", minArgs: 0, maxArgs: 0, call: () => new data.BooleanData(cancelled) }];
-  const expression = new Parser(new Lexer(jobs[job].if).lex().tokens, Object.keys(context), functions).parse();
+  const expression = new Parser(new Lexer(expressionSource(job)).lex().tokens, Object.keys(context), functions).parse();
   return truthy(new Evaluator(expression, JSON.parse(JSON.stringify(context), data.reviver),
     new Map(functions.map(fn => [fn.name, fn]))).evaluate());
 }
@@ -63,4 +68,131 @@ test("APK signing requires stable approval and a pin; release publication tolera
   unpublished.needs.prepare.outputs.publish = "false";
   assert.equal(enabled("release-files", unpublished), false);
   for (const job of ["android-apk", "release-files"]) assert.equal(enabled(job, values(), true), false, job);
+});
+
+function transitiveDependencies(job, seen = new Set()) {
+  const raw = jobs[job].needs ?? [];
+  const direct = Array.isArray(raw) ? raw : [raw];
+  for (const dep of direct) {
+    if (!seen.has(dep)) {
+      seen.add(dep);
+      transitiveDependencies(dep, seen);
+    }
+  }
+  return seen;
+}
+
+function runsInActions(job, context, cancelled = false) {
+  // GitHub Actions injects `success() && (...)` whenever `if:` is omitted or
+  // calls no status check function; `success()` is false when any direct or
+  // transitive dependency was skipped.
+  if (!jobs[job].if) {
+    if (cancelled) return false;
+    return [...transitiveDependencies(job)].every(dep => context.needs[dep]?.result === "success");
+  }
+  const src = expressionSource(job);
+  const callsStatusFn = /\b(always|cancelled|failure|success)\s*\(/.test(src);
+  if (!callsStatusFn) {
+    if (cancelled) return false;
+    if (![...transitiveDependencies(job)].every(dep => context.needs[dep]?.result === "success")) {
+      return false;
+    }
+  }
+  return enabled(job, context, cancelled);
+}
+
+test("downstream release, download, and site jobs run when optional ancestors are skipped", () => {
+  for (const job of ["release-files", "publish", "downloads-deploy", "downloads-check", "site", "site-deploy", "site-check"]) {
+    assert.match(expressionSource(job), /\bcancelled\s*\(/, `${job} must guard against implicit success() skipping`);
+  }
+
+  function evaluatePipeline({ channel = "stable", publishMobile = false, rehearsal = false, hasPin = true } = {}) {
+    const context = values();
+    context.inputs = { channel, publish_mobile: publishMobile, rehearsal };
+    context.vars = hasPin ? { ANDROID_APK_SIGNER_SHA256: "ab".repeat(32) } : {};
+    context.needs.prepare.outputs = {
+      channel: channel === "stable" || channel === "dev" ? channel : "",
+      publish: channel === "stable" ? "true" : "false",
+    };
+    if (channel === "site") {
+      for (const dep of ["linux", "linux-smoke", "linux-repo", "windows", "macos", "cli-linux", "cli-macos"]) {
+        context.needs[dep] = { result: "skipped" };
+      }
+    }
+    for (const job of ["android-apk", "release-files", "publish", "downloads-deploy", "downloads-check", "site", "site-deploy", "site-check"]) {
+      const ran = runsInActions(job, context);
+      context.needs[job] = { result: ran ? "success" : "skipped" };
+    }
+    return Object.fromEntries(
+      ["android-apk", "release-files", "publish", "downloads-deploy", "downloads-check", "site", "site-deploy", "site-check"]
+        .map(job => [job, context.needs[job].result]),
+    );
+  }
+
+  assert.deepEqual(evaluatePipeline({ channel: "stable", publishMobile: false, rehearsal: false }), {
+    "android-apk": "skipped",
+    "release-files": "success",
+    publish: "success",
+    "downloads-deploy": "success",
+    "downloads-check": "skipped",
+    site: "success",
+    "site-deploy": "success",
+    "site-check": "skipped",
+  });
+
+  assert.deepEqual(evaluatePipeline({ channel: "stable", publishMobile: true, hasPin: false, rehearsal: false }), {
+    "android-apk": "skipped",
+    "release-files": "success",
+    publish: "success",
+    "downloads-deploy": "success",
+    "downloads-check": "skipped",
+    site: "success",
+    "site-deploy": "success",
+    "site-check": "skipped",
+  });
+
+  assert.deepEqual(evaluatePipeline({ channel: "stable", publishMobile: false, rehearsal: true }), {
+    "android-apk": "skipped",
+    "release-files": "success",
+    publish: "success",
+    "downloads-deploy": "skipped",
+    "downloads-check": "success",
+    site: "success",
+    "site-deploy": "skipped",
+    "site-check": "success",
+  });
+
+  assert.deepEqual(evaluatePipeline({ channel: "site", rehearsal: false }), {
+    "android-apk": "skipped",
+    "release-files": "skipped",
+    publish: "skipped",
+    "downloads-deploy": "skipped",
+    "downloads-check": "skipped",
+    site: "success",
+    "site-deploy": "success",
+    "site-check": "skipped",
+  });
+
+  const base = values();
+  base.inputs = { channel: "stable", publish_mobile: false, rehearsal: false };
+  base.needs["android-apk"] = { result: "skipped" };
+  base.needs["release-files"] = { result: "success" };
+  base.needs.publish = { result: "success" };
+  base.needs.site = { result: "success" };
+  assert.equal(runsInActions("publish", base), true);
+
+  for (const dep of ["prepare", "approve", "release-files"]) {
+    for (const bad of ["failure", "skipped", "cancelled", ""]) {
+      const ctx = structuredClone(base);
+      ctx.needs[dep].result = bad;
+      assert.equal(runsInActions("publish", ctx), false, `publish must refuse ${dep}=${bad}`);
+    }
+  }
+  const notPublished = structuredClone(base);
+  notPublished.needs.prepare.outputs.publish = "false";
+  assert.equal(runsInActions("publish", notPublished), false);
+
+  for (const job of ["publish", "downloads-deploy", "site", "site-deploy"]) {
+    assert.equal(runsInActions(job, base, true), false, `${job} must stop on cancellation`);
+  }
 });

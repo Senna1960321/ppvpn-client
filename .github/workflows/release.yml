@@ -1713,6 +1713,10 @@ jobs:
     # A rehearsal attests nothing (the log of attestations is public) and
     # leaves a draft release, which has no tag and which only the
     # repository's members can see.
+    if: >-
+      !cancelled() && inputs.channel == 'stable' && needs.prepare.outputs.publish == 'true' &&
+      needs.prepare.result == 'success' && needs.approve.result == 'success' &&
+      needs.release-files.result == 'success'
     needs: [prepare, approve, release-files]
     runs-on: ubuntu-latest
     timeout-minutes: 30
