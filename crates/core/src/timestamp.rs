@@ -424,8 +424,12 @@ mod tests {
 
     #[test]
     fn system_time_and_negative_epoch_milliseconds_round_trip() {
+        // Windows SystemTime has 100 ns resolution. Keep sub-tick rounding
+        // coverage in Timestamp itself, without truncating through SystemTime.
+        let sub_tick: Timestamp = "1969-12-31T23:59:59.999999999Z".parse().unwrap();
+        assert_eq!(sub_tick.timestamp_millis(), -1);
         for (delta, millis) in [
-            (Duration::from_nanos(1), -1),
+            (Duration::from_nanos(100), -1),
             (Duration::from_millis(500), -500),
             (Duration::from_millis(1001), -1001),
         ] {
@@ -523,7 +527,12 @@ mod tests {
         }
         let leap = "+262142-12-31T23:59:60Z";
         assert_eq!(leap.parse::<Timestamp>().unwrap().to_string(), leap);
-        let beyond = SystemTime::from(Timestamp::MAX_UTC) + Duration::from_nanos(1);
-        assert!(std::panic::catch_unwind(|| Timestamp::from(beyond)).is_err());
+        // Windows cannot represent this calendar boundary in SystemTime.
+        // Check our conversion guard only when the platform can supply it.
+        let beyond_epoch =
+            Duration::from_secs(Timestamp::MAX_UTC.value.unix_timestamp() as u64 + 1);
+        if let Some(beyond) = SystemTime::UNIX_EPOCH.checked_add(beyond_epoch) {
+            assert!(std::panic::catch_unwind(|| Timestamp::from(beyond)).is_err());
+        }
     }
 }
