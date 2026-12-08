@@ -953,12 +953,15 @@ jobs:
         if: steps.scope.outputs.flutter == 'true'
         with:
           targets: ${{ steps.target.outputs.triple }}
-      - name: CJK font for Flutter UI checks
+      - name: Native-asset headers and CJK font for Flutter checks
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
         run: |
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          # cnativeapi's Dart build hook compiles its host C++ library during
+          # `flutter test`, even when no Linux desktop bundle is built.
+          sudo apt-get install -y --no-install-recommends clang pkg-config \
+            libgtk-3-dev libx11-dev libxi-dev fonts-noto-cjk
       - uses: ./.github/actions/flutter-toolchain
         if: steps.scope.outputs.flutter == 'true'
         with:
