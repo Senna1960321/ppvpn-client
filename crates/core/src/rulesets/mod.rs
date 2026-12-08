@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use futures_util::stream::{self, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
@@ -80,7 +80,7 @@ impl State {
 pub(crate) struct Status {
     pub id: String,
     pub state: State,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
     /// The error code, empty when ready.
     pub error: &'static str,
     /// Consecutive failed downloads (0 when ready).
@@ -88,7 +88,7 @@ pub(crate) struct Status {
     /// When a set that is not ready is retried; none when ready, or when
     /// nothing can change before the next apply (host not pinned, no
     /// storage).
-    pub next_retry_at: Option<DateTime<Utc>>,
+    pub next_retry_at: Option<Timestamp>,
 }
 
 impl Status {
@@ -105,7 +105,7 @@ impl Status {
     }
 
     /// The `RuleSetChanged` event of a state change.
-    pub(crate) fn event(&self, at: DateTime<Utc>) -> Event {
+    pub(crate) fn event(&self, at: Timestamp) -> Event {
         Event::RuleSetChanged {
             at,
             rule_set_id: self.id.clone(),
@@ -117,7 +117,7 @@ impl Status {
 
 type StateHook = Arc<dyn Fn(Status) + Send + Sync>;
 type RebuildHook = Arc<dyn Fn() + Send + Sync>;
-type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct Options {
@@ -159,7 +159,7 @@ impl Default for Options {
             retry_min: Duration::from_secs(5),
             retry_max: Duration::from_secs(15 * 60),
             fetch_timeout: Duration::from_secs(60),
-            now: Arc::new(Utc::now),
+            now: Arc::new(Timestamp::now),
         }
     }
 }
@@ -196,11 +196,11 @@ pub(crate) struct Snapshot {
 struct Entry {
     set: RuleSet,
     state: State,
-    updated_at: Option<DateTime<Utc>>,
+    updated_at: Option<Timestamp>,
     err: &'static str,
     local: Option<Arc<LocalCopy>>,
     failures: u32,
-    due: Option<DateTime<Utc>>,
+    due: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,7 +208,7 @@ struct LocalCopy {
     path: PathBuf,
     sha256: String,
     mirror_dns: bool,
-    modified: Option<DateTime<Utc>>,
+    modified: Option<Timestamp>,
 }
 
 impl Snapshot {
@@ -485,7 +485,7 @@ async fn run(inner: Arc<Inner>, generation: u64) {
             };
             let now = inner.now();
             let mut due = Vec::new();
-            let mut next: Option<DateTime<Utc>> = None;
+            let mut next: Option<Timestamp> = None;
             for (i, e) in current.entries.iter().enumerate() {
                 match e.due {
                     Some(at) if at > now => next = Some(next.map_or(at, |n| n.min(at))),
@@ -498,7 +498,7 @@ async fn run(inner: Arc<Inner>, generation: u64) {
             let Some(next) = next else {
                 return;
             };
-            let mut wait = (next - now).to_std().unwrap_or_default();
+            let mut wait = next.duration_since(now).unwrap_or_default();
             if let Some(hook) = inner.opts.on_rebuild.as_ref().filter(|_| rebuild_pending) {
                 // Calling the host is not an acknowledgement: reload may
                 // fail. Only activate replaces this generation and its task.
@@ -549,7 +549,7 @@ impl Inner {
         .ok()
     }
 
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         (self.opts.now)()
     }
 
@@ -597,7 +597,7 @@ impl Inner {
         (rebuild, recovered)
     }
 
-    fn next_due(&self, e: &Entry, now: DateTime<Utc>) -> DateTime<Utc> {
+    fn next_due(&self, e: &Entry, now: Timestamp) -> Timestamp {
         let interval = e.set.update_interval();
         if e.state == State::Ready || e.stuck() {
             return after(now, interval);
@@ -669,9 +669,6 @@ fn sha256_hex(data: &[u8]) -> String {
         .collect()
 }
 
-fn after(now: DateTime<Utc>, d: Duration) -> DateTime<Utc> {
-    chrono::Duration::from_std(d)
-        .ok()
-        .and_then(|d| now.checked_add_signed(d))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+fn after(now: Timestamp, d: Duration) -> Timestamp {
+    now.checked_add(d).unwrap_or(Timestamp::MAX_UTC)
 }

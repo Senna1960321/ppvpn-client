@@ -172,20 +172,22 @@ impl Subscription {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use crate::Timestamp;
     use futures_util::FutureExt;
 
     use super::*;
 
     fn applied(revision: &str) -> Event {
         Event::ProfileApplied {
-            at: Utc::now(),
+            at: Timestamp::now(),
             revision: revision.into(),
         }
     }
 
     fn started() -> Event {
-        Event::CoreStarted { at: Utc::now() }
+        Event::CoreStarted {
+            at: Timestamp::now(),
+        }
     }
 
     fn revision(item: Option<EventItem>) -> String {

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use btls::ssl::{Ssl, SslAcceptor};
-use chrono::TimeZone;
+
 use sail::transport::tls::BoringConnection;
 use sail::transport::tls_stream::TlsStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -166,15 +166,15 @@ impl RuleSetServer {
 
 /// A clock the test moves.
 #[derive(Clone)]
-struct TestClock(Arc<Mutex<DateTime<Utc>>>);
+struct TestClock(Arc<Mutex<Timestamp>>);
 
 impl TestClock {
     fn new() -> Self {
         TestClock(Arc::new(Mutex::new(
-            Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            "2026-01-01T00:00:00Z".parse().unwrap(),
         )))
     }
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         *self.0.lock().unwrap()
     }
     fn add(&self, d: Duration) {
@@ -666,7 +666,7 @@ async fn recovery_sweeps_all_sets_and_rebuilds_once() {
     }
     // Staggered backoffs, as after a long outage: one set is due now, the
     // others an hour from now.
-    let now = Utc::now();
+    let now = Timestamp::now();
     for (i, e) in snapshot.entries.iter_mut().enumerate() {
         e.due = Some(if i == 0 {
             now
@@ -764,7 +764,7 @@ async fn activation_reports_changes_and_prunes() {
     let status = status_of(&manager.statuses(), "a");
     let public = status.public();
     assert_eq!((public.id.as_str(), public.state.as_str()), ("a", "ready"));
-    let at = Utc::now();
+    let at = Timestamp::now();
     match status.event(at) {
         Event::RuleSetChanged {
             rule_set_id,
@@ -807,7 +807,7 @@ fn backoff_doubles_up_to_its_bounds() {
         retry_max: Duration::from_secs(60),
         ..Options::default()
     });
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut e = Entry::new(RuleSet {
         update_interval_seconds: 3600,
         ..RuleSet::default()
@@ -831,7 +831,7 @@ fn backoff_doubles_up_to_its_bounds() {
 /// The public status carries the retry fields, as Go's get-status does.
 #[test]
 fn public_status_carries_failures_and_next_retry() {
-    let next = Utc::now();
+    let next = Timestamp::now();
     let status = Status {
         id: "cn-site".into(),
         state: State::Unavailable,

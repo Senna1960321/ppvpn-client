@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 
 use super::{sha256_hex, sha256_hex_of, srs, LocalCopy, RuleSet, Snapshot, MAX_SIZE};
 use super::{INVALID, SHA256_MISMATCH, STORAGE_FAILED};
@@ -84,7 +84,7 @@ impl Cache {
         let modified = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .ok()
-            .map(DateTime::<Utc>::from);
+            .map(Timestamp::from);
         let local = Arc::new(LocalCopy {
             path: path.clone(),
             sha256: digest.into(),

@@ -12,7 +12,7 @@ ppvpn-desktop = { path = "../../../crates/desktop" }
 tracing = "0.1"
 
 [target.'cfg(windows)'.dependencies]
-chrono = { workspace = true }
+time = { workspace = true }
 # Toasts through WinRT (as the .NET agent's Toasts.cs does by hand).
 windows = { version = "0.61", features = [
     "Data_Xml_Dom",
@@ -33,3 +33,6 @@ windows-sys = { version = "0.61", features = [
 # org.freedesktop.Notifications, on the zbus the CLI already locks.
 zbus = { version = "4.4", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "time"] }
+
+[dev-dependencies]
+time = { workspace = true }

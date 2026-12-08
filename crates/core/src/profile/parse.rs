@@ -197,6 +197,6 @@ mod tests {
 
         let p = parse(&serde_json::to_vec(&doc).unwrap()).expect("unknown fields are ignored");
         assert_eq!(p.nodes[0].exit.country_code, "CN");
-        crate::profile::validate(&p, chrono::Utc::now()).expect("and the profile validates");
+        crate::profile::validate(&p, crate::Timestamp::now()).expect("and the profile validates");
     }
 }

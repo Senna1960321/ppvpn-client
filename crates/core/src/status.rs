@@ -1,7 +1,7 @@
 //! The status snapshot and the state machine (docs/host-integration.md,
 //! section 5). Field names are Core API v1's `get-status`.
 
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::request::RoutingMode;
@@ -94,7 +94,7 @@ pub enum DegradedReason {
     /// Another VPN took the default route.
     DefaultRouteOverridden,
     /// The applied profile is past its `expires_at`; forwarding goes on.
-    ProfileExpired { expires_at: DateTime<Utc> },
+    ProfileExpired { expires_at: Timestamp },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,7 +134,7 @@ pub struct IngressStatus {
     pub previous_endpoint_key: String,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub switched_at: Option<DateTime<Utc>>,
+    pub switched_at: Option<Timestamp>,
 }
 
 /// A node's pin and ingress health (`get-status.nodes`).
@@ -156,7 +156,7 @@ pub struct IngressHealth {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub healthy: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_check_at: Option<DateTime<Utc>>,
+    pub last_check_at: Option<Timestamp>,
     pub consecutive_failures: u32,
     pub active: bool,
 }
@@ -168,7 +168,7 @@ pub struct RuleSetStatus {
     /// `ready`, `stale` or `unavailable`.
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
     /// Consecutive failed downloads while not ready; omitted when zero.
@@ -177,7 +177,7 @@ pub struct RuleSetStatus {
     /// When a set that is not ready is retried; none when ready, or when
     /// nothing changes before the next apply (host not pinned, no storage).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_retry_at: Option<DateTime<Utc>>,
+    pub next_retry_at: Option<Timestamp>,
 }
 
 /// The unauthenticated loopback listener for OS proxy settings (7891).

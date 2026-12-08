@@ -15,8 +15,8 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use crate::Timestamp;
 use async_trait::async_trait;
-use chrono::Utc;
 use futures_util::future::join_all;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -154,7 +154,7 @@ pub(crate) async fn probe_entrances(
     // The starts above are counted before anything runs.
     let probes: Vec<_> = probes.collect();
     let measured = join_all(probes).await;
-    let measured_at = Utc::now();
+    let measured_at = Timestamp::now();
     let results: Vec<EntranceResult> = nodes
         .iter()
         .zip(measured)
@@ -307,7 +307,7 @@ fn summarize(
     node_id: &str,
     method: ProbeMethod,
     ingresses: Vec<IngressProbeResult>,
-    measured_at: chrono::DateTime<Utc>,
+    measured_at: Timestamp,
 ) -> EntranceResult {
     let mut chosen = 0;
     if !ingresses.first().is_some_and(|i| i.success) {

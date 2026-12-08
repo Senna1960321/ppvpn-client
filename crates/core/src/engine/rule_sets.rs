@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use crate::Timestamp;
 use async_trait::async_trait;
-use chrono::Utc;
 use tokio::sync::Notify;
 
 use super::{now, Error, Inner};
@@ -139,7 +139,7 @@ pub(super) fn sets_of(profile: &Profile, mode: RoutingMode) -> Vec<RuleSet> {
 /// in use stays, and the host learns it from `ReloadFailed`.
 pub(super) fn expired(profile: &Profile) -> Option<Error> {
     let expires = profile.expires_at?;
-    (Utc::now() >= expires).then(|| {
+    (Timestamp::now() >= expires).then(|| {
         Error::new(
             codes::PROFILE_EXPIRED,
             false,

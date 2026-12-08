@@ -341,9 +341,9 @@ async fn without_allowed_hosts_an_older_copy_is_not_used() {
 async fn an_expired_profile_is_not_rebuilt() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, fake) = instance(tmp.path());
-    let expires = chrono::Utc::now() + chrono::Duration::milliseconds(300);
+    let expires = crate::Timestamp::now() + std::time::Duration::from_millis(300);
     let profile = profile_with(R1, |p| {
-        p["expires_at"] = expires.to_rfc3339().into();
+        p["expires_at"] = expires.to_string().into();
     });
     engine.apply(ApplyRequest::new(profile)).await.unwrap();
     engine.start().await.unwrap();

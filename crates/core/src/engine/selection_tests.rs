@@ -207,7 +207,7 @@ async fn queries_come_from_the_profile_and_the_runtime() {
         ("7", NODE_1)
     );
     assert_eq!(connections[1].node_id, "");
-    assert_eq!(connections[0].started_at, DateTime::<Utc>::from(started));
+    assert_eq!(connections[0].started_at, Timestamp::from(started));
 
     // Stopped: no connections; the counters stay as last read.
     engine.stop().await.unwrap();

@@ -680,7 +680,7 @@ async fn the_first_read_after_a_full_restart_is_of_the_new_run() {
         upload_bytes: 8,
         download_bytes: 9,
     });
-    let before = chrono::Utc::now();
+    let before = crate::Timestamp::now();
     let result = engine
         .apply(ApplyRequest::new(moved_entry(R2)))
         .await

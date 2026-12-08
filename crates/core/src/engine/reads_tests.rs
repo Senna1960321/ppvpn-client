@@ -45,7 +45,7 @@ async fn the_first_read_after_a_start_is_measured_by_it() {
         upload_bytes: 3,
         download_bytes: 4,
     });
-    let before = chrono::Utc::now();
+    let before = crate::Timestamp::now();
     running(&engine).await;
     let traffic = engine.traffic();
     assert_eq!((traffic.upload_bytes, traffic.download_bytes), (3, 4));
@@ -60,8 +60,5 @@ async fn traffic_never_read_is_dated_the_epoch() {
     let (engine, _fake) = engine();
     let traffic = engine.traffic();
     assert_eq!((traffic.upload_bytes, traffic.download_bytes), (0, 0));
-    assert_eq!(
-        traffic.measured_at,
-        chrono::DateTime::<chrono::Utc>::UNIX_EPOCH
-    );
+    assert_eq!(traffic.measured_at, crate::Timestamp::UNIX_EPOCH);
 }

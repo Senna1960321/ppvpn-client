@@ -14,9 +14,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use futures_util::FutureExt;
 use ppvpn_core::internal::{engine_on_fake_runtime, validate_request};
+use ppvpn_core::Timestamp;
 use ppvpn_core::{
     codes, ApplyRequest, Engine, EngineConfig, Error, EventItem, EventKind, Platform,
     ProbeAvailabilityRequest, Role, RoutingMode,
@@ -154,7 +154,7 @@ fn outcome(step: &Value) -> Outcome {
                     .collect()
             })
             .unwrap_or_default();
-        validate_request(&request, Utc::now()).map(|_| ())
+        validate_request(&request, Timestamp::now()).map(|_| ())
     })();
     result
         .err()

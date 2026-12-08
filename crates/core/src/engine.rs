@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use tokio::task::JoinHandle;
 
 use crate::config::{EngineConfig, LogLevel, Role};
@@ -330,7 +330,7 @@ impl Engine {
 
     /// Validates a request as `apply` would, without an instance (4.1).
     pub fn validate(request: &ApplyRequest) -> Result<(), Error> {
-        validate_request(request, Utc::now()).map(|_| ())
+        validate_request(request, Timestamp::now()).map(|_| ())
     }
 
     /// Applies a profile with the host's routing mode, selection and pins,
@@ -452,7 +452,7 @@ impl Engine {
         Traffic {
             upload_bytes: live.traffic.upload_bytes,
             download_bytes: live.traffic.download_bytes,
-            measured_at: live.traffic_at.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+            measured_at: live.traffic_at.unwrap_or(Timestamp::UNIX_EPOCH),
         }
     }
 
@@ -475,7 +475,7 @@ impl Engine {
                 destination: c.destination.clone(),
                 upload_bytes: c.upload_bytes,
                 download_bytes: c.download_bytes,
-                started_at: DateTime::<Utc>::from(c.started),
+                started_at: Timestamp::from(c.started),
             })
             .collect()
     }
@@ -697,8 +697,8 @@ fn not_applied() -> Error {
     )
 }
 
-fn now() -> DateTime<Utc> {
-    Utc::now()
+fn now() -> Timestamp {
+    Timestamp::now()
 }
 
 /// Where sail runs the instance's tasks: on the host's runtime when `new`

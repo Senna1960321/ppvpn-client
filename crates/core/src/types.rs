@@ -1,7 +1,7 @@
 //! Values the queries, probes and local proxy calls return
 //! (docs/host-integration.md, section 4). Field names are Core API v1's.
 
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// `list-nodes` / `get-selected-node`.
@@ -39,7 +39,7 @@ pub struct IngressInfo {
 pub struct Traffic {
     pub upload_bytes: u64,
     pub download_bytes: u64,
-    pub measured_at: DateTime<Utc>,
+    pub measured_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +51,7 @@ pub struct Connection {
     pub destination: String,
     pub upload_bytes: u64,
     pub download_bytes: u64,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
 }
 
 /// What [`crate::Engine::version`] reports; hosts show it in diagnostics.
@@ -171,7 +171,7 @@ pub struct EntranceResult {
     pub endpoint_key: String,
     pub ingress_role: String,
     pub ingresses: Vec<IngressProbeResult>,
-    pub measured_at: DateTime<Utc>,
+    pub measured_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,7 +217,7 @@ pub struct AvailabilityResult {
     pub http_status: u16,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error_code: String,
-    pub measured_at: DateTime<Utc>,
+    pub measured_at: Timestamp,
 }
 
 /// `node` (a per-node user) or `routed` (the routed user, bare prefix).

@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 
 use crate::profile::{Node, Profile};
 use crate::request::RoutingMode;
@@ -58,7 +58,7 @@ pub(crate) enum TunRoutingSignal {
 #[derive(Debug, Clone)]
 pub(crate) struct Switched {
     pub previous_endpoint_key: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 #[derive(Debug, Default)]
@@ -97,7 +97,7 @@ pub(crate) struct Live {
     pub switched: HashMap<String, Switched>,
     /// The runtime's counters as last read, and when; kept after a stop.
     pub traffic: RuntimeTraffic,
-    pub traffic_at: Option<DateTime<Utc>>,
+    pub traffic_at: Option<Timestamp>,
     /// While running: the connections as last read.
     pub connections: Vec<RuntimeConnection>,
     /// While running: the routes of others the TUN replaced (macOS), as
@@ -213,7 +213,7 @@ impl Live {
                             last_check_at: member
                                 .filter(|_| self.running)
                                 .and_then(|m| m.last_check)
-                                .map(DateTime::<Utc>::from),
+                                .map(Timestamp::from),
                             consecutive_failures: member
                                 .filter(|_| self.running)
                                 .map_or(0, |m| m.consecutive_failures),

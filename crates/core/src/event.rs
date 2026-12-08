@@ -2,7 +2,7 @@
 //! JSON of an [`Event`] is Core API v1's `watch-events`: a CamelCase `type`,
 //! `at`, and the fields that type carries. Kinds and fields only grow.
 
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -17,55 +17,55 @@ pub enum Event {
     /// A transition of the state machine (section 5); the reasons are in
     /// `state`.
     StateChanged {
-        at: DateTime<Utc>,
+        at: Timestamp,
         state: EngineState,
         previous: EngineState,
     },
     ProfileApplied {
-        at: DateTime<Utc>,
+        at: Timestamp,
         revision: String,
     },
     /// An apply or an internal rebuild failed; the active configuration
     /// stays. `code` is the error code.
     ReloadFailed {
-        at: DateTime<Utc>,
+        at: Timestamp,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         code: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         message: String,
     },
     CoreStarted {
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     CoreStopped {
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     NodeSelected {
-        at: DateTime<Utc>,
+        at: Timestamp,
         revision: String,
         node_id: String,
     },
     NodeEndpointChanged {
-        at: DateTime<Utc>,
+        at: Timestamp,
         revision: String,
         node_id: String,
     },
     NodeIngressSwitched {
-        at: DateTime<Utc>,
+        at: Timestamp,
         node_id: String,
         endpoint_key: String,
         previous_endpoint_key: String,
     },
     /// `endpoint_key` empty: back to automatic failover.
     NodeIngressPinned {
-        at: DateTime<Utc>,
+        at: Timestamp,
         node_id: String,
         #[serde(default)]
         endpoint_key: String,
     },
     /// The pin's node or ingress is gone from the new profile.
     NodeIngressPinCleared {
-        at: DateTime<Utc>,
+        at: Timestamp,
         revision: String,
         node_id: String,
         endpoint_key: String,
@@ -73,7 +73,7 @@ pub enum Event {
     },
     /// `message` is `success` or the error code.
     EntranceProbed {
-        at: DateTime<Utc>,
+        at: Timestamp,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         revision: String,
         node_id: String,
@@ -81,13 +81,13 @@ pub enum Event {
     },
     /// `message` is `success` or the error code.
     AvailabilityProbed {
-        at: DateTime<Utc>,
+        at: Timestamp,
         node_id: String,
         message: String,
     },
     /// `message` is the new state; `code` the error when not ready.
     RuleSetChanged {
-        at: DateTime<Utc>,
+        at: Timestamp,
         rule_set_id: String,
         message: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -95,18 +95,18 @@ pub enum Event {
     },
     /// `message` is `enabled` or `disabled`.
     SystemProxyChanged {
-        at: DateTime<Utc>,
+        at: Timestamp,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         revision: String,
         message: String,
     },
     LocalProxyEndpointChanged {
-        at: DateTime<Utc>,
+        at: Timestamp,
         listen: String,
         port: u16,
     },
     KernelSwitched {
-        at: DateTime<Utc>,
+        at: Timestamp,
         revision: String,
         closed_connections: u32,
         kept_connections: u32,
@@ -114,12 +114,12 @@ pub enum Event {
     },
     /// `code` is `idle` or `deadline`.
     KernelDrained {
-        at: DateTime<Utc>,
+        at: Timestamp,
         code: String,
         closed_connections: u32,
     },
     NetworkChanged {
-        at: DateTime<Utc>,
+        at: Timestamp,
         has_default_interface: bool,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         interface_name: String,
@@ -127,13 +127,13 @@ pub enum Event {
         interface_index: u32,
     },
     TunRoutingBroken {
-        at: DateTime<Utc>,
+        at: Timestamp,
         missing: Vec<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         error: String,
     },
     TunRoutingRestored {
-        at: DateTime<Utc>,
+        at: Timestamp,
         missing: Vec<String>,
     },
 }

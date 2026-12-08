@@ -27,8 +27,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use crate::Timestamp;
 use bytes::Bytes;
-use chrono::Utc;
 use http_body_util::{BodyExt, Empty};
 use hyper::header::{ACCEPT, LOCATION, USER_AGENT};
 use hyper::Request;
@@ -103,7 +103,7 @@ async fn probe_trusting(
         }
     };
     let total = started.elapsed();
-    let measured_at = Utc::now();
+    let measured_at = Timestamp::now();
     let mut result = AvailabilityResult {
         node_id: request.node_id.clone(),
         total_ms: i64::try_from(total.as_millis()).unwrap_or(i64::MAX),

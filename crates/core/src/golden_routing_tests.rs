@@ -14,8 +14,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::Timestamp;
 use base64::Engine as _;
-use chrono::{DateTime, TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,8 +42,8 @@ const WAIT: Duration = Duration::from_secs(30);
 const DIRECT_CONNECT: &str = "300ms";
 
 /// The time the Go runner built the profile at.
-pub(crate) fn golden_now() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap()
+pub(crate) fn golden_now() -> Timestamp {
+    "2026-10-01T00:00:00Z".parse().unwrap()
 }
 
 fn golden_dir() -> PathBuf {

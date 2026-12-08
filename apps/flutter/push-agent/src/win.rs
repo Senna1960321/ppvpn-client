@@ -343,15 +343,8 @@ fn toast_xml(message: &PushMessage) -> String {
     let urgent =
         message.severity == MessageSeverity::Critical && os_build() >= URGENT_SCENARIO_BUILD;
     // Pushes retried later keep the time they were sent.
-    let timestamp = chrono::DateTime::parse_from_rfc3339(message.created_at.trim())
-        .map(|created| {
-            format!(
-                " displayTimestamp=\"{}\"",
-                created
-                    .with_timezone(&chrono::Utc)
-                    .format("%Y-%m-%dT%H:%M:%SZ")
-            )
-        })
+    let timestamp = super::timestamp::display_timestamp(&message.created_at)
+        .map(|created| format!(" displayTimestamp=\"{created}\""))
         .unwrap_or_default();
     let content = if body.trim().is_empty() {
         String::new()

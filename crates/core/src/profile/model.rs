@@ -3,7 +3,7 @@
 //! `profile` package is the reference: absent and `null` both read as the
 //! zero value.
 
-use chrono::{DateTime, FixedOffset};
+use crate::Timestamp;
 use serde::Deserialize;
 
 /// The only accepted profile format; there is no negotiation.
@@ -24,8 +24,10 @@ pub const MAX_RULE_SETS: usize = 32;
 pub struct Profile {
     pub schema_version: i64,
     pub revision: String,
-    pub generated_at: Option<DateTime<FixedOffset>>,
-    pub expires_at: Option<DateTime<FixedOffset>>,
+    #[serde(deserialize_with = "crate::timestamp::profile_time")]
+    pub generated_at: Option<Timestamp>,
+    #[serde(deserialize_with = "crate::timestamp::profile_time")]
+    pub expires_at: Option<Timestamp>,
     pub nodes: Vec<Node>,
     pub selection: Selection,
     pub routing: Routing,

@@ -5,11 +5,11 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+use crate::Timestamp;
 use base64::alphabet;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 
 use super::addr::{is_public_unicast, parse_addr, parse_prefix};
 use super::model::*;
@@ -22,7 +22,7 @@ fn invalid(code: &'static str, field: impl Into<String>, message: impl Into<Stri
 }
 
 /// Validates a decoded profile at `now`.
-pub fn validate(p: &Profile, now: DateTime<Utc>) -> Result {
+pub fn validate(p: &Profile, now: Timestamp) -> Result {
     if p.schema_version != CURRENT_SCHEMA_VERSION {
         return Err(invalid(
             codes::SCHEMA_UNSUPPORTED,
@@ -890,7 +890,7 @@ mod tests {
 
     /// The code and field `validate` rejects `p` with.
     fn rejection(p: &Profile) -> (&'static str, String) {
-        let err = validate(p, Utc::now()).expect_err("accepted");
+        let err = validate(p, Timestamp::now()).expect_err("accepted");
         (err.code, err.field.unwrap_or_default())
     }
 
@@ -909,7 +909,7 @@ mod tests {
             backup("vless", 1, "backup.example.com"),
             backup("anytls", 5, "backup2.example.com"),
         ]);
-        validate(&p, Utc::now()).expect("a primary and two backups");
+        validate(&p, Timestamp::now()).expect("a primary and two backups");
 
         let mut cases: Vec<(&str, &str, (&'static str, String))> = vec![
             (
@@ -1092,7 +1092,7 @@ mod tests {
             }
         };
         set(&mut p, "www.example.org");
-        validate(&p, Utc::now()).expect("a borrowed REALITY server name");
+        validate(&p, Timestamp::now()).expect("a borrowed REALITY server name");
         set(&mut p, "not a domain");
         assert_eq!(
             rejection(&p),

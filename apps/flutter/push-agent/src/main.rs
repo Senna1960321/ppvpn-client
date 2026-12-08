@@ -18,6 +18,8 @@ use std::process::ExitCode;
 mod dirs;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(windows, test))]
+mod timestamp;
 #[cfg(windows)]
 mod win;
 

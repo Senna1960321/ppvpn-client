@@ -27,12 +27,14 @@ mod rulesets;
 mod runtime;
 mod state_dir;
 pub mod status;
+mod timestamp;
 mod tls;
 mod translate;
 // The Engine starts it with the TUN; until then only its tests use it.
 #[allow(dead_code, unused_imports)]
 mod tunrules;
 pub mod types;
+pub use timestamp::{ParseTimestampError, Timestamp};
 
 pub use config::{
     EngineConfig, LocalProxyConfig, LogConfig, LogLevel, LogSink, Platform, Role, SocketProtect,
@@ -61,13 +63,13 @@ pub use types::{
 /// API is [`Engine`] and the value types above (docs/host-integration.md).
 #[doc(hidden)]
 pub mod internal {
-    use chrono::{DateTime, Utc};
+    use crate::Timestamp;
 
     pub use crate::profile::Profile;
     use crate::{ApplyRequest, Error};
 
     /// What `apply` checks before it changes anything (the contract golden).
-    pub fn validate_request(request: &ApplyRequest, now: DateTime<Utc>) -> Result<Profile, Error> {
+    pub fn validate_request(request: &ApplyRequest, now: Timestamp) -> Result<Profile, Error> {
         crate::request::validate_request(request, now)
     }
 

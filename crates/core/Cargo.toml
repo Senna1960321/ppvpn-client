@@ -13,7 +13,7 @@ name = "ppvpn_core"
 
 [dependencies]
 base64.workspace = true
-chrono.workspace = true
+time.workspace = true
 idna.workspace = true
 sail.workspace = true
 serde.workspace = true

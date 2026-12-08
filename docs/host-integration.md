@@ -188,6 +188,7 @@ pub fn version() -> VersionInfo;                  // 关联函数，不需要实
 pub fn logs(&self) -> LogReceiver;                // LogSink::Channel 时的日志行，只能取一次，见第 10 节
 ```
 
+- **时间类型**：Rust 公共值中的时间使用 `ppvpn_core::Timestamp`（基于 `time`），可由 `SystemTime` 构造并转换回 `SystemTime`，支持 `now()`、`timestamp_millis()` 和时刻比较。Core API v1 的 JSON 契约不变：UTC `Z` 结尾，亚秒精度按需为 0、3、6 或 9 位；可空字段保留原有 `null` 或省略规则。配置文件输入继续接受固定时区偏移和原有 RFC 3339 兼容写法，按绝对时刻校验到期。
 - **运行时数据的时效**：`status` 里的节点健康和当前入口、`traffic`、`connections` 都是引擎最近一次从运行时读到的值。引擎不为它们定时轮询，免得实例空闲时也被唤醒。宿主开始读取后，引擎每秒读一次运行时；宿主停止读取 10 秒后，就不再读。所以空闲后的第一次读取可能是旧值，`Traffic::measured_at` 标明了读取时间，下一次读取就是新的。例外是 `start` 和运行中的切换（热切换和完整重启）：它们结束前各读一次运行时，所以紧接着的第一次读取就是这一刻的值（`measured_at` 不早于它），不会是空的或上一次运行的；之后的变化要等下一次读取。宿主比较一段时间前后的流量时，“之后”那次要取 `measured_at` 晚于这段时间结束的读数。还从没读到过运行时的值时（例如 start 之前，或 start 末尾那次读取失败），计数为 0、`measured_at` 是 Unix 纪元（`1970-01-01T00:00:00Z`），比任何时刻都早，不会被当成新鲜的值。入口切换（`NodeIngressSwitched`）和拨号失败会立即触发一次读取，不受这个节奏影响。`status.tun_routing` 不属于这类数据：它由路由守护实时更新。只有 Linux 的 TUN 实例有守护（补回路由，所以有 `Restoring`、`Unguarded`）。macOS 和 Windows 由 Sail 检测：别的程序改动了 TUN 的路由或地址时，引擎发 `TunRoutingBroken`，`tun_routing` 变为 `broken`，状态进入 `Degraded{TunRoutingBroken}`，实例继续运行；Sail 不补回，所以 `broken` 一直保持到实例下一次 start（或完整重启）重新装上路由为止，这两个平台上也不会出现 `Restoring` 或 `Unguarded`（`docs/rust-parity.md` N2）。
 
 `VersionInfo` 包含以下字段：

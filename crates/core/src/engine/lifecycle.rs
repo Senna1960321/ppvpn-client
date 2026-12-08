@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use chrono::Utc;
+use crate::Timestamp;
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 
@@ -141,7 +141,7 @@ impl Inner {
     ) -> Result<ApplyResult, Error> {
         self.admit()?;
         // D3: the profile as given, before any selection is carried over.
-        let profile = validate_request(&request, Utc::now())
+        let profile = validate_request(&request, Timestamp::now())
             .map_err(|e| self.reload_failed(e, CANDIDATE_FAILED))?;
 
         // The host's selection if the new profile has it, else the default.

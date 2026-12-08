@@ -29,7 +29,7 @@ repository = "https://github.com/peakpassvpn/ppvpn-client"
 # runtime does not follow certificate files that change on disk.
 sail = { git = "https://github.com/peakpassvpn/sail.git", tag = "v0.22.0", features = ["auto-reload"] }
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["serde", "std", "clock"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "large-dates"] }
 idna = "1"
 # JNI for the Android libraries (the tunnel host, the Flutter bridge).
 jni = "0.22"

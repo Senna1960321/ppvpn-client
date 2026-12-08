@@ -744,7 +744,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
 ]
@@ -2862,7 +2861,6 @@ dependencies = [
  "base64",
  "btls",
  "bytes",
- "chrono",
  "futures-util",
  "getrandom 0.4.3",
  "h2",
@@ -2883,6 +2881,7 @@ dependencies = [
  "sha2",
  "socket2 0.6.5",
  "tempfile",
+ "time",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2968,8 +2967,8 @@ dependencies = [
 name = "ppvpn-push-agent"
 version = "0.7.8"
 dependencies = [
- "chrono",
  "ppvpn-desktop",
+ "time",
  "tokio",
  "tracing",
  "windows 0.61.3",
