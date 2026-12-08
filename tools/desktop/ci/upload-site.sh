@@ -12,20 +12,16 @@
 # The site is uploaded over what the bucket holds, while clients read it, so in an order in
 # which every file a client can fetch names only files that are already there:
 #
-#   1  immutable: linux/apt/pool/…, the apt indexes' by-hash copies, linux/rpm/…/repodata/
-#      except repomd.xml(.asc) (createrepo_c names them by their checksum), the versioned
-#      setup packages linux/setup/*.{deb,rpm}, the macOS and Windows installers the Sparkle
-#      feeds fetch, desktop/<channel>/<version>/<build>/<file>
-#   2  the key, the setup packages' signatures (made anew on every build: gpg signatures
-#      carry their time) and their stable aliases: linux/ppvpn.asc, linux/setup/*.asc,
-#      linux/ppvpn-archive-keyring.deb, linux/ppvpn-release.rpm (+ .asc)
-#   3  the apt package indexes: dists/<suite>/main/binary-amd64/Packages{,.gz,.xz}
-#   4  the signed indexes: dists/<suite>/{Release,Release.gpg,InRelease}, repomd.xml(.asc)
-#   5  the update checks: linux/<channel>/latest.json, desktop/<channel>/appcast-*.xml
-#   6  the channel pointers, desktop/channels/*.json, which the release workflow reads back
+#   1  immutable: the macOS and Windows installers the Sparkle feeds fetch,
+#      desktop/<channel>/<version>/<build>/<file>, and website Android APKs,
+#      android/<channel>/<version>/<build>/<file>
+#   5  the update feeds: desktop/<channel>/appcast-*.xml
+#   6  the channel pointers, desktop/channels/*.json and android/*/latest.json,
+#      which the release workflow and clients read
 #
-# Anything else is uploaded with tier 5. Nothing is deleted: an index a client fetched before
-# this upload names files that stay where they are (old packages, old by-hash indexes).
+# Anything else is uploaded with tier 5. Nothing is deleted: historical objects
+# already in the bucket (including legacy Linux repository indexes and packages)
+# stay where they are.
 #
 # An immutable file is never replaced: one already in the bucket with other content (its
 # x-amz-meta-sha256, which this script sets, or else its content) is refused, before
@@ -55,15 +51,7 @@ MUTABLE_CACHE="no-cache"
 
 tier() {   # path relative to the site
   case "$1" in
-    linux/setup/*.asc) echo 2 ;;
-    linux/apt/pool/*|linux/apt/dists/*/by-hash/*|linux/setup/*) echo 1 ;;
-    linux/rpm/*/repodata/repomd.xml|linux/rpm/*/repodata/repomd.xml.asc) echo 4 ;;
-    linux/rpm/*/repodata/*) echo 1 ;;
     desktop/*/[0-9]*.[0-9]*.[0-9]*/[0-9]*/*|android/*/[0-9]*.[0-9]*.[0-9]*/[0-9]*/*) echo 1 ;;
-    linux/ppvpn.asc|linux/ppvpn-archive-keyring.deb|linux/ppvpn-archive-keyring.deb.asc|\
-    linux/ppvpn-release.rpm|linux/ppvpn-release.rpm.asc) echo 2 ;;
-    linux/apt/dists/*/Packages|linux/apt/dists/*/Packages.gz|linux/apt/dists/*/Packages.xz) echo 3 ;;
-    linux/apt/dists/*/Release|linux/apt/dists/*/Release.gpg|linux/apt/dists/*/InRelease) echo 4 ;;
     desktop/channels/*|android/*/latest.json) echo 6 ;;
     *) echo 5 ;;
   esac
@@ -71,11 +59,7 @@ tier() {   # path relative to the site
 
 content_type() {
   case "$1" in
-    */InRelease|*/Release|*/Packages) echo "text/plain; charset=utf-8" ;;
-    *.deb) echo "application/vnd.debian.binary-package" ;;
-    *.rpm) echo "application/x-rpm" ;;
     *.apk) echo "application/vnd.android.package-archive" ;;
-    *.asc|*.gpg) echo "application/pgp-signature" ;;
     *.json) echo "application/json" ;;
     *.xml) echo "application/xml" ;;
     *.gz) echo "application/gzip" ;;
@@ -116,7 +100,7 @@ sha256() { sha256sum "$1" | cut -d' ' -f1; }
 # --- 1. the immutable files already in the bucket: the same, or refused -------------------
 # One listing of each prefix, rather than a request per file. A listing that fails (no
 # access) stops the run: nothing is uploaded blind.
-for prefix in linux/ desktop/ android/; do
+for prefix in desktop/ android/; do
   listing=$(s3api list-objects-v2 --bucket "$R2_BUCKET" --prefix "$prefix" --query 'Contents[].Key' --output text) \
     || die "cannot list $prefix in bucket $R2_BUCKET"
   printf '%s\n' "$listing" | tr '\t' '\n' | grep -v '^None$' || true
@@ -139,7 +123,7 @@ while IFS=$'\t' read -r t path; do
 done <"$PLAN"
 
 if [[ "$CHECK_ONLY" == 1 ]]; then
-  echo "bucket $R2_BUCKET: $(wc -l <"$PLAN.objects" | tr -d ' ') objects under linux/, desktop/ and android/"
+  echo "bucket $R2_BUCKET: $(wc -l <"$PLAN.objects" | tr -d ' ') objects under desktop/ and android/"
   echo "immutable files already there with the same content: ${#SKIP[@]}"
   while IFS=$'\t' read -r t path; do
     [[ "$t" != 1 ]] && grep -qxF "$path" "$PLAN.objects" && echo "would overwrite  $path"

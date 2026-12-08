@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # The signed-in flow end to end (#401 step 1): starts test/fakenode and
 # mock_backend.py on loopback, then runs integration_test/signed_in_test.dart
-# on this platform's desktop device against them, with the release library
-# ci-build.sh built (PPVPN_FLUTTER_LIB) and an empty profile of its own.
-# After the test, the fakenode must have seen the request through the node.
-# ci.yml (job flutter) runs it after ci-build.sh; Linux runs it inside
-# dbus-run-session and Xvfb (the system proxy goes through gsettings and
-# dconf). Needs Go (test/go.mod) and Python 3.
+# on this platform's desktop device (macOS or Windows) against them, with the
+# release library ci-build.sh built (PPVPN_FLUTTER_LIB) and an empty profile of
+# its own. After the test, the fakenode must have seen the request through the
+# node. ci.yml (job flutter) runs it after ci-build.sh. Needs Go (test/go.mod)
+# and Python 3.
 set -euo pipefail
 
 app=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,9 +14,9 @@ work=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
 
 case "$(uname -s)" in
-  Linux) device=linux lib=$root/target/release/libppvpn_flutter.so exe= ;;
   Darwin) device=macos lib=$root/target/release/libppvpn_flutter.dylib exe= ;;
-  *) device=windows lib=$root/target/release/ppvpn_flutter.dll exe=.exe ;;
+  MINGW* | MSYS*) device=windows lib=$root/target/release/ppvpn_flutter.dll exe=.exe ;;
+  *) echo "e2e/run.sh: unsupported desktop GUI platform $(uname -s)" >&2; exit 1 ;;
 esac
 win() { if command -v cygpath >/dev/null; then cygpath -w "$1"; else echo "$1"; fi; }
 

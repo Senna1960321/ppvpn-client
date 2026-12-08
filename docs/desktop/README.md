@@ -1,6 +1,6 @@
 # PPVPN Desktop
 
-PPVPN 的桌面客户端：三个平台都是 Flutter 版（`apps/flutter`），macOS 的推送代理是 Swift 写的，
+PPVPN 的桌面客户端：macOS 与 Windows 桌面图形客户端均为 Flutter 版（`apps/flutter`；Linux 桌面图形客户端安装包与软件源已下线，Linux 平台收敛为命令行 `ppvpn-cli`，见 #677），macOS 的推送代理是 Swift 写的，
 共用 Rust 客户端核心 `crates/desktop`（crate `ppvpn-desktop`，UniFFI 绑定）和特权服务 `crates/service`。
 网络引擎是 Rust `ppvpn-core`（仓库根的 `crates/core`），都在进程内运行：标准模式在
 应用进程里，增强模式（TUN）在特权服务进程里。
@@ -17,8 +17,8 @@ PPVPN 的桌面客户端：三个平台都是 Flutter 版（`apps/flutter`），
 ## 安装
 
 - **Windows**：运行 `PPVPN-<版本>-windows-x64-setup.exe`。
-- **Linux**：从 PPVPN 的 apt、dnf 仓库安装，之后的更新也从那里来，命令见 [apps/flutter/packaging/linux/README.md](../../apps/flutter/packaging/linux/README.md)。
 - **macOS**：打开 DMG（Apple 芯片用 `macos-arm64`，Intel 用 `macos-x64`），把 PPVPN 拖进"应用程序"。需要 macOS 13 或更新的系统。
+- **Linux（命令行 `ppvpn-cli`）**：从 [GitHub Releases](https://github.com/peakpassvpn/ppvpn-client/releases) 下载对应架构的 `ppvpn-cli-<版本>-linux-{x86_64,aarch64}.tar.gz` 并按 `SHA256SUMS` 校验后解压出 `ppvpn` 二进制使用。
 
 ### macOS：首次打开被拦截
 

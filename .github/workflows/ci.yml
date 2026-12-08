@@ -23,10 +23,11 @@ name: ci
 #                network-change) and the desktop's enhanced mode end to end
 #   macos        clippy (aarch64), the macOS-only tests
 #   windows      clippy (MSVC), the Windows-only tests, G7 on Windows
-#   flutter      the Flutter prototype (#387) on Linux, macOS and Windows:
-#                build and smoke test, the Linux deb and rpm, only when it
-#                or what it builds from changed; on Windows also its installer,
-#                installed and uninstalled
+#   flutter      the Flutter desktop app (#387, #677): bridge codegen,
+#                flutter analyze and Dart UI checks on ubuntu-latest, full
+#                build, signed-in e2e and smoke test on macOS and Windows
+#                (only when it or what it builds from changed); on Windows
+#                also its installer, installed and uninstalled
 #   android      the Flutter app's Android target (#448): the bridge for
 #                arm64 and x86_64, the APK, the app started on an emulator,
 #                only when it or what it builds from changed
@@ -887,15 +888,17 @@ jobs:
             Write-Output "::endgroup::"
           }
 
-  # The Flutter desktop prototype (#387), on the three desktop platforms:
-  # apps/flutter/scripts/ci-build.sh (platform runner, bridge codegen,
-  # analysis, the Rust library and the app in release), then smoke.sh (still
-  # running after 20 s, a screenshot, resident memory, bundle sizes; Linux
-  # in Xvfb without a GPU); on Windows also the installer, installed over
-  # the native app and uninstalled. Only when the app or what it builds from
-  # changed (tools/ci-changes.sh `flutter`). Its Rust cache (key flutter,
-  # one per runner OS) is release.yml's cache-flutter-*: the codegen's cargo
-  # expand, the release library and what the later steps build.
+  # The Flutter desktop app (#387, #677): on ubuntu-latest runs lightweight
+  # bridge codegen, flutter analyze and Dart UI checks (FLUTTER_TARGET=checks);
+  # on macOS and Windows runs apps/flutter/scripts/ci-build.sh (platform runner,
+  # bridge codegen, the Rust library and the app in release), signed-in e2e and
+  # smoke.sh (still running after 20 s, a screenshot, resident memory, bundle
+  # sizes); on macOS also .pkg/.dmg packaging when macpkg changed, and on
+  # Windows also the installer, installed over the native app and uninstalled.
+  # Only when the app or what it builds from changed (tools/ci-changes.sh
+  # `flutter`). Its Rust cache (key flutter, one per runner OS) is
+  # release.yml's cache-*: the codegen's cargo expand, the release library and
+  # what the later steps build.
   flutter:
     if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_reuse_run }}
     name: flutter (${{ matrix.os }})
@@ -950,24 +953,24 @@ jobs:
         if: steps.scope.outputs.flutter == 'true'
         with:
           targets: ${{ steps.target.outputs.triple }}
-      - name: Linux build dependencies
+      - name: CJK font for Flutter UI checks
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
         run: |
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang cmake ninja-build pkg-config \
-            libgtk-3-dev libx11-dev libxi-dev xvfb imagemagick libgl1-mesa-dri mesa-vulkan-drivers \
-            gsettings-desktop-schemas dconf-gsettings-backend dconf-service fonts-noto-cjk
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
       - uses: ./.github/actions/flutter-toolchain
         if: steps.scope.outputs.flutter == 'true'
         with:
           frb-codegen-version: ${{ env.FRB_CODEGEN_VERSION }}
-      # flutter analyze on Linux only (#459): the Dart is the same on every
-      # platform.
+      # flutter analyze and Dart checks on Linux only (#459, #677): the Dart is
+      # the same on every platform, while macOS and Windows build and test the
+      # shipping desktop GUI bundles.
       - id: build
         name: Build
         if: steps.scope.outputs.flutter == 'true'
         env:
+          FLUTTER_TARGET: ${{ matrix.os == 'ubuntu-latest' && 'checks' || '' }}
           PPVPN_SKIP_ANALYZE: ${{ matrix.os != 'ubuntu-latest' && '1' || '' }}
         run: apps/flutter/scripts/ci-build.sh
       - name: Flutter regression tests
@@ -1004,43 +1007,24 @@ jobs:
             build/macos-update-qa/*.txt
             build/macos-update-qa/*.png
             build/macos-update-qa/feed.*
-      # The Linux bundle, for the 24 h curve on the test machine (built here,
-      # never there: apps/flutter/scripts/longcurve).
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        timeout-minutes: 10
-        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
-        with:
-          name: flutter-bundle-linux
-          path: ${{ steps.build.outputs.bundle }}
-          retention-days: 14
       # The signed-in flow end to end (#401 step 1): mock backend, fakenode,
-      # the app's integration test. The fakenode is test/go.mod's.
+      # the app's integration test on macOS and Windows. The fakenode is test/go.mod's.
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        if: steps.scope.outputs.flutter == 'true'
+        if: steps.scope.outputs.flutter == 'true' && matrix.os != 'ubuntu-latest'
         with:
           go-version-file: test/go.mod
           cache: false
       # test/go.mod's modules from the cache, offline on a hit (#459).
       - uses: ./.github/actions/go-modules
-        if: steps.scope.outputs.flutter == 'true'
+        if: steps.scope.outputs.flutter == 'true' && matrix.os != 'ubuntu-latest'
       - name: End to end, signed in
-        if: steps.scope.outputs.flutter == 'true'
+        if: steps.scope.outputs.flutter == 'true' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 20
-        run: |
-          if [ "${{ matrix.os }}" = ubuntu-latest ]; then
-            xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- apps/flutter/e2e/run.sh
-          else
-            apps/flutter/e2e/run.sh
-          fi
+        run: apps/flutter/e2e/run.sh
       - name: Smoke test
-        if: steps.scope.outputs.flutter == 'true'
+        if: steps.scope.outputs.flutter == 'true' && matrix.os != 'ubuntu-latest'
         run: |
-          if [ "${{ matrix.os }}" = ubuntu-latest ]; then
-            xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- \
-              apps/flutter/scripts/smoke.sh "${{ steps.build.outputs.bundle }}" "$RUNNER_TEMP/flutter-out"
-          else
-            apps/flutter/scripts/smoke.sh "${{ steps.build.outputs.bundle }}" "$RUNNER_TEMP/flutter-out"
-          fi
+          apps/flutter/scripts/smoke.sh "${{ steps.build.outputs.bundle }}" "$RUNNER_TEMP/flutter-out"
           { echo '```'; cat "$RUNNER_TEMP/flutter-out/results.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       # The macOS packaging (#401 step 5, scripts/package-macos.sh), as the
       # native release's: the Swift push agent, its client framework, the
@@ -1119,107 +1103,15 @@ jobs:
           codesign -dvv "$app" 2>&1 | grep -qx 'Authority=PPVPN CI Signing'
           codesign -d --entitlements - --xml "$app" | grep -q 'com.apple.security.cs.disable-library-validation'
           ls -R "$app/Contents/Library" "$app/Contents/MacOS"
-      # Enhanced mode end to end on Linux (#401 step 2): the release bundle
-      # in the packages' layout (/usr/lib/ppvpn/ppvpn, the only client the
-      # service accepts) with the service built in its shipping profile (LTO
-      # off, as on Windows) and installed by its own helper, then stopped: e2e/linux_enhanced.sh runs
-      # it inside test/netns/run.sh's namespace, with a mock backend, a saved
-      # sign-in and test/fakenode, and checks the TUN, the rules and table,
-      # traffic through the node and the cleanup after a disconnect. Removed
-      # again afterwards: the native app's deb goes to /usr/lib/ppvpn next.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
-        with:
-          go-version-file: test/go.mod
-          cache: false
-      # test/go.mod's modules from the cache, offline on a hit (#459).
-      - uses: ./.github/actions/go-modules
-        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
-      - name: Enhanced mode end to end (Linux)
-        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
-        timeout-minutes: 30
-        # The shipping profile without LTO, as on Windows (#459): the release
-        # builds with it.
-        env:
-          CARGO_PROFILE_SERVICE_LTO: 'false'
-          CARGO_PROFILE_SERVICE_CODEGEN_UNITS: '16'
-        run: |
-          cargo build --locked -p ppvpn-service --profile service --bins
-          make test-tools
-          sudo apps/flutter/scripts/install-linux-layout.sh "${{ steps.build.outputs.bundle }}" target/service
-          trap 'sudo /usr/lib/ppvpn/ppvpn-service-uninstall || true; sudo rm -rf /usr/lib/ppvpn' EXIT
-          sudo /usr/lib/ppvpn/ppvpn-service-install
-          sudo systemctl disable --now ppvpn-service
-          sudo NETNS_TIMEOUT=300 test/netns/run.sh --script apps/flutter/e2e/linux_enhanced.sh \
-            "$PWD/build/test-tools/fakenode"
       # The native app's last release (0.6.4), which 0.6.x users upgrade
-      # from: the deb's in-place upgrade below and the Windows installer's
-      # stage A.
+      # from: the Windows installer's stage A.
       - id: native
         name: Fetch the native app
-        if: steps.scope.outputs.flutter == 'true' && matrix.os != 'macos-15'
+        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'windows-latest'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: apps/flutter/scripts/native.sh v0.6.4 "$RUNNER_TEMP/native"
-      # The deb and rpm (#401 step 5, apps/flutter/scripts/package-linux.sh),
-      # each installed alone in a fresh container by package-smoke.sh: the
-      # layout, every library resolved from the package's dependencies, one
-      # start on Xvfb, the removal; the deb then upgrades the native package
-      # fetched above in place. Built on this runner, so the glibc floor is
-      # only reported (the release builds on Ubuntu 22.04). What the checks
-      # install comes from these caches, not the mirrors (package-smoke.sh);
-      # release.yml's linux-smoke saves them on main (the native tag there too).
-      - name: Smoke packages (deb)
-        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/smoke-pkgs/deb
-          key: linux-smoke-deb-v1-native-v0.6.4-${{ hashFiles('apps/flutter/scripts/package-smoke.sh', 'apps/flutter/packaging/linux/nfpm.yaml', 'apps/flutter/packaging/linux/smoke-images.sh') }}
-      - name: Smoke packages (rpm)
-        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/smoke-pkgs/rpm
-          key: linux-smoke-rpm-v1-${{ hashFiles('apps/flutter/scripts/package-smoke.sh', 'apps/flutter/packaging/linux/nfpm.yaml', 'apps/flutter/packaging/linux/smoke-images.sh') }}
-      - name: Linux packages
-        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
-        timeout-minutes: 30
-        env:
-          NFPM_VERSION: '2.47.0'
-          NFPM_SHA256: '0660ca602b2d2d2ae4781a06c692b3eeb9d437ffea05b831d76e41f4a3188783'
-          PPVPN_GLIBC_FLOOR: ''
-          PPVPN_DIST_DIR: ${{ runner.temp }}/flutter-pkg
-          NATIVE_DEB: ${{ steps.native.outputs.installer }}
-        run: |
-          curl -sSfL -o "$RUNNER_TEMP/nfpm.tar.gz" \
-            "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
-          echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
-          sudo tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C /usr/local/bin nfpm
-          rm -f "$RUNNER_TEMP/nfpm.tar.gz"
-          apps/flutter/scripts/package-linux.sh "${{ steps.build.outputs.bundle }}"
-          cat "$PPVPN_DIST_DIR"/release-meta-linux-*.json
-          native=()
-          if [ -n "$NATIVE_DEB" ]; then
-            native=(-v "$(dirname "$NATIVE_DEB"):/native:ro")
-          fi
-          source apps/flutter/packaging/linux/smoke-images.sh
-          smoke() {
-            mkdir -p "$RUNNER_TEMP/smoke-pkgs/$1"
-            docker run --rm -v "$PWD:/src:ro" -v "$PPVPN_DIST_DIR:/pkg:ro" "${native[@]}" \
-              -v "$RUNNER_TEMP/smoke-pkgs/$1:/smoke-pkgs" -e PPVPN_SMOKE_PKGS=/smoke-pkgs -w /src "$2" \
-              bash apps/flutter/scripts/package-smoke.sh "${@:3}"
-          }
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          smoke deb "$SMOKE_IMAGE_DEB" "/pkg/PPVPN-$version-linux-x64.deb" ${NATIVE_DEB:+"/native/$(basename "$NATIVE_DEB")"}
-          smoke rpm "$SMOKE_IMAGE_RPM" "/pkg/PPVPN-$version-linux-x64.rpm"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        timeout-minutes: 10
-        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
-        with:
-          name: flutter-packages-linux
-          path: ${{ runner.temp }}/flutter-pkg
-          retention-days: 7
       # The Windows installer (#401 step 5): package-windows.ps1 packages
       # the release bundle with the installer script
       # (apps/flutter/packaging/windows/ppvpn.nsi), unsigned, as release.yml's
@@ -1263,7 +1155,7 @@ jobs:
             dist/windows/release-meta-windows-x64.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         timeout-minutes: 10
-        if: always() && steps.scope.outputs.flutter == 'true'
+        if: always() && steps.scope.outputs.flutter == 'true' && matrix.os != 'ubuntu-latest'
         with:
           name: flutter-${{ matrix.os }}
           path: ${{ runner.temp }}/flutter-out

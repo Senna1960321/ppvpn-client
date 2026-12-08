@@ -8,8 +8,8 @@ produce. Standard library only.
         [--installers-on-site] [--current POINTER [--allow-downgrade]]
     update_site.py check POINTER --channel dev|stable
 
-`build` reads DIR/release-meta-<platform>.json for all five platforms (a
-release with one missing is not published: nothing is written) and writes
+`build` reads DIR/release-meta-<platform>.json for all three desktop platforms
+(a release with one missing is not published: nothing is written) and writes
 
     OUT/desktop/channels/<channel>.json            the channel pointer
     OUT/desktop/<channel>/appcast-<platform>.xml   macOS (both) and Windows
@@ -69,7 +69,11 @@ from xml.sax.saxutils import escape, quoteattr
 
 import android_release
 
-PLATFORMS = ("macos-arm64", "macos-x64", "windows-x64", "linux-x64-deb", "linux-x64-rpm")
+PLATFORMS = ("macos-arm64", "macos-x64", "windows-x64")
+# Releases through v0.7.7 also wrote Linux desktop package entries into the
+# channel pointer; accepted only when validating an already-published --current
+# pointer so the first 3-platform release can supersede it cleanly.
+LEGACY_PLATFORMS = ("linux-x64-deb", "linux-x64-rpm")
 # Updated through Sparkle (macOS) and WinSparkle: an EdDSA signature and a feed each.
 SPARKLE = ("macos-arm64", "macos-x64", "windows-x64")
 CHANNELS = ("dev", "stable")
@@ -99,8 +103,8 @@ def expected_tag(channel, version, build):
 
 
 def load_release(assets):
-    """platform -> release metadata, for all five platforms, checked against
-    each other and against the installers that are present."""
+    """platform -> release metadata, for all three desktop platforms, checked
+    against each other and against the installers that are present."""
     metas = {}
     for platform in PLATFORMS:
         path = os.path.join(assets, f"release-meta-{platform}.json")
@@ -206,7 +210,7 @@ def build_pointer(metas, tag, channel, download_base, site_base, installers_on_s
     return pointer
 
 
-def check_pointer(pointer, channel):
+def check_pointer(pointer, channel, allow_legacy_platforms=False):
     """The readers' rules; raises Refused on the first one broken."""
 
     def need(condition, message):
@@ -224,8 +228,16 @@ def check_pointer(pointer, channel):
     for key in ("release_url", "release_notes_url", "sha256sums_url"):
         need(isinstance(pointer.get(key), str) and pointer[key].startswith("https://"), f"{key} is not an https URL")
     platforms = pointer.get("platforms")
-    need(isinstance(platforms, dict) and set(platforms) == set(PLATFORMS), "platforms are not exactly the five")
-    for platform in PLATFORMS:
+    need(isinstance(platforms, dict), "platforms is not an object")
+    if allow_legacy_platforms:
+        allowed = set(PLATFORMS) | set(LEGACY_PLATFORMS)
+        need(set(PLATFORMS).issubset(platforms) and set(platforms).issubset(allowed),
+             "platforms do not contain the required desktop platforms")
+        checked_platforms = tuple(p for p in (*PLATFORMS, *LEGACY_PLATFORMS) if p in platforms)
+    else:
+        need(set(platforms) == set(PLATFORMS), "platforms are not exactly the three desktop platforms")
+        checked_platforms = PLATFORMS
+    for platform in checked_platforms:
         entry = platforms[platform]
         need(isinstance(entry, dict), f"{platform} is not an object")
         need(isinstance(entry.get("file"), str) and entry["file"], f"{platform}: file is missing")
@@ -310,7 +322,7 @@ def release_order(pointer):
 
 def refuse_downgrade(pointer, current, channel):
     """`current` is the channel's published pointer; `pointer` must be newer."""
-    check_pointer(current, channel)
+    check_pointer(current, channel, allow_legacy_platforms=True)
     if release_order(pointer) <= release_order(current):
         raise Refused(
             f"{pointer['version']} build {pointer['build']} is not newer than the published "

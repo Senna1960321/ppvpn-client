@@ -115,7 +115,7 @@ test("downstream release, download, and site jobs run when optional ancestors ar
       publish: channel === "stable" ? "true" : "false",
     };
     if (channel === "site") {
-      for (const dep of ["linux", "linux-smoke", "linux-repo", "windows", "macos", "cli-linux", "cli-macos"]) {
+      for (const dep of ["windows", "macos", "cli-linux", "cli-macos"]) {
         context.needs[dep] = { result: "skipped" };
       }
     }
@@ -195,4 +195,15 @@ test("downstream release, download, and site jobs run when optional ancestors ar
   for (const job of ["publish", "downloads-deploy", "site", "site-deploy"]) {
     assert.equal(runsInActions(job, base, true), false, `${job} must stop on cancellation`);
   }
+});
+
+test("Linux GUI packaging jobs are retired while cli-linux archives remain required", () => {
+  for (const retired of ["linux", "linux-smoke", "linux-repo"]) {
+    assert.equal(jobs[retired], undefined, `${retired} must not exist in release.yml`);
+    assert.equal(jobs["release-files"].needs.includes(retired), false, `release-files must not depend on ${retired}`);
+  }
+  assert.ok(jobs["cli-linux"], "cli-linux must remain in release.yml");
+  assert.equal(jobs["release-files"].needs.includes("cli-linux"), true, "release-files must require cli-linux");
+  const targets = jobs["cli-linux"].strategy.matrix.include.map(entry => entry.target);
+  assert.deepEqual(targets, ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]);
 });

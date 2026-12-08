@@ -4,13 +4,11 @@ name: release
 # (ci.yml tests pull requests).
 #
 # On every push to main (a merge):
-#   - the installers of the Flutter app (apps/flutter, #401; the native apps
-#     no longer ship, #522), without any
-#     secret: Windows (NSIS, unsigned), macOS (one DMG and .pkg per
-#     architecture, ad-hoc signed) and Linux (deb and rpm), each with its
-#     release metadata, as workflow artifacts; the rpm installed under dnf,
-#     and the apt and dnf repositories built from the packages and installed
-#     from. Nothing is published.
+#   - the installers of the Flutter desktop app (apps/flutter, #401; the native
+#     apps no longer ship, #522; Linux desktop GUI packages and repositories
+#     are retired, #677), without any secret: Windows (NSIS, unsigned) and
+#     macOS (one DMG and .pkg per architecture, ad-hoc signed), each with its
+#     release metadata, as workflow artifacts. Nothing is published.
 #   - the CLI's archives (tar.gz): Linux x86_64 and aarch64, static, and
 #     macOS universal, ad-hoc signed; tools/cli/build-release.sh.
 #   - the iOS app, unsigned (job ios; a stable run signs it and uploads it
@@ -21,7 +19,7 @@ name: release
 #     `deps`) or the key is gone (evicted): one job per ci.yml cache key.
 #
 # By hand (workflow_dispatch), the release itself, with one version and one
-# build number for the three platforms and the CLI. The desktop app, the CLI
+# build number for the desktop platforms and the CLI. The desktop app, the CLI
 # and the engine share one version (the workspace's, Cargo.toml) and one
 # release; the first is 0.6.0, after the Go core's last, 0.5.21:
 #   stable: run on the tag vX.Y.Z (X.Y.Z at least 0.6.0), after the approval
@@ -30,14 +28,14 @@ name: release
 #           a whole, published as one GitHub Release with SHA256SUMS and
 #           build provenance (the CLI's archives in the same release, its
 #           version checked against crates/cli), and the update site
-#           (channel pointer, feeds, apt/dnf repositories) is rebuilt from
+#           (channel pointer and Sparkle feeds) is rebuilt from
 #           the releases and uploaded to its R2 bucket, served at
 #           https://pkg.peakpassvpn.com (DESKTOP_SITE_BASE).
 #   dev:    run on the branch main, in desktop-release-dev. Never published:
 #           no release, no tag; the installers stay workflow artifacts (a dev
 #           build carries the dev backend's address).
 #   site:   rebuild and upload the update site from the published releases,
-#           as it is, after the same approval (it signs the repositories).
+#           as it is, after the same approval.
 #
 # A stable release is refused unless the repository variable
 # DESKTOP_STABLE_RELEASES is "enabled". Until then, and to try a change of
@@ -103,11 +101,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # The update site (feeds, apt/dnf repositories). A build for a channel
+  # The update site (channel pointer and Sparkle feeds). A build for a channel
   # updates from <site>/desktop/<channel>/appcast-<platform>.xml (macOS,
-  # Windows) and <site>/linux/<channel>/latest.json (Linux; builds without
-  # a channel poll stable's); the macOS and Windows builds without a
-  # channel have no feed.
+  # Windows); builds without a channel have no feed.
   PPVPN_UPDATE_SITE: ${{ vars.DESKTOP_SITE_BASE }}
   # Public half of the update feeds' key; empty disables in-app updates.
   PPVPN_SPARKLE_PUBLIC_KEY: ${{ vars.PPVPN_SPARKLE_PUBLIC_KEY }}
@@ -257,583 +253,6 @@ jobs:
   # ---- The installers: on a merge without any secret; for dev and stable
   # in the channel's environment (after the approval for stable), which
   # holds the signing secrets and the backend address. Not for a site run.
-
-  # deb and rpm, x86_64, of the Flutter app (#401), everything native linked
-  # against glibc 2.35 by building on Ubuntu 22.04 (package-linux.sh checks
-  # the floor). See apps/flutter/scripts/ci-build.sh and package-linux.sh.
-  linux:
-    name: linux
-    needs: [prepare, approve]
-    if: >-
-      !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.package == 'true' && (needs.approve.result == 'success' || needs.approve.result == 'skipped')
-    runs-on: ubuntu-22.04
-    environment: ${{ needs.prepare.outputs.environment }}
-    timeout-minutes: 90
-    env:
-      PPVPN_RELEASE_CHANNEL: ${{ needs.prepare.outputs.channel }}
-      PPVPN_VERSION: ${{ needs.prepare.outputs.version }}
-      PPVPN_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
-      NFPM_VERSION: '2.47.0'
-      NFPM_SHA256: '0660ca602b2d2d2ae4781a06c692b3eeb9d437ffea05b831d76e41f4a3188783'
-      PPVPN_API_BASE_DEFAULT: ${{ needs.prepare.outputs.channel == 'dev' && secrets.PPVPN_API_BASE || needs.prepare.outputs.channel != 'dev' && vars.PPVPN_API_BASE || '' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
-        with:
-          toolchain: 1.98.1
-          targets: x86_64-unknown-linux-gnu
-      - name: Install build and packaging tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang cmake ninja-build pkg-config \
-            libgtk-3-dev libx11-dev libxi-dev
-          curl -sSfL -o "$RUNNER_TEMP/nfpm.tar.gz" \
-            "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
-          echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
-          sudo tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C /usr/local/bin nfpm
-          rm -f "$RUNNER_TEMP/nfpm.tar.gz"
-      - uses: ./.github/actions/prebuilt-boringssl
-        with:
-          targets: x86_64-unknown-linux-gnu
-      - uses: ./.github/actions/flutter-toolchain
-      # The crates from the cache; Cargo offline from here (#459).
-      - uses: ./.github/actions/cargo-home
-      # A test-only cargo feature (fault injection, test runtime, lab hooks)
-      # never ships: the release graph is refused if one is on.
-      - name: No test-only features
-        run: |
-          tools/release-features-check.sh --target x86_64-unknown-linux-gnu -p ppvpn-flutter -p ppvpn-push-agent
-          tools/release-features-check.sh --target x86_64-unknown-linux-gnu --manifest-path crates/service/Cargo.toml
-      - id: build
-        name: Build the app
-        run: apps/flutter/scripts/ci-build.sh
-      - name: Build packages
-        run: apps/flutter/scripts/package-linux.sh "${{ steps.build.outputs.bundle }}"
-      # ppvpn-archive-keyring (deb) and ppvpn-release (rpm), which set the
-      # package repository up on a user's machine.
-      - name: Build repository setup packages
-        run: apps/flutter/scripts/build-repo-packages.sh
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        timeout-minutes: 10
-        with:
-          name: desktop-linux
-          if-no-files-found: error
-          # A release run's packages are not kept long: a stable build's are in the
-          # release, a dev build's are for testing. Other builds: the default.
-          retention-days: ${{ needs.prepare.outputs.environment && 3 || 0 }}
-          path: |
-            dist/linux/*.deb
-            dist/linux/*.rpm
-            dist/linux/release-meta-linux-*.json
-
-  # The deb and the rpm, each installed alone, started once and removed
-  # (apps/flutter/scripts/package-smoke.sh), in the images ci.yml uses
-  # (apps/flutter/packaging/linux/smoke-images.sh); the deb also upgrades the
-  # native app's last release in place, as in ci.yml. What the checks install
-  # comes from the caches ci.yml restores, not the mirrors: saved here, on
-  # main, where the pull requests' runs can read them.
-  linux-smoke:
-    name: linux-smoke
-    needs: [prepare, linux]
-    # Explicit: the implicit success() also looks at approve, which a push skips.
-    if: ${{ !cancelled() && needs.linux.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      # As in ci.yml's flutter job, and in the deb cache's key.
-      NATIVE_TAG: v0.6.4
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          sparse-checkout: |
-            apps/flutter/scripts
-            apps/flutter/packaging/linux
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: desktop-linux
-          path: dist
-      # Downloaded and checked only: package-smoke.sh installs it.
-      - name: Fetch the native app's deb
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          deb="PPVPN-${NATIVE_TAG#v}-linux-x64.deb"
-          gh release download "$NATIVE_TAG" --repo "$GITHUB_REPOSITORY" -p "$deb" -p SHA256SUMS -D native
-          (cd native && grep " $deb\$" SHA256SUMS | sha256sum -c -)
-      - name: Smoke packages (deb)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/smoke-pkgs/deb
-          key: linux-smoke-deb-v1-native-${{ env.NATIVE_TAG }}-${{ hashFiles('apps/flutter/scripts/package-smoke.sh', 'apps/flutter/packaging/linux/nfpm.yaml', 'apps/flutter/packaging/linux/smoke-images.sh') }}
-      - name: Smoke packages (rpm)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/smoke-pkgs/rpm
-          key: linux-smoke-rpm-v1-${{ hashFiles('apps/flutter/scripts/package-smoke.sh', 'apps/flutter/packaging/linux/nfpm.yaml', 'apps/flutter/packaging/linux/smoke-images.sh') }}
-      # The app only: ppvpn-release would enable the (production) repository.
-      - name: Install, start and remove the x64 deb and rpm
-        run: |
-          source apps/flutter/packaging/linux/smoke-images.sh
-          smoke() {
-            mkdir -p "$RUNNER_TEMP/smoke-pkgs/$1"
-            docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/smoke-pkgs/$1:/smoke-pkgs" \
-              -e PPVPN_SMOKE_PKGS=/smoke-pkgs -w /src "$2" \
-              bash apps/flutter/scripts/package-smoke.sh "${@:3}"
-          }
-          deb=(dist/PPVPN-*-linux-x64.deb)
-          rpm=(dist/PPVPN-*-linux-x64.rpm)
-          smoke deb "$SMOKE_IMAGE_DEB" "${deb[0]}" "native/PPVPN-${NATIVE_TAG#v}-linux-x64.deb"
-          smoke rpm "$SMOKE_IMAGE_RPM" "${rpm[0]}"
-
-  # The apt and dnf repositories the site serves, built from these packages
-  # as from release assets and installed from with real apt and dnf. No
-  # secret: a key made here signs them. The site and the release downloads
-  # are served from the runner (tools/desktop/ci/repo-selftest-server.py);
-  # a download answers 302, as a GitHub Release's does, and the rpm is only
-  # reachable that way.
-  linux-repo:
-    name: linux-repo
-    needs: [prepare, linux]
-    # Explicit: the implicit success() also looks at approve, which a push skips.
-    if: ${{ !cancelled() && needs.linux.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
-    env:
-      REPO_PORT: '18080'
-      REPO_URL: http://127.0.0.1:18080
-      # build-linux-repo.sh refuses bases that are not https, except for this test.
-      PKG_ALLOW_HTTP: '1'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          sparse-checkout: |
-            tools/desktop/ci
-            apps/flutter/packaging/linux
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: desktop-linux
-          path: dist
-      - name: Install repository tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends apt-utils createrepo-c rpm gpgv jq
-      - name: Make a throwaway signing key
-        run: |
-          export GNUPGHOME="$RUNNER_TEMP/selftest-gnupg"
-          mkdir -m 700 "$GNUPGHOME"
-          cat >"$GNUPGHOME/key.conf" <<'EOF'
-          %no-protection
-          Key-Type: RSA
-          Key-Length: 4096
-          Key-Usage: sign
-          Name-Real: PPVPN repository self-test
-          Name-Email: selftest@example.com
-          Expire-Date: 0
-          %commit
-          EOF
-          gpg --batch --quiet --generate-key "$GNUPGHOME/key.conf"
-          fingerprint="$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')"
-          [[ "$fingerprint" =~ ^[0-9A-F]{40}$ ]]
-          gpg --batch --armor --export-secret-keys "$fingerprint" >"$GNUPGHOME/secret.asc"
-          # Worth nothing, but every later step would print it with its environment.
-          while IFS= read -r line; do
-            if [ "${#line}" -ge 16 ] && [[ "$line" != -----* ]]; then echo "::add-mask::$line"; fi
-          done <"$GNUPGHOME/secret.asc"
-          {
-            echo "PKG_GPG_FINGERPRINT=$fingerprint"
-            echo "PKG_GPG_PRIVATE_KEY<<PPVPN_SELFTEST_KEY_END"
-            cat "$GNUPGHOME/secret.asc"
-            echo "PPVPN_SELFTEST_KEY_END"
-          } >>"$GITHUB_ENV"
-          gpgconf --kill all
-          rm -rf "$GNUPGHOME"
-      - name: Lay the packages out as releases and sign the rpms
-        run: |
-          T="$RUNNER_TEMP/linux-repo"
-          deb_meta=dist/release-meta-linux-x64-deb.json
-          rpm_meta=dist/release-meta-linux-x64-rpm.json
-          version="$(jq -er .version "$deb_meta")"
-          build="$(jq -er .build "$deb_meta")"
-          stable_tag="v$version"
-          dev_tag="v$version-dev.${build##*.}"
-          stable="$T/releases/stable/$stable_tag"
-          dev="$T/releases/dev/$dev_tag"
-          mkdir -p "$stable" "$T/releases/dev" "$T/assets" "$T/site/desktop"
-          cp dist/*.deb dist/*.rpm dist/release-meta-linux-*.json "$stable/"
-          # A pull request's build records no channel, and a release's records
-          # its own: in this copy only, the packages are called a stable
-          # release, and below a dev one.
-          channel() {
-            for meta in "$2"/release-meta-linux-x64-deb.json "$2"/release-meta-linux-x64-rpm.json; do
-              jq --arg channel "$1" '.channel = $channel' "$meta" >"$meta.part"
-              mv "$meta.part" "$meta"
-            done
-          }
-          channel stable "$stable"
-
-          rpm_file="$(jq -er .file "$rpm_meta")"
-          unsigned="$(sha256sum "$stable/$rpm_file" | cut -d' ' -f1)"
-          tools/desktop/ci/sign-linux-rpms.sh "$stable"
-          signed="$(sha256sum "$stable/$rpm_file" | cut -d' ' -f1)"
-          test "$signed" != "$unsigned"
-          test "$(jq -er .sha256 "$stable/release-meta-linux-x64-rpm.json")" = "$signed"
-          test "$(jq -er .length "$stable/release-meta-linux-x64-rpm.json")" = "$(wc -c <"$stable/$rpm_file" | tr -d ' ')"
-          test "$(jq -er .channel "$stable/release-meta-linux-x64-rpm.json")" = stable
-          # A second run leaves a signed release as it is.
-          tools/desktop/ci/sign-linux-rpms.sh "$stable"
-          test "$(sha256sum "$stable/$rpm_file" | cut -d' ' -f1)" = "$signed"
-          # Another key is refused an rpm that is already signed, and leaves it as it is.
-          (
-            export GNUPGHOME="$RUNNER_TEMP/other-gnupg"
-            mkdir -m 700 "$GNUPGHOME"
-            gpg --batch --quiet --passphrase '' --quick-generate-key \
-              'PPVPN repository self-test (another key) <other@example.com>' rsa2048 sign never
-            other="$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')"
-            PKG_GPG_PRIVATE_KEY="$(gpg --batch --armor --export-secret-keys "$other")"
-            gpgconf --kill all
-            rm -rf "$GNUPGHOME"
-            unset GNUPGHOME
-            export PKG_GPG_PRIVATE_KEY PKG_GPG_FINGERPRINT="$other"
-            if tools/desktop/ci/sign-linux-rpms.sh "$stable" 2>"$T/refusal"; then
-              echo "an rpm signed by another key was signed again" >&2; exit 1
-            fi
-            cat "$T/refusal"
-            grep -q 'already signed by another key' "$T/refusal"
-          )
-          test "$(sha256sum "$stable/$rpm_file" | cut -d' ' -f1)" = "$signed"
-
-          # The same packages as a dev release.
-          cp -R "$stable" "$dev"
-          channel dev "$dev"
-          ln -s "$stable" "$T/assets/$stable_tag"
-          ln -s "$dev" "$T/assets/$dev_tag"
-          # Another part of the site, which the repositories' build must leave alone.
-          echo other >"$T/site/desktop/other"
-          {
-            echo "T=$T"
-            echo "STABLE_TAG=$stable_tag"
-            echo "DEV_TAG=$dev_tag"
-            echo "RPM_FILE=$rpm_file"
-          } >>"$GITHUB_ENV"
-      - name: Build both channels into one site
-        run: |
-          build() {   # channel, releases, out
-            tools/desktop/ci/build-linux-repo.sh --channel "$1" --releases "$2" \
-              --download-base "$REPO_URL/download" --site-base "$REPO_URL" --out "$3" --keep 5
-          }
-          # Refusals write nothing: an http base without the test switch, and
-          # releases of another channel.
-          if env -u PKG_ALLOW_HTTP tools/desktop/ci/build-linux-repo.sh --channel stable \
-               --releases "$T/releases/stable" --download-base "$REPO_URL/download" \
-               --site-base "$REPO_URL" --out "$T/refused"; then
-            echo "an http base was accepted" >&2; exit 1
-          fi
-          if build dev "$T/releases/stable" "$T/refused"; then
-            echo "stable releases were accepted as dev" >&2; exit 1
-          fi
-          test ! -e "$T/refused"
-
-          stable_files() {
-            (cd "$T/site" && find linux/apt/dists/stable linux/apt/pool linux/rpm/stable linux/stable \
-              -type f -exec sha256sum {} + | sort -k2)
-          }
-          build stable "$T/releases/stable" "$T/site"
-          stable_files >"$T/stable.before"
-          test -s "$T/stable.before"
-          build dev "$T/releases/dev" "$T/site"
-          stable_files >"$T/stable.after"
-          diff -u "$T/stable.before" "$T/stable.after"
-
-          cd "$T/site"
-          test "$(cat desktop/other)" = other
-          deb="$(ls linux/apt/pool/main/p/ppvpn/)"
-          test "$(echo "$deb" | wc -l)" = 1    # the two channels share one pool file
-          for channel in stable dev; do
-            for file in InRelease Release Release.gpg main/binary-amd64/Packages \
-                        main/binary-amd64/Packages.gz main/binary-amd64/Packages.xz; do
-              test -s "linux/apt/dists/$channel/$file"
-            done
-            test -d "linux/apt/dists/$channel/main/binary-amd64/by-hash/SHA256"
-            test -d "linux/apt/dists/$channel/main/binary-amd64/by-hash/SHA512"
-            grep -qxF "Filename: pool/main/p/ppvpn/$deb" "linux/apt/dists/$channel/main/binary-amd64/Packages"
-            test -s "linux/rpm/$channel/x86_64/repodata/repomd.xml"
-            test -s "linux/rpm/$channel/x86_64/repodata/repomd.xml.asc"
-            test -z "$(find "linux/rpm/$channel" -name '*.rpm')"    # referenced, not hosted
-            jq -e --arg channel "$channel" '.schema == 1 and .channel == $channel' "linux/$channel/latest.json"
-          done
-          for file in ppvpn.asc ppvpn-archive-keyring.deb ppvpn-archive-keyring.deb.asc \
-                      ppvpn-release.rpm ppvpn-release.rpm.asc; do
-            test -s "linux/$file"
-          done
-          test "$(ls linux/setup | wc -l)" = 4
-          # Without --published the setup packages are the release's own.
-          for setup in linux/setup/*.deb linux/setup/*.rpm; do
-            cmp "$setup" "$T/releases/stable/$STABLE_TAG/$(basename "$setup")"
-          done
-          cat linux/stable/latest.json
-          jq -e --arg build "$(jq -er .build "$GITHUB_WORKSPACE/dist/release-meta-linux-x64-deb.json")" \
-            --arg deb_url "$REPO_URL/linux/apt/pool/main/p/ppvpn/$deb" \
-            --arg deb_sha "$(sha256sum "linux/apt/pool/main/p/ppvpn/$deb" | cut -d' ' -f1)" \
-            --arg rpm_url "$REPO_URL/download/$STABLE_TAG/$RPM_FILE" \
-            --arg rpm_sha "$(sha256sum "$T/releases/stable/$STABLE_TAG/$RPM_FILE" | cut -d' ' -f1)" \
-            --argjson rpm_size "$(wc -c <"$T/releases/stable/$STABLE_TAG/$RPM_FILE" | tr -d ' ')" \
-            '.build == $build and .deb.url == $deb_url and .deb.sha256 == $deb_sha
-              and .rpm.file == env.RPM_FILE and .rpm.url == $rpm_url and .rpm.sha256 == $rpm_sha
-              and .rpm.size == $rpm_size' linux/stable/latest.json
-          jq -e --arg rpm_url "$REPO_URL/download/$DEV_TAG/$RPM_FILE" '.rpm.url == $rpm_url' linux/dev/latest.json
-      # What a release does: the production key has a passphrase, handed to
-      # gpg and to rpmsign through a loopback pinentry. A second key made
-      # here, with a random passphrase, signs a fresh copy of the unsigned
-      # packages and a site of its own. Without the passphrase, or with a
-      # wrong one, the scripts must refuse before touching anything, and at
-      # once: a script that waited to be given one would hang a release.
-      - name: Sign and build with a passphrase-protected key
-        run: |
-          P="$T/passphrase"
-          release="$P/releases/$STABLE_TAG"
-          mkdir -p "$release"
-          # dist/ still holds the packages as built: unsigned.
-          cp dist/*.deb dist/*.rpm dist/release-meta-linux-*.json "$release/"
-          for meta in "$release"/release-meta-linux-x64-deb.json "$release"/release-meta-linux-x64-rpm.json; do
-            jq '.channel = "stable"' "$meta" >"$meta.part"
-            mv "$meta.part" "$meta"
-          done
-          rpm_meta="$release/release-meta-linux-x64-rpm.json"
-          digest() { sha256sum "$1" | cut -d' ' -f1; }
-          unsigned="$(digest "$release/$RPM_FILE")"
-          test "$unsigned" = "$(jq -er .sha256 dist/release-meta-linux-x64-rpm.json)"
-
-          passphrase="$(openssl rand -hex 24)"
-          echo "::add-mask::$passphrase"
-          wrong="$(openssl rand -hex 24)"
-          echo "::add-mask::$wrong"
-          test "${#passphrase}" = 48
-          test "$passphrase" != "$wrong"
-
-          export GNUPGHOME="$RUNNER_TEMP/passphrase-gnupg"
-          mkdir -m 700 "$GNUPGHOME"
-          printf '%s' "$passphrase" >"$GNUPGHOME/passphrase"
-          cat >"$GNUPGHOME/key.conf" <<EOF
-          Key-Type: RSA
-          Key-Length: 4096
-          Key-Usage: sign
-          Name-Real: PPVPN repository passphrase self-test
-          Name-Email: passphrase@example.com
-          Expire-Date: 0
-          Passphrase: $passphrase
-          %commit
-          EOF
-          gpg --batch --quiet --generate-key "$GNUPGHOME/key.conf"
-          fingerprints="$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10}')"
-          fingerprint="$(head -n 1 <<<"$fingerprints")"
-          [[ "$fingerprint" =~ ^[0-9A-F]{40}$ ]]
-          test "$fingerprint" != "$PKG_GPG_FINGERPRINT"
-          # Kept in this step's shell only: never in the environment file, so never printed.
-          key="$(gpg --batch --pinentry-mode loopback --passphrase-file "$GNUPGHOME/passphrase" \
-            --armor --export-secret-keys "$fingerprint")"
-          [[ "$key" == *"PRIVATE KEY BLOCK"* ]]
-          gpg --batch --armor --export "$fingerprint" >"$P/key.asc"
-          gpg --batch --export "$fingerprint" >"$P/keyring.gpg"
-          test -s "$P/key.asc"
-          test -s "$P/keyring.gpg"
-          gpgconf --kill all
-          rm -rf "$GNUPGHOME"
-          unset GNUPGHOME
-
-          with_key() {   # passphrase, command...
-            PKG_GPG_PRIVATE_KEY="$key" PKG_GPG_FINGERPRINT="$fingerprint" PKG_GPG_PASSPHRASE="$1" "${@:2}"
-          }
-          build() {   # passphrase, out
-            with_key "$1" tools/desktop/ci/build-linux-repo.sh --channel stable --releases "$P/releases" \
-              --download-base "$REPO_URL/download" --site-base "$REPO_URL" --out "$2"
-          }
-
-          # A refusal: not a success, not the timeout (124, or 137 once killed), and
-          # the script's own message about the passphrase.
-          refused() {   # exit status, what the message says about the passphrase
-            cat "$P/refusal" >&2
-            case "$1" in
-              0|124|137) echo "expected a prompt refusal, got exit status $1" >&2; exit 1 ;;
-            esac
-            if ! grep -q "the signing key cannot be used: PKG_GPG_PASSPHRASE is $2" "$P/refusal"; then
-              echo "the refusal does not say the passphrase is $2" >&2; exit 1
-            fi
-          }
-          as_built() {
-            test "$(digest "$release/$RPM_FILE")" = "$unsigned"
-            test "$(jq -er .sha256 "$rpm_meta")" = "$unsigned"
-            test "$(jq -er .length "$rpm_meta")" = "$(jq -er .length dist/release-meta-linux-x64-rpm.json)"
-          }
-
-          # No passphrase, unset and then empty: nothing is signed, the rpm and its
-          # metadata stay as built.
-          status=0
-          PKG_GPG_PRIVATE_KEY="$key" PKG_GPG_FINGERPRINT="$fingerprint" timeout -k 5 60 \
-            env -u PKG_GPG_PASSPHRASE tools/desktop/ci/sign-linux-rpms.sh "$release" 2>"$P/refusal" || status=$?
-          refused "$status" missing
-          as_built
-          status=0
-          PKG_GPG_PRIVATE_KEY="$key" PKG_GPG_FINGERPRINT="$fingerprint" PKG_GPG_PASSPHRASE='' timeout -k 5 60 \
-            tools/desktop/ci/sign-linux-rpms.sh "$release" 2>"$P/refusal" || status=$?
-          refused "$status" missing
-          as_built
-
-          # The wrong passphrase: the same.
-          status=0
-          with_key "$wrong" timeout -k 5 60 tools/desktop/ci/sign-linux-rpms.sh "$release" 2>"$P/refusal" || status=$?
-          refused "$status" wrong
-          as_built
-
-          # The right one: signed, verifiable with the key's public half, metadata rewritten.
-          with_key "$passphrase" tools/desktop/ci/sign-linux-rpms.sh "$release"
-          signed="$(digest "$release/$RPM_FILE")"
-          test "$signed" != "$unsigned"
-          test "$(jq -er .sha256 "$rpm_meta")" = "$signed"
-          test "$(jq -er .length "$rpm_meta")" = "$(wc -c <"$release/$RPM_FILE" | tr -d ' ')"
-          mkdir "$P/rpmdb"
-          rpm --dbpath "$P/rpmdb" --import "$P/key.asc"
-          for rpm in "$release/$RPM_FILE" "$release"/ppvpn-release-*.noarch.rpm; do
-            verdict="$(rpm --dbpath "$P/rpmdb" -K "$rpm")"
-            echo "$verdict"
-            grep -q 'digests signatures OK' <<<"$verdict"
-          done
-
-          # The repositories: no passphrase, or the wrong one, leaves no output directory.
-          status=0
-          PKG_GPG_PRIVATE_KEY="$key" PKG_GPG_FINGERPRINT="$fingerprint" timeout -k 5 60 \
-            env -u PKG_GPG_PASSPHRASE tools/desktop/ci/build-linux-repo.sh --channel stable \
-            --releases "$P/releases" --download-base "$REPO_URL/download" --site-base "$REPO_URL" \
-            --out "$P/refused" 2>"$P/refusal" || status=$?
-          refused "$status" missing
-          test ! -e "$P/refused"
-          status=0
-          build "$wrong" "$P/refused" 2>"$P/refusal" || status=$?
-          refused "$status" wrong
-          test ! -e "$P/refused"
-          build "$passphrase" "$P/site"
-          dist_dir="$P/site/linux/apt/dists/stable"
-          repodata="$P/site/linux/rpm/stable/x86_64/repodata"
-          gpgv --keyring "$P/keyring.gpg" "$dist_dir/InRelease"
-          gpgv --keyring "$P/keyring.gpg" "$dist_dir/Release.gpg" "$dist_dir/Release"
-          gpgv --keyring "$P/keyring.gpg" "$repodata/repomd.xml.asc" "$repodata/repomd.xml"
-          published="$(gpg --batch --show-keys --with-colons "$P/site/linux/ppvpn.asc" | awk -F: '$1=="fpr"{print $10}')"
-          test "$(head -n 1 <<<"$published")" = "$fingerprint"
-          jq -e --arg sha "$signed" '.rpm.sha256 == $sha' "$P/site/linux/stable/latest.json"
-      - name: Serve the site and the downloads
-        run: |
-          nohup python3 tools/desktop/ci/repo-selftest-server.py --port "$REPO_PORT" \
-            --site "$T/site" --assets "$T/assets" >"$T/server.out" 2>&1 &
-          for _ in $(seq 1 30); do
-            if curl -fsS -o /dev/null "$REPO_URL/linux/ppvpn.asc"; then break; fi
-            sleep 1
-          done
-          curl -fsS -o /dev/null "$REPO_URL/linux/ppvpn.asc"
-          # A download is a redirect, and the signed rpm is at its end.
-          test "$(curl -s -o /dev/null -w '%{http_code}' "$REPO_URL/download/$STABLE_TAG/$RPM_FILE")" = 302
-          test "$(curl -fsSL "$REPO_URL/download/$STABLE_TAG/$RPM_FILE" | sha256sum | cut -d' ' -f1)" \
-            = "$(jq -er .sha256 "$T/releases/stable/$STABLE_TAG/release-meta-linux-x64-rpm.json")"
-          # packaging/ppvpn.list and ppvpn.repo, as the setup packages install
-          # them, with the site's address replaced by this server's.
-          sed "s#https://pkg.peakpassvpn.com#$REPO_URL#g" apps/flutter/packaging/linux/ppvpn.list >"$T/ppvpn.list"
-          sed "s#https://pkg.peakpassvpn.com#$REPO_URL#g" apps/flutter/packaging/linux/ppvpn.repo >"$T/ppvpn.repo"
-          grep -qxF "deb [signed-by=/usr/share/keyrings/ppvpn-archive-keyring.gpg] $REPO_URL/linux/apt stable main" "$T/ppvpn.list"
-          grep -qxF "baseurl=$REPO_URL/linux/rpm/stable/\$basearch" "$T/ppvpn.repo"
-          grep -qx 'gpgcheck=1' "$T/ppvpn.repo"
-          grep -qx 'repo_gpgcheck=1' "$T/ppvpn.repo"
-          gpg --batch --dearmor <"$T/site/linux/ppvpn.asc" >"$T/ppvpn-archive-keyring.gpg"
-          chmod 644 "$T/ppvpn-archive-keyring.gpg" "$T/ppvpn.list" "$T/ppvpn.repo" "$T/site/linux/ppvpn.asc"
-      # What a release after the first does: the release rpm is signed anew
-      # (another signature time, so other bytes under the same name), and the
-      # site keeps the setup packages it already serves (--published), which
-      # are immutable there.
-      - name: A later release keeps the published setup packages
-        run: |
-          setup_rpm="$(cd "$T/site/linux/setup" && ls ppvpn-release-*.noarch.rpm)"
-          later="$T/later/releases/$STABLE_TAG"
-          mkdir -p "$T/later/releases"
-          cp -R "$T/releases/stable/$STABLE_TAG" "$later"
-          sleep 2   # a signature's time is in seconds
-          rpmsign --delsign "$later/$setup_rpm" >/dev/null
-          tools/desktop/ci/sign-linux-rpms.sh "$later"
-          if cmp -s "$later/$setup_rpm" "$T/site/linux/setup/$setup_rpm"; then
-            echo "signing again did not change the setup rpm" >&2; exit 1
-          fi
-          build() {   # out, extra arguments
-            tools/desktop/ci/build-linux-repo.sh --channel stable --releases "$T/later/releases" \
-              --download-base "$REPO_URL/download" --site-base "$REPO_URL" --out "$1" --keep 5 "${@:2}"
-          }
-          build "$T/later/site" --published "$REPO_URL" 2>"$T/later/build.err"
-          cat "$T/later/build.err"
-          # The site's copy was read (over HTTP from the test server) and kept.
-          grep -q "keep the published linux/setup/$setup_rpm" "$T/later/build.err"
-          # --published must be a URL: a bare word is refused.
-          if build "$T/later/not-a-url" --published not-a-url 2>/dev/null; then
-            echo "--published accepted a value that is not a URL" >&2; exit 1
-          fi
-          for name in "$setup_rpm" "$(cd "$T/site/linux/setup" && ls ppvpn-archive-keyring_*_all.deb)"; do
-            cmp "$T/later/site/linux/setup/$name" "$T/site/linux/setup/$name"
-          done
-          cmp "$T/later/site/linux/ppvpn-release.rpm" "$T/site/linux/setup/$setup_rpm"
-          # Without --published the release's own copy is used.
-          build "$T/later/fresh"
-          cmp "$T/later/fresh/linux/setup/$setup_rpm" "$later/$setup_rpm"
-          # A published file of another package under the name is refused.
-          cp "$T/site/linux/setup/$setup_rpm" "$T/later/saved.rpm"
-          cp "$T/later/releases/$STABLE_TAG/$RPM_FILE" "$T/site/linux/setup/$setup_rpm"
-          if build "$T/later/refused" --published "$REPO_URL" 2>"$T/later/refusal"; then
-            echo "another package under the setup rpm's name was accepted" >&2; exit 1
-          fi
-          cp "$T/later/saved.rpm" "$T/site/linux/setup/$setup_rpm"
-          cat "$T/later/refusal"
-          grep -q 'is another package than the release' "$T/later/refusal"
-      - name: Install with apt (Ubuntu 22.04)
-        run: |
-          deb="$(ls "$T/site/linux/apt/pool/main/p/ppvpn/"*.deb)"
-          expected="$(dpkg-deb -f "$deb" Version)"
-          seen="$(wc -l <"$T/server.out")"
-          docker run --rm --network host \
-            -v "$T/ppvpn-archive-keyring.gpg:/usr/share/keyrings/ppvpn-archive-keyring.gpg:ro" \
-            -v "$T/ppvpn.list:/etc/apt/sources.list.d/ppvpn.list:ro" \
-            -e DEBIAN_FRONTEND=noninteractive -e EXPECTED="$expected" \
-            ubuntu:22.04 bash -euxc '
-              apt-get update
-              apt-cache policy ppvpn
-              apt-get install -y --no-install-recommends ppvpn
-              test "$(dpkg-query -W -f "\${Version}" ppvpn)" = "$EXPECTED"
-              test -x /usr/lib/ppvpn/ppvpn
-            '
-          # What apt asked this server for.
-          tail -n "+$((seen + 1))" "$T/server.out" >"$T/apt.requests"
-          grep -E '"GET /linux/apt/dists/stable/InRelease HTTP/[0-9.]+" 200 ' "$T/apt.requests"
-          grep -E '"GET /linux/apt/pool/main/p/ppvpn/[^ ]+\.deb HTTP/[0-9.]+" 200 ' "$T/apt.requests"
-      - name: Install with dnf (Fedora)
-        run: |
-          rpm="$T/releases/stable/$STABLE_TAG/$RPM_FILE"
-          expected="$(rpm -qp --nosignature --qf '%{VERSION}-%{RELEASE}' "$rpm")"
-          test "${expected%%-*}" = "$(jq -er .version dist/release-meta-linux-x64-rpm.json)"
-          seen="$(wc -l <"$T/server.out")"
-          docker run --rm --network host \
-            -v "$T/site/linux/ppvpn.asc:/etc/pki/rpm-gpg/RPM-GPG-KEY-ppvpn:ro" \
-            -v "$T/ppvpn.repo:/etc/yum.repos.d/ppvpn.repo:ro" \
-            -e EXPECTED="$expected" \
-            fedora:latest bash -euxc '
-              rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-ppvpn
-              dnf -y --repo ppvpn makecache
-              dnf install -y ppvpn
-              test "$(rpm -q --qf "%{VERSION}-%{RELEASE}" ppvpn)" = "$EXPECTED"
-              test -x /usr/lib/ppvpn/ppvpn
-            '
-          # dnf fetched the rpm where the metadata's xml:base sent it, through the redirect.
-          tail -n "+$((seen + 1))" "$T/server.out" >"$T/dnf.requests"
-          grep -E '"GET /linux/rpm/stable/x86_64/repodata/repomd\.xml\.asc HTTP/[0-9.]+" 200 ' "$T/dnf.requests"
-          grep -E "\"GET /download/$STABLE_TAG/[^ ]+\.rpm HTTP/[0-9.]+\" 302 " "$T/dnf.requests"
-          grep -E "\"GET /assets/$STABLE_TAG/[^ ]+\.rpm HTTP/[0-9.]+\" 200 " "$T/dnf.requests"
-      - name: Requests served
-        if: always()
-        run: cat "$RUNNER_TEMP/linux-repo/server.out" 2>/dev/null || true
 
   # The NSIS installer. See apps/flutter/README.md ("Windows installer"). Three jobs
   # (#459): the service's profile shares no build with the app's release
@@ -1595,23 +1014,20 @@ jobs:
           path: dist/cli/*.tar.gz
 
   # Stable only (a dev build ends with the package jobs' artifacts). The
-  # release's files: the rpms signed, then everything
-  # checked as a whole before anything is published:
-  # all five platforms, each installer against its metadata, the update
+  # release's files, checked as a whole before anything is published:
+  # all three desktop platforms, each installer against its metadata, the update
   # signatures, the tag, and that the channel does not go back.
   release-files:
     name: release-files
     if: >-
       !cancelled() && inputs.channel == 'stable' && needs.prepare.outputs.publish == 'true' &&
       needs.prepare.result == 'success' && needs.approve.result == 'success' &&
-      needs.linux.result == 'success' && needs.linux-smoke.result == 'success' && needs.linux-repo.result == 'success' &&
       needs.windows.result == 'success' && needs.macos.result == 'success' &&
       needs.cli-linux.result == 'success' && needs.cli-macos.result == 'success' &&
       (needs.android-apk.result == 'success' || needs.android-apk.result == 'skipped')
-    needs: [prepare, approve, linux, linux-smoke, linux-repo, windows, macos, cli-linux, cli-macos, android-apk]
+    needs: [prepare, approve, windows, macos, cli-linux, cli-macos, android-apk]
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # For the package repositories' signing key, which signs the rpms here.
     environment: desktop-release-stable
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
@@ -1621,9 +1037,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: |
-            tools/desktop/ci
-            apps/flutter/packaging/linux
+          sparse-checkout: tools/desktop/ci
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: desktop-*
@@ -1651,23 +1065,6 @@ jobs:
             mv "$file" "release/$name"
           done
           ls -l release
-      # The rpm becomes a release asset signed: the dnf repository points at
-      # the asset. Signing changes the file, so its metadata is rewritten
-      # here, before the checks, the checksums and the provenance below.
-      # The key must be the one whose public half the packages ship
-      # (packaging/ppvpn.asc), which clients already trust.
-      - name: Sign the rpms
-        env:
-          PKG_GPG_PRIVATE_KEY: ${{ secrets.PPVPN_PKG_GPG_PRIVATE_KEY }}
-          PKG_GPG_PASSPHRASE: ${{ secrets.PPVPN_PKG_GPG_PASSPHRASE }}
-        run: |
-          set -eu
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends rpm gnupg jq
-          PKG_GPG_FINGERPRINT=$(gpg --show-keys --with-colons apps/flutter/packaging/linux/ppvpn.asc | awk -F: '$1 == "fpr" { print $10; exit }')
-          [ -n "$PKG_GPG_FINGERPRINT" ] || { echo "no fingerprint in packaging/ppvpn.asc" >&2; exit 1; }
-          export PKG_GPG_FINGERPRINT
-          tools/desktop/ci/sign-linux-rpms.sh release
       - name: The channel's published pointer
         id: current
         run: |
@@ -1789,11 +1186,12 @@ jobs:
           fi
 
   # The update site: the stable channel's pointer and Sparkle feeds
-  # (desktop/…) and its apt and dnf repositories (linux/…). The whole site is
+  # (desktop/…) and optional website APK pointer (android/…). The site is
   # rebuilt from the GitHub Releases on every run, so the releases are its
   # only source and a site run restores it; site-deploy then uploads it to
-  # the R2 bucket served at DESKTOP_SITE_BASE. Only the stable channel is
-  # built; the retired dev channel's update checks are pointed at it. A
+  # the R2 bucket served at DESKTOP_SITE_BASE (never deleting existing keys,
+  # leaving legacy linux/ objects intact). Only the stable channel is
+  # built; the retired dev channel's Sparkle feeds are pointed at it. A
   # rehearsal uploads nothing: the site is built from the rehearsal's own
   # files and kept three days as the artifact site, as a release's is.
   site:
@@ -1804,7 +1202,6 @@ jobs:
     needs: [prepare, approve, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # The package repositories' signing key signs the apt and dnf indexes.
     environment: desktop-release-stable
     permissions:
       contents: read
@@ -1813,18 +1210,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       SITE_BASE: ${{ vars.DESKTOP_SITE_BASE }}
       DOWNLOAD_BASE: https://github.com/${{ github.repository }}/releases/download
-      # Releases whose deb stays installable from the apt repository.
-      KEEP: '5'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: |
-            tools/desktop/ci
-            apps/flutter/packaging/linux
-      - name: Tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends apt-utils createrepo-c rpm gnupg gpgv jq
+          sparse-checkout: tools/desktop/ci
       # Stable releases are the tags vX.Y.Z that are not prereleases, from
       # v0.6.0 on: v0.5.21 and before are the Go core's releases, which
       # carry no installer. "Newest" is the highest version, not the latest
@@ -1842,7 +1231,7 @@ jobs:
             --jq '.[] | select(.isDraft or .isPrerelease | not) | .tagName' \
             | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
             | awk -F. '{ major = substr($1, 2) + 0 } major > 0 || $2 + 0 >= 6' \
-            | sort -V -r | head -n "$KEEP" > tags || true
+            | sort -V -r | head -n 1 > tags || true
           if [ ! -s tags ]; then
             echo "no stable release from v0.6.0 on: nothing to upload" >&2
             exit 1
@@ -1854,15 +1243,10 @@ jobs:
       # are slow from some networks. So are the macOS .pkg files, which the
       # privileged service installs silently when the release signed them
       # (#548). The release's assets stay as they are.
-      - name: Download their Linux packages, and the newest release's metadata and installers
+      - name: Download the newest release's metadata and installers
         if: ${{ !inputs.rehearsal }}
         run: |
           set -eu
-          while read -r tag; do
-            mkdir -p "linux-releases/$tag"
-            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "linux-releases/$tag" \
-              --pattern 'release-meta-linux-x64-*.json' --pattern '*.deb' --pattern '*.rpm'
-          done < tags
           newest=$(head -n 1 tags)
           mkdir newest
           gh release download "$newest" --repo "$GITHUB_REPOSITORY" --dir newest \
@@ -1887,8 +1271,7 @@ jobs:
           fi
           printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "not a stable tag name: $TAG" >&2; exit 1; }
           echo "$TAG" > tags
-          mkdir -p "linux-releases/$TAG" newest "sums/$TAG"
-          cp rehearsal-release/release-meta-linux-x64-*.json rehearsal-release/*.deb rehearsal-release/*.rpm "linux-releases/$TAG/"
+          mkdir -p newest "sums/$TAG"
           cp rehearsal-release/release-meta-*.json rehearsal-release/*.dmg rehearsal-release/*.pkg rehearsal-release/*-setup.exe newest/
           for apk in rehearsal-release/*-android.apk; do
             [ ! -f "$apk" ] || cp "$apk" newest/
@@ -1928,7 +1311,6 @@ jobs:
                 || { echo "$1: SHA256SUMS has no provenance from release.yml" >&2; exit 1; }
             fi
           }
-          while read -r tag; do verify "$tag" "linux-releases/$tag"; done < tags
           verify "$NEWEST" newest
       - name: Pointer and feeds
         run: |
@@ -1936,43 +1318,21 @@ jobs:
           python3 tools/desktop/ci/update_site.py build --assets newest --tag "$NEWEST" --channel stable \
             --download-base "$DOWNLOAD_BASE" --site-base "$SITE_BASE" --out site --installers-on-site
           python3 tools/desktop/ci/update_site.py check site/desktop/channels/stable.json --channel stable
-      - name: apt and dnf repositories
-        env:
-          PKG_GPG_PRIVATE_KEY: ${{ secrets.PPVPN_PKG_GPG_PRIVATE_KEY }}
-          PKG_GPG_PASSPHRASE: ${{ secrets.PPVPN_PKG_GPG_PASSPHRASE }}
-        run: |
-          set -eu
-          # The key must be the one whose public half the packages ship.
-          PKG_GPG_FINGERPRINT=$(gpg --show-keys --with-colons apps/flutter/packaging/linux/ppvpn.asc | awk -F: '$1 == "fpr" { print $10; exit }')
-          [ -n "$PKG_GPG_FINGERPRINT" ] || { echo "no fingerprint in packaging/ppvpn.asc" >&2; exit 1; }
-          export PKG_GPG_FINGERPRINT
-          # --published: a setup package the site already has under the same name is kept as
-          # published (linux/setup/ is immutable; the release rpm is signed anew each release).
-          tools/desktop/ci/build-linux-repo.sh --channel stable --releases linux-releases \
-            --download-base "$DOWNLOAD_BASE" --site-base "$SITE_BASE" --out site --keep "$KEEP" \
-            --published "$SITE_BASE"
       # The dev channel is retired (dev builds are never published), but
-      # earlier dev installs still poll its files: the Linux app
-      # linux/dev/latest.json, the macOS and Windows apps
+      # earlier macOS and Windows dev installs still poll
       # desktop/dev/appcast-<platform>.xml. They get stable's, so that they
-      # are offered the stable release. Nothing else of dev is written: the
-      # apt suite dev and the dnf repository linux/rpm/dev are left as they
-      # are in the bucket (site-deploy deletes nothing).
+      # are offered the stable release.
       - name: Point the retired dev channel at stable
         run: |
           set -eu
-          mkdir -p site/linux/dev site/desktop/dev
-          cp site/linux/stable/latest.json site/linux/dev/latest.json
+          mkdir -p site/desktop/dev
           for feed in site/desktop/stable/appcast-*.xml; do
             cp "$feed" "site/desktop/dev/$(basename "$feed")"
           done
       - name: The site
         run: |
           set -eu
-          # One version in the pointer, the feeds and the Linux update check.
-          version=$(jq -er .version site/desktop/channels/stable.json)
-          [ "$(jq -er .version site/linux/stable/latest.json)" = "$version" ] \
-            || { echo "latest.json and the channel pointer name different versions" >&2; exit 1; }
+          jq -er .version site/desktop/channels/stable.json >/dev/null
           find site -type f | sort
           du -sh site
           # The order and the caching site-deploy uploads it with.
@@ -2472,28 +1832,15 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         with:
           targets: x86_64-unknown-linux-gnu aarch64-linux-android x86_64-linux-android
-      - name: Linux build dependencies
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          sudo rm -f /var/lib/man-db/auto-update
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang cmake ninja-build pkg-config \
-            libgtk-3-dev libx11-dev libxi-dev
       - uses: ./.github/actions/flutter-toolchain
         if: steps.cache.outputs.cache-hit != 'true'
-      - name: what flutter (ubuntu-latest) builds
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          apps/flutter/scripts/ci-build.sh
-          # Enhanced mode end to end and the Linux packages.
-          cargo build --locked -p ppvpn-service --profile service --bins
-      # The Android runner from a clean tree, as in ci.yml.
+      # Android build (which also warms flutter_rust_bridge_codegen's host
+      # cargo expand and proc-macros shared by flutter (ubuntu-latest)).
       - name: what android builds
         if: steps.cache.outputs.cache-hit != 'true'
         env:
           FLUTTER_TARGET: android
         run: |
-          git clean -ffdxq apps/flutter && git checkout -- apps/flutter
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
           apps/flutter/scripts/ci-build.sh

@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-# Starts the built prototype ($1: the bundle), checks that it is still
-# running after $SETTLE seconds, takes a screenshot of the screen and notes
-# the app's resident memory and the bundle's sizes, then stops it; then
-# screenshots of the signed-in pages on sample data. Results go to $2 (a
-# directory: screenshot.png, overview-light.png, overview-dark.png,
-# nodes-light.png, logs-light.png, messages-light.png, results.txt). Linux
-# runs it inside
-# nodes-light.png, settings-light.png, results.txt). Linux runs it inside
-# xvfb-run and a D-Bus session (ci.yml).
+# Starts the built desktop app ($1: the bundle on macOS or Windows), checks
+# that it is still running after $SETTLE seconds, takes a screenshot of the
+# screen and notes the app's resident memory and the bundle's sizes, then stops
+# it; then screenshots of the signed-in pages on sample data. Results go to $2
+# (a directory: screenshot.png, overview-light.png, overview-dark.png,
+# nodes-light.png, logs-light.png, messages-light.png, settings-light.png,
+# results.txt).
 set -euo pipefail
 
 bundle=$1
@@ -15,9 +13,9 @@ out=$(mkdir -p "$2" && cd "$2" && pwd)
 settle=${SETTLE:-20}
 
 case "$(uname -s)" in
-  Linux) exe="$bundle/ppvpn" ;;
   Darwin) exe="$bundle/Contents/MacOS/PPVPN" ;;
-  *) exe="$bundle/ppvpn.exe" ;;
+  MINGW* | MSYS*) exe="$bundle/ppvpn.exe" ;;
+  *) echo "smoke.sh: unsupported desktop GUI platform $(uname -s)" >&2; exit 1 ;;
 esac
 
 "$exe" >"$out/app.log" 2>&1 &
@@ -38,13 +36,12 @@ fi
 
 # Resident memory in KiB; on Windows Git Bash's pid is not the Windows one.
 case "$(uname -s)" in
-  Linux | Darwin) rss=$(ps -o rss= -p "$pid" | tr -d ' ') ;;
+  Darwin) rss=$(ps -o rss= -p "$pid" | tr -d ' ') ;;
   *) rss=$(powershell -NoProfile -Command \
          "[int]((Get-Process ppvpn | Measure-Object WorkingSet64 -Sum).Sum / 1KB)") ;;
 esac
 
 case "$(uname -s)" in
-  Linux) import -window root "$out/screenshot.png" ;;
   Darwin) screencapture -x "$out/screenshot.png" ;;
   *) powershell -NoProfile -Command "
        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -55,7 +52,7 @@ case "$(uname -s)" in
 esac
 
 case "$(uname -s)" in
-  Linux | Darwin) kill "$pid"; wait "$pid" 2>/dev/null || true ;;
+  Darwin) kill "$pid"; wait "$pid" 2>/dev/null || true ;;
   *) taskkill //F //IM ppvpn.exe >/dev/null || true ;;
 esac
 
@@ -67,7 +64,6 @@ shot() {
   local p=$!
   sleep 8
   case "$(uname -s)" in
-    Linux) import -window root "$out/$name.png" ;;
     Darwin) screencapture -x "$out/$name.png" ;;
     *) powershell -NoProfile -Command "
          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -77,7 +73,7 @@ shot() {
          \$img.Save('$(cygpath -w "$out/$name.png")')" ;;
   esac
   case "$(uname -s)" in
-    Linux | Darwin) kill "$p"; wait "$p" 2>/dev/null || true ;;
+    Darwin) kill "$p"; wait "$p" 2>/dev/null || true ;;
     *) taskkill //F //IM ppvpn.exe >/dev/null || true ;;
   esac
 }

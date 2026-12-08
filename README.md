@@ -1,6 +1,6 @@
 # ppvpn-client
 
-[PPVPN (PeakPass VPN)](https://www.peakpassvpn.com) 的客户端仓库：macOS、Windows、Linux 桌面客户端，命令行 `ppvpn`，以及它们共用的 Rust 网络引擎 `ppvpn-core`。Android、iOS 的 Flutter 界面和隧道宿主也在本仓库，当前范围见[移动端接入](docs/mobile.md)。
+[PPVPN (PeakPass VPN)](https://www.peakpassvpn.com) 的客户端仓库：macOS、Windows 桌面客户端，Linux 与 macOS 命令行 `ppvpn`（`ppvpn-cli`），以及它们共用的 Rust 网络引擎 `ppvpn-core`。Android、iOS 的 Flutter 界面和隧道宿主也在本仓库，当前范围见[移动端接入](docs/mobile.md)。
 
 下载安装包请到[官网](https://www.peakpassvpn.com)或 [GitHub Releases](https://github.com/peakpassvpn/ppvpn-client/releases)。桌面端、CLI 和引擎同一个版本、同一个 Release，见[构建与发布](docs/release.md)。
 
