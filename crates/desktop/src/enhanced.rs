@@ -8,7 +8,7 @@
 //! per-generation loops run: lease renewal (15 s; the service stops the core
 //! 45 s after the last renewal), the data-plane health monitor (30 s local
 //! core/entrance checks, with `/api/v1/health` HTTP checks backing off across
-//! consecutive healthy rounds from 30 s → 60 s → 120 s active / 240 s idle
+//! consecutive healthy rounds from 30 s → 120 s → 300 s active / 600 s idle
 //! and snapping back immediately on any anomaly or network change), and
 //! the service watch, a long-lived connection over which the service reports
 //! at once that it is stopping or that the core stopped (and whose EOF means
@@ -3091,11 +3091,21 @@ async fn watch_loop(inner: Arc<Inner>, session: SessionRef) {
 /// which the tunnel counts as carrying active user traffic (a single direct +
 /// proxied probe pair exchanges only a few kilobytes).
 const ACTIVE_TRAFFIC_DELTA_BYTES: u64 = 64 * 1024;
+/// Periodic loop ticks (`base`, 30 s in production) before the warmup
+/// `/api/v1/health` check that follows the initial `1x` (30 s) post-connect
+/// confirmation (`4` ticks = 120 s).
+const CONTROL_HEALTH_WARMUP_TICKS: u32 = 4;
+/// Steady-state periodic loop ticks between `/api/v1/health` HTTP checks while
+/// the tunnel carries active user traffic (`10` ticks = 300 s = 5 min).
+const CONTROL_HEALTH_ACTIVE_STEADY_TICKS: u32 = 10;
+/// Steady-state periodic loop ticks between `/api/v1/health` HTTP checks while
+/// the tunnel sits idle (`20` ticks = 600 s = 10 min).
+const CONTROL_HEALTH_IDLE_STEADY_TICKS: u32 = 20;
 
 /// Steady-state throttle for the `/api/v1/health` HTTP transaction, counted in
 /// periodic loop ticks (`base`, 30 s in production). Local `get_status` and
 /// `probe_entrances` still run every tick; `/api/v1/health` steps from `1`
-/// tick (30 s) → `2` (60 s) → `4` (120 s active) / `8` (240 s idle), and
+/// tick (30 s) → `4` (120 s) → `10` (300 s active) / `20` (600 s idle), and
 /// resets immediately on any non-healthy check, network change or live update.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct ControlHealthCadence {
@@ -3125,16 +3135,15 @@ impl ControlHealthCadence {
                 current < previous || current.saturating_sub(previous) > ACTIVE_TRAFFIC_DELTA_BYTES
             }
             // Without counter samples (scripted tests or local targets), keep
-            // the tighter active ceiling (4x = 120 s).
+            // the tighter active ceiling (10x = 300 s).
             _ => true,
         };
         self.last_traffic_bytes = traffic_bytes;
         self.healthy_checks = self.healthy_checks.saturating_add(1);
         self.ticks_until_due = match self.healthy_checks {
-            1 => 2,
-            2 => 4,
-            _ if active => 4,
-            _ => 8,
+            1 => CONTROL_HEALTH_WARMUP_TICKS,
+            _ if active => CONTROL_HEALTH_ACTIVE_STEADY_TICKS,
+            _ => CONTROL_HEALTH_IDLE_STEADY_TICKS,
         };
     }
 }
@@ -5317,25 +5326,37 @@ mod tests {
             cadence.note_healthy(bytes);
             ticks
         };
-        // Active traffic (> 64 KiB growth per round): 1x (30 s) -> 2x (60 s) -> 4x (120 s).
+        // Active traffic (> 64 KiB growth per round): 1x (30 s) -> 4x (120 s) -> 10x (300 s).
         assert_eq!(due_ticks(&mut cadence, Some(100_000)), 1);
-        assert_eq!(due_ticks(&mut cadence, Some(300_000)), 2);
-        assert_eq!(due_ticks(&mut cadence, Some(500_000)), 4);
-        assert_eq!(due_ticks(&mut cadence, Some(700_000)), 4);
+        assert_eq!(due_ticks(&mut cadence, Some(300_000)), 4);
+        assert_eq!(due_ticks(&mut cadence, Some(500_000)), 10);
+        assert_eq!(due_ticks(&mut cadence, Some(700_000)), 10);
 
-        // Tunnel goes idle (only probe bytes move): stretches to 8x (240 s).
-        assert_eq!(due_ticks(&mut cadence, Some(704_000)), 4);
-        assert_eq!(due_ticks(&mut cadence, Some(708_000)), 8);
+        // Tunnel goes idle (only probe bytes move): stretches to 20x (600 s).
+        assert_eq!(due_ticks(&mut cadence, Some(704_000)), 10);
+        assert_eq!(due_ticks(&mut cadence, Some(708_000)), 20);
+        assert_eq!(due_ticks(&mut cadence, Some(712_000)), 20);
 
-        // Active user traffic resumes: tightens back to 4x.
-        assert_eq!(due_ticks(&mut cadence, Some(900_000)), 8);
-        assert_eq!(due_ticks(&mut cadence, Some(1_100_000)), 4);
+        // Active user traffic resumes: tightens back to 10x (300 s).
+        assert_eq!(due_ticks(&mut cadence, Some(900_000)), 20);
+        assert_eq!(due_ticks(&mut cadence, Some(1_100_000)), 10);
+
+        // Counter reset (< previous) counts as active rather than idle.
+        assert_eq!(due_ticks(&mut cadence, Some(1_104_000)), 10);
+        assert_eq!(due_ticks(&mut cadence, Some(8_000)), 20);
+        assert_eq!(due_ticks(&mut cadence, Some(200_000)), 10);
+
+        // A session that sits idle from connect enters 20x (600 s) right after warmup.
+        cadence.reset();
+        assert_eq!(due_ticks(&mut cadence, Some(10_000)), 1);
+        assert_eq!(due_ticks(&mut cadence, Some(14_000)), 4);
+        assert_eq!(due_ticks(&mut cadence, Some(18_000)), 20);
 
         // Any anomaly, network change or config change resets immediately to 1x.
         cadence.reset();
         assert_eq!(due_ticks(&mut cadence, None), 1);
-        assert_eq!(due_ticks(&mut cadence, None), 2);
         assert_eq!(due_ticks(&mut cadence, None), 4);
+        assert_eq!(due_ticks(&mut cadence, None), 10);
     }
 
     #[tokio::test]
@@ -5357,23 +5378,70 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(control_checks.load(Ordering::SeqCst), 0);
 
-        // Connect runs 1 immediate check; steady-state periodic checks step
-        // 1x -> 2x -> 4x instead of firing on every 20 ms tick.
+        // Connect runs 1 immediate check; periodic checks step 1x -> 4x -> 10x
+        // instead of firing on every 20 ms tick.
         h.enhanced.enable().await.unwrap();
         assert_eq!(control_checks.load(Ordering::SeqCst), 1);
         tokio::time::sleep(Duration::from_millis(220)).await;
         let while_on = control_checks.load(Ordering::SeqCst);
         assert!(
-            (3..=6).contains(&while_on),
+            (2..=4).contains(&while_on),
             "expected throttled steady-state checks, got {while_on} in ~11 ticks"
         );
 
-        // Even while `/api/v1/health` is in its 4x steady-state window, a
+        // Even while `/api/v1/health` is in its 10x steady-state window, a
         // lasting node entrance failure is still caught on the 1x local tick
-        // and recovered without waiting 4x * 3 rounds.
+        // and recovered without waiting 10x * 3 rounds.
         h.service.entrance_failures.store(3, Ordering::SeqCst);
         wait_connects_above(&h, 1, "recovered promptly from entrance failure").await;
         wait_phase(&h, ConnectionPhase::On).await;
+
+        // The 1x confirmation check after reconnect re-arms `RecoveryEpisode`
+        // without waiting for the 10x steady-state window, allowing a second
+        // episode to recover automatically as well.
+        let post_reconnect = control_checks.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while control_checks.load(Ordering::SeqCst) <= post_reconnect {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for post-reconnect 1x confirmation check"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.service.entrance_failures.store(3, Ordering::SeqCst);
+        wait_connects_above(
+            &h,
+            2,
+            "second episode recovered after 1x confirmation check",
+        )
+        .await;
+        wait_phase(&h, ConnectionPhase::On).await;
+
+        // Reach the steady-state countdown again, freeze the periodic timer,
+        // and confirm `network_changed()` wakes immediately to run a full
+        // `/api/v1/health` check rather than waiting for the steady-state timer.
+        let after_second = control_checks.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while control_checks.load(Ordering::SeqCst) < after_second + 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out reaching warmup check before network_changed test"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.enhanced.set_health_interval(Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let before_change = control_checks.load(Ordering::SeqCst);
+        h.enhanced.network_changed();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while control_checks.load(Ordering::SeqCst) <= before_change {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "network_changed did not immediately run a full health check"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.enhanced.set_health_interval(Duration::from_millis(20));
 
         // Contended (session taken over): loops cancel at once, zero probes run.
         let taken = h.enhanced.inner.with_data(|d| d.machine.generation);
