@@ -120,13 +120,13 @@ Azure Artifact Signing 给程序、安装包和卸载程序签 Authenticode（#4
   长度与 SHA-256，再写任何桌面或 Android 文件。没有 APK 的历史 Release 仍可重建；有 APK 却缺元数据会拒绝；
 - 已停用的 dev 频道：`desktop/dev/appcast-<平台>.xml` 是 stable 的副本，让以前装的
   macOS 和 Windows dev 构建收到 stable 的更新；
-- 历史 `linux/` 前缀（旧版 apt/dnf 仓库与 `linux/stable/latest.json`）已随 Linux 桌面图形客户端下线停止重建（#677），bucket 里既有对象不删除、保持静默冻结。
+- 已下线的 `linux/` 前缀（旧版 apt/dnf 仓库、安装包与 `linux/stable/latest.json`，#677）：站点不再生成该前缀，`upload-site.sh` 在上传完成后分页列举并幂等清理桶内残留的 `linux/*` 对象。
 
 每次都从最新稳定 GitHub Release 重建站点（`site`），再由 `site-deploy`（只带 R2 的密钥）用 S3 API
 （runner 自带的 AWS CLI，`tools/desktop/ci/upload-site.sh`）覆盖上传：先传不会变的文件（桌面安装包和 Android APK），再传 appcast 更新源，桌面频道指针和 Android `latest.json` 最后。不变的文件 `Cache-Control: public,
 max-age=31536000, immutable`，其余 `no-cache`；bucket 里已有、内容不同的不变文件会被拒绝，整个上传不开始。
 `desktop/`、`android/` 中任何一个前缀列举失败也会在上传前停止。
-不删除任何对象：旧版本的安装包会累积，需要时手动清理（安装包只有当前频道指针所指的版本还在用）。
+除幂等清理已退役的 `linux/*` 前缀外，不删除 `desktop/` 与 `android/` 下的既有对象：旧版本的安装包会累积，需要时手动清理（安装包只有当前频道指针所指的版本还在用）。
 
 需要在仓库里建的（名字固定）：
 
@@ -144,7 +144,7 @@ max-age=31536000, immutable`，其余 `no-cache`；bucket 里已有、内容不�
 artifact `site` 保留三天，并在日志里打出上传的顺序和缓存设置（`upload-site.sh --plan`）。审批之后，
 `site-check` 在 `desktop-release-stable` 里带着 R2 的密钥只读地核对一遍（`upload-site.sh --check`）：
 列出桶里 `desktop/` 和 `android/` 下的对象，像上传那样比对不可变文件（内容不同就失败），并列出真正上传时
-会覆盖的现有文件，结果写在运行摘要里。演练不上传任何东西；密钥的写权限在第一次正式发布时才用到。
+会覆盖的现有文件以及待清理的 `linux/*` 对象数量，结果写在运行摘要里。演练不上传任何东西；密钥的写权限在第一次正式发布时才用到。
 
 ### 官网下载（私有桶）
 

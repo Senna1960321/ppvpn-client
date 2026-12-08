@@ -6,8 +6,9 @@
 #   upload-site.sh --plan <site dir>    print what would be uploaded, in order; touches nothing
 #   upload-site.sh --check <site dir>   with the bucket's keys, read only: the plan, the
 #                                       immutable files checked against the bucket as an upload
-#                                       would, and the files an upload would overwrite; writes
-#                                       nothing (the rehearsal runs it)
+#                                       would, the files an upload would overwrite, and the
+#                                       retired linux/ objects it would delete; writes nothing
+#                                       (the rehearsal runs it)
 #
 # The site is uploaded over what the bucket holds, while clients read it, so in an order in
 # which every file a client can fetch names only files that are already there:
@@ -19,9 +20,10 @@
 #   6  the channel pointers, desktop/channels/*.json and android/*/latest.json,
 #      which the release workflow and clients read
 #
-# Anything else is uploaded with tier 5. Nothing is deleted: historical objects
-# already in the bucket (including legacy Linux repository indexes and packages)
-# stay where they are.
+# Anything else is uploaded with tier 5. Historical desktop/ and android/
+# objects already in the bucket stay where they are; any retired linux/
+# objects (legacy Linux repository indexes, packages and pointers) are
+# deleted after the upload completes.
 #
 # An immutable file is never replaced: one already in the bucket with other content (its
 # x-amz-meta-sha256, which this script sets, or else its content) is refused, before
@@ -73,7 +75,7 @@ content_type() {
 
 # tier <tab> path, in upload order.
 PLAN="$(mktemp)"
-trap 'rm -f "$PLAN" "$PLAN.objects"' EXIT
+trap 'rm -f "$PLAN" "$PLAN.objects" "$PLAN.skip" "$PLAN.object" "$PLAN.linux" "$PLAN.page" "$PLAN.keys"' EXIT
 (cd "$SITE" && find . -type f -print | sed 's#^\./##') | while IFS= read -r path; do
   [[ "$path" =~ ^[A-Za-z0-9._+~/-]+$ ]] || die "$path: unexpected characters in a path"
   printf '%s\t%s\n' "$(tier "$path")" "$path"
@@ -94,8 +96,33 @@ done <"$PLAN"
 : "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY (the secret PPVPN_PKG_R2_SECRET_ACCESS_KEY) is not set}"
 [[ "$R2_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || die "R2_ACCOUNT_ID is not a 32-digit hex account id"
 command -v aws >/dev/null 2>&1 || die "the AWS CLI is required"
+command -v jq >/dev/null 2>&1 || die "jq is required"
 s3api() { aws s3api --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" "$@"; }
 sha256() { sha256sum "$1" | cut -d' ' -f1; }
+
+list_linux() {
+  : >"$PLAN.linux"
+  local token=""
+  while :; do
+    local args=(list-objects-v2 --no-paginate --bucket "$R2_BUCKET" --prefix "linux/" --output json)
+    [[ -z "$token" ]] || args+=(--continuation-token "$token")
+    s3api "${args[@]}" >"$PLAN.page" || die "cannot list linux/ in bucket $R2_BUCKET"
+    jq -r '(.Contents // [])[] | .Key' "$PLAN.page" >"$PLAN.keys" \
+      || die "cannot parse linux/ listing from bucket $R2_BUCKET"
+    local key
+    while IFS= read -r key; do
+      [[ -n "$key" ]] || continue
+      [[ "$key" == linux/* ]] || die "refusing to delete non-linux key: $key"
+      printf '%s\n' "$key" >>"$PLAN.linux"
+    done <"$PLAN.keys"
+    local truncated
+    truncated="$(jq -r 'if .IsTruncated == true then "true" else "false" end' "$PLAN.page")" \
+      || die "cannot parse linux/ listing from bucket $R2_BUCKET"
+    [[ "$truncated" == "true" ]] || break
+    token="$(jq -r '.NextContinuationToken // empty' "$PLAN.page")"
+    [[ -n "$token" ]] || die "truncated listing of linux/ in bucket $R2_BUCKET has no NextContinuationToken"
+  done
+}
 
 # --- 1. the immutable files already in the bucket: the same, or refused -------------------
 # One listing of each prefix, rather than a request per file. A listing that fails (no
@@ -106,7 +133,7 @@ for prefix in desktop/ android/; do
   printf '%s\n' "$listing" | tr '\t' '\n' | grep -v '^None$' || true
 done >"$PLAN.objects"
 s3api head-bucket --bucket "$R2_BUCKET" >/dev/null || die "cannot read the bucket $R2_BUCKET"
-declare -A SKIP=()
+: >"$PLAN.skip"
 while IFS=$'\t' read -r t path; do
   [[ "$t" == 1 ]] || continue
   grep -qxF "$path" "$PLAN.objects" || continue
@@ -119,15 +146,17 @@ while IFS=$'\t' read -r t path; do
     rm -f "$PLAN.object"
   fi
   [[ "$have" == "$want" ]] || die "$path is in the bucket with other content (sha256 $have, not $want): an immutable file is never replaced"
-  SKIP["$path"]=1
+  printf '%s\n' "$path" >>"$PLAN.skip"
 done <"$PLAN"
 
 if [[ "$CHECK_ONLY" == 1 ]]; then
+  list_linux
   echo "bucket $R2_BUCKET: $(wc -l <"$PLAN.objects" | tr -d ' ') objects under desktop/ and android/"
-  echo "immutable files already there with the same content: ${#SKIP[@]}"
+  echo "immutable files already there with the same content: $(wc -l <"$PLAN.skip" | tr -d ' ')"
   while IFS=$'\t' read -r t path; do
     [[ "$t" != 1 ]] && grep -qxF "$path" "$PLAN.objects" && echo "would overwrite  $path"
   done <"$PLAN" || true
+  echo "would delete $(wc -l <"$PLAN.linux" | tr -d ' ') retired linux/ objects"
   echo "check only: wrote nothing"
   exit 0
 fi
@@ -135,7 +164,7 @@ fi
 # --- 2. the upload, in order -----------------------------------------------------------------
 uploaded=0 kept=0
 while IFS=$'\t' read -r t path; do
-  if [[ -n "${SKIP[$path]:-}" ]]; then
+  if grep -qxF "$path" "$PLAN.skip"; then
     echo "keep    $path"
     kept=$((kept + 1))
     continue
@@ -148,4 +177,15 @@ while IFS=$'\t' read -r t path; do
   echo "upload  $path"
   uploaded=$((uploaded + 1))
 done <"$PLAN"
-echo "uploaded $uploaded files to $R2_BUCKET, kept $kept already there; deleted nothing"
+
+# --- 3. purge retired linux/ objects ---------------------------------------------------------
+list_linux
+deleted=0
+while IFS= read -r key; do
+  [[ -n "$key" ]] || continue
+  [[ "$key" == linux/* ]] || die "refusing to delete non-linux key: $key"
+  s3api delete-object --bucket "$R2_BUCKET" --key "$key" >/dev/null
+  echo "delete  $key"
+  deleted=$((deleted + 1))
+done <"$PLAN.linux"
+echo "uploaded $uploaded files to $R2_BUCKET, kept $kept already there, deleted $deleted retired linux/ objects"
