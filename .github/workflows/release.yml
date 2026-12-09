@@ -1706,6 +1706,14 @@ jobs:
           cargo build --locked -p ppvpn-service --bins --target aarch64-apple-darwin
       # ci-build.sh makes the platform runner in apps/flutter (flutter
       # create): the iOS one from a clean tree, as in ci.yml.
+      - name: Xcode 26 for iOS cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          xcode=$(printf '%s\n' /Applications/Xcode_26*.app | sort -V | tail -n 1)
+          [[ -d "$xcode" ]] || { echo "error: no Xcode 26 on the image" >&2; exit 1; }
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
       - name: what ios builds
         if: steps.cache.outputs.cache-hit != 'true'
         env:
