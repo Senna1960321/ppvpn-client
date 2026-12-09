@@ -31,5 +31,6 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # org.freedesktop.Notifications, on the zbus the CLI already locks.
-zbus = { version = "4.4", default-features = false, features = ["tokio"] }
+zbus.workspace = true
+futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "time"] }

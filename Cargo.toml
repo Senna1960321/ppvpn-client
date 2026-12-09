@@ -35,6 +35,7 @@ idna = "1"
 jni = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+zbus = { version = "6.6", default-features = false, features = ["tokio"] }
 
 # Copied from sail's Cargo.toml at the commit above: sail builds against its
 # forks, so a crate that links sail must patch the same. Keep in step with
