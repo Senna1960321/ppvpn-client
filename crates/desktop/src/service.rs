@@ -1292,17 +1292,40 @@ pub(crate) fn forwarded_core_error(error: ServiceError) -> CoreCallError {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Explicit access mask requested when opening `\\.\pipe\ppvpn-service`.
+/// Never request `GENERIC_READ | GENERIC_WRITE`: Windows maps `GENERIC_WRITE`
+/// to `FILE_GENERIC_WRITE`, which includes `FILE_CREATE_PIPE_INSTANCE` (`0x0004`)
+/// and triggers `ERROR_ACCESS_DENIED` under a non-elevated UAC token against
+/// the service's least-privilege DACL.
+#[cfg(windows)]
+pub(super) const PIPE_CLIENT_DESIRED_ACCESS: u32 = {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, READ_CONTROL, SYNCHRONIZE,
+    };
+    FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE
+};
+
+#[cfg(windows)]
+const _: () = {
+    // Excludes FILE_CREATE_PIPE_INSTANCE (0x0004), WRITE_DAC (0x0004_0000), WRITE_OWNER (0x0008_0000).
+    assert!(PIPE_CLIENT_DESIRED_ACCESS & 0x0004 == 0);
+    assert!(PIPE_CLIENT_DESIRED_ACCESS & 0x0004_0000 == 0);
+    assert!(PIPE_CLIENT_DESIRED_ACCESS & 0x0008_0000 == 0);
+};
+
 /// Opens a named pipe, retrying while every server instance is busy, and
 /// verifies that the kernel pipe object is owned by `SYSTEM` or `Administrators`.
 #[cfg(windows)]
 fn open_pipe(name: &str) -> Result<std::fs::File, ServiceError> {
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
     const ERROR_PIPE_BUSY: i32 = 231;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
+            .access_mode(PIPE_CLIENT_DESIRED_ACCESS)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
             .open(name)
         {
             Ok(pipe) => {

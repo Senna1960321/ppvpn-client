@@ -832,7 +832,7 @@ jobs:
           cargo test -p ppvpn-desktop --lib --locked --target x86_64-pc-windows-msvc -- detect service sysproxy
           cargo test -p ppvpn-desktop --lib --locked --target x86_64-pc-windows-msvc -- enhanced::tests::control_health --test-threads=1 --nocapture
           cargo test -p ppvpn-push-agent --locked --target x86_64-pc-windows-msvc
-          cargo test -p ppvpn-service --bin ppvpn-service --locked --target x86_64-pc-windows-msvc -- update::
+          cargo test -p ppvpn-service --bin ppvpn-service --locked --target x86_64-pc-windows-msvc -- ipc::tests::windows_ update::
           cargo test -p ppvpn-flutter --lib --locked --target x86_64-pc-windows-msvc -- silent::tests update::policy_tests --nocapture
       # The release's Windows signing scripts (#489), which sign only in a
       # release environment: they parse, the signing client downloads and

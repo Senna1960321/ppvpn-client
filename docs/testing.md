@@ -119,7 +119,7 @@ L1 和 L2 只跑一遍（`unit`、`integration`）；`macos`、`windows` 不重�
 | `ppvpn-core` | `hostipv6::darwin`、`localdns::source`、`probe::icmp`、`runtime::sail_tests`（Sail 的网卡监视器按平台实现，整个模块在 macOS 上再跑一遍） | `hostipv6::windows`、`localdns::source`、`probe::icmp`；`runtime::windows_tests`（feature `fault-injection`，管理员，G7 Windows） |
 | `ppvpn-cli` | `identity`；`--test keystore`（登录钥匙串，`PPVPN_TEST_KEYSTORE=1`） | 不支持 Windows |
 | `ppvpn-client` | `detect`、`service`、`sysproxy` | `detect`、`service`、`sysproxy` |
-| `ppvpn-service`（`--bin ppvpn-service`） | `macsign`（`PPVPN_TEST_CODESIGN=1`）、`update::` | `update::` |
+| `ppvpn-service`（`--bin ppvpn-service`） | `macsign`（`PPVPN_TEST_CODESIGN=1`）、`update::` | `ipc::tests::windows_`、`update::` |
 
 服务的更新测试可单独运行：`cargo test --locked -p ppvpn-service --bin ppvpn-service -- update::`。
 `update_guard_tests.rs` 覆盖更新各阶段拒绝 `Connect`、服务重启后安装进程的文件锁、核心启动与更新竞争、

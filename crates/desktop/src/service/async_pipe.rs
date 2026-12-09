@@ -34,31 +34,62 @@ async fn within_deadline(
 
 #[cfg(windows)]
 async fn open_pipe(endpoint: &str) -> Result<OwnedPipe, ServiceError> {
-    use std::os::windows::io::AsRawHandle;
-    use tokio::net::windows::named_pipe::ClientOptions;
-    const ERROR_PIPE_BUSY: i32 = 231;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
+    use tokio::net::windows::named_pipe::NamedPipeClient;
+    use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT,
+    };
+
+    let wide: Vec<u16> = OsStr::new(endpoint)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        // Like std::fs::OpenOptions, Tokio defaults to byte mode and
-        // SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT.
-        match ClientOptions::new().open(endpoint) {
-            Ok(pipe) => {
-                let owned = OwnedPipe(pipe);
-                super::verify_pipe_owner(owned.0.as_raw_handle(), endpoint)?;
-                return Ok(owned);
-            }
-            Err(error)
-                if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
-                    && tokio::time::Instant::now() < deadline =>
+        // Match Tokio `ClientOptions::new().open` parameters (byte mode,
+        // `OPEN_EXISTING`, `dwShareMode = 0`, `FILE_FLAG_OVERLAPPED |
+        // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`) while requesting
+        // `PIPE_CLIENT_DESIRED_ACCESS` instead of `GENERIC_READ | GENERIC_WRITE`
+        // (which implicitly asks for `0x0004` `FILE_CREATE_PIPE_INSTANCE`).
+        // SAFETY: `wide` is NUL-terminated and valid across the call.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                super::PIPE_CLIENT_DESIRED_ACCESS,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                && tokio::time::Instant::now() < deadline
             {
                 tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
             }
-            Err(error) => {
-                return Err(ServiceError::Unavailable(format!(
-                    "open pipe {endpoint}: {error}"
-                )))
-            }
+            return Err(ServiceError::Unavailable(format!(
+                "open pipe {endpoint}: {error}"
+            )));
         }
+        // SAFETY: `raw` is a fresh overlapped handle owned exclusively here.
+        // `OwnedHandle` guarantees cleanup until `into_raw_handle` transfers
+        // ownership into `NamedPipeClient::from_raw_handle` (which immediately
+        // wraps it in `mio::NamedPipe`, closing it even if IOCP registration fails).
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+        let pipe = unsafe { NamedPipeClient::from_raw_handle(handle.into_raw_handle()) }.map_err(
+            |error| ServiceError::Unavailable(format!("register pipe {endpoint}: {error}")),
+        )?;
+        let owned = OwnedPipe(pipe);
+        super::verify_pipe_owner(owned.0.as_raw_handle(), endpoint)?;
+        return Ok(owned);
     }
 }
 
@@ -464,5 +495,442 @@ mod tests {
             &[WinNetworkServiceSid],
         );
         assert!(matches!(bad, Err(ServiceError::Rejected(_))), "{bad:?}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn uac_restricted_non_admin_token_allows_client_io_and_denies_generic_write_and_hijack() {
+        use std::ffi::OsStr;
+        use std::io::{Read, Write};
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
+        use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer};
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_SUCCESS, GENERIC_ALL,
+            HANDLE, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Security::Authorization::{
+            GetSecurityInfo, SetEntriesInAclW, EXPLICIT_ACCESS_W, SET_ACCESS, SE_KERNEL_OBJECT,
+            TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+        };
+        use windows_sys::Win32::Security::{
+            CheckTokenMembership, CreateRestrictedToken, CreateWellKnownSid,
+            ImpersonateLoggedOnUser, InitializeSecurityDescriptor, RevertToSelf,
+            SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+            WinAuthenticatedUserSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
+            DISABLE_MAX_PRIVILEGE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
+            TOKEN_DUPLICATE, TOKEN_QUERY, WELL_KNOWN_SID_TYPE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_READ_EA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+            PIPE_ACCESS_DUPLEX, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+        };
+        use windows_sys::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+            PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        };
+        use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        const LEGACY_0_7_8_PIPE_CLIENT_ACCESS: u32 =
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+        // Mirrors `crates/service/src/ipc.rs::PIPE_CLIENT_ACCESS` (`0x0004` excluded).
+        const SERVICE_PIPE_CLIENT_ACCESS: u32 = FILE_READ_DATA
+            | FILE_WRITE_DATA
+            | FILE_READ_EA
+            | FILE_WRITE_EA
+            | FILE_READ_ATTRIBUTES
+            | FILE_WRITE_ATTRIBUTES
+            | READ_CONTROL
+            | SYNCHRONIZE;
+
+        fn well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> [u64; 10] {
+            let mut buf = [0u64; 10];
+            let mut size = std::mem::size_of_val(&buf) as u32;
+            let ok = unsafe {
+                CreateWellKnownSid(
+                    kind,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            assert_ne!(ok, 0);
+            buf
+        }
+
+        fn create_protected_server_pipe(
+            endpoint: &str,
+            first_instance: bool,
+            client_access: u32,
+            prefer_admin_owner: bool,
+        ) -> (NamedPipeServer, bool) {
+            struct AclGuard(*mut ACL);
+            impl Drop for AclGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe {
+                            LocalFree(self.0.cast());
+                        }
+                    }
+                }
+            }
+
+            let mut system_sid = well_known_sid(WinLocalSystemSid);
+            let mut admins_sid = well_known_sid(WinBuiltinAdministratorsSid);
+            let mut auth_users_sid = well_known_sid(WinAuthenticatedUserSid);
+
+            let entry = |sid: PSID, permissions: u32| EXPLICIT_ACCESS_W {
+                grfAccessPermissions: permissions,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: 0,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: std::ptr::null_mut(),
+                    MultipleTrusteeOperation: 0,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    ptstrName: sid.cast(),
+                },
+            };
+            let entries = [
+                entry(system_sid.as_mut_ptr().cast(), GENERIC_ALL),
+                entry(admins_sid.as_mut_ptr().cast(), GENERIC_ALL),
+                entry(auth_users_sid.as_mut_ptr().cast(), client_access),
+            ];
+
+            unsafe {
+                let mut acl: *mut ACL = std::ptr::null_mut();
+                assert_eq!(
+                    SetEntriesInAclW(
+                        entries.len() as u32,
+                        entries.as_ptr(),
+                        std::ptr::null(),
+                        &mut acl,
+                    ),
+                    ERROR_SUCCESS
+                );
+                let acl = AclGuard(acl);
+                let wide: Vec<u16> = OsStr::new(endpoint)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let open_mode = PIPE_ACCESS_DUPLEX
+                    | FILE_FLAG_OVERLAPPED
+                    | if first_instance {
+                        FILE_FLAG_FIRST_PIPE_INSTANCE
+                    } else {
+                        0
+                    };
+
+                for assign_admin_owner in [prefer_admin_owner, false] {
+                    let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+                    assert_ne!(
+                        InitializeSecurityDescriptor(
+                            (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+                            SECURITY_DESCRIPTOR_REVISION,
+                        ),
+                        0
+                    );
+                    assert_ne!(
+                        SetSecurityDescriptorDacl(
+                            (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+                            1,
+                            acl.0,
+                            0,
+                        ),
+                        0
+                    );
+                    assert_ne!(
+                        SetSecurityDescriptorControl(
+                            (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+                            SE_DACL_PROTECTED,
+                            SE_DACL_PROTECTED,
+                        ),
+                        0
+                    );
+                    if assign_admin_owner {
+                        assert_ne!(
+                            SetSecurityDescriptorOwner(
+                                (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+                                admins_sid.as_mut_ptr().cast(),
+                                0,
+                            ),
+                            0
+                        );
+                    }
+                    let sa = SECURITY_ATTRIBUTES {
+                        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                        lpSecurityDescriptor: (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+                        bInheritHandle: 0,
+                    };
+                    let raw = CreateNamedPipeW(
+                        wide.as_ptr(),
+                        open_mode,
+                        PIPE_TYPE_BYTE
+                            | PIPE_READMODE_BYTE
+                            | PIPE_WAIT
+                            | PIPE_REJECT_REMOTE_CLIENTS,
+                        PIPE_UNLIMITED_INSTANCES,
+                        4096,
+                        4096,
+                        0,
+                        &sa,
+                    );
+                    if raw != INVALID_HANDLE_VALUE {
+                        let owned = OwnedHandle::from_raw_handle(raw as _);
+                        return (
+                            NamedPipeServer::from_raw_handle(owned.into_raw_handle()).unwrap(),
+                            assign_admin_owner,
+                        );
+                    }
+                    if !assign_admin_owner {
+                        panic!("CreateNamedPipeW failed: {}", GetLastError());
+                    }
+                }
+                unreachable!()
+            }
+        }
+
+        struct RawToken(HANDLE);
+        unsafe impl Send for RawToken {}
+        impl Drop for RawToken {
+            fn drop(&mut self) {
+                if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        struct RevertGuard;
+        impl Drop for RevertGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    RevertToSelf();
+                }
+            }
+        }
+
+        let mut admins_sid = well_known_sid(WinBuiltinAdministratorsSid);
+        let mut system_sid = well_known_sid(WinLocalSystemSid);
+        let mut parent_is_admin = 0;
+        unsafe {
+            assert_ne!(
+                CheckTokenMembership(
+                    std::ptr::null_mut(),
+                    admins_sid.as_mut_ptr().cast(),
+                    &mut parent_is_admin,
+                ),
+                0
+            );
+        }
+
+        let legacy_endpoint = format!(r"\\.\pipe\ppvpn-uac-078-test-{}", uuid::Uuid::new_v4());
+        let (legacy_server, _) = create_protected_server_pipe(
+            &legacy_endpoint,
+            true,
+            LEGACY_0_7_8_PIPE_CLIENT_ACCESS,
+            parent_is_admin != 0,
+        );
+
+        let endpoint = format!(r"\\.\pipe\ppvpn-uac-client-test-{}", uuid::Uuid::new_v4());
+        let (server1, owner_is_admins) = create_protected_server_pipe(
+            &endpoint,
+            true,
+            SERVICE_PIPE_CLIENT_ACCESS,
+            parent_is_admin != 0,
+        );
+        let (server2, _) = create_protected_server_pipe(
+            &endpoint,
+            false,
+            SERVICE_PIPE_CLIENT_ACCESS,
+            parent_is_admin != 0,
+        );
+
+        let restricted_token = unsafe {
+            let mut process_token: HANDLE = std::ptr::null_mut();
+            assert_ne!(
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_DUPLICATE | TOKEN_QUERY,
+                    &mut process_token,
+                ),
+                0
+            );
+            let process_token = RawToken(process_token);
+            let disable = [
+                SID_AND_ATTRIBUTES {
+                    Sid: admins_sid.as_mut_ptr().cast(),
+                    Attributes: 0,
+                },
+                SID_AND_ATTRIBUTES {
+                    Sid: system_sid.as_mut_ptr().cast(),
+                    Attributes: 0,
+                },
+            ];
+            let mut restricted: HANDLE = std::ptr::null_mut();
+            assert_ne!(
+                CreateRestrictedToken(
+                    process_token.0,
+                    DISABLE_MAX_PRIVILEGE,
+                    disable.len() as u32,
+                    disable.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    &mut restricted,
+                ),
+                0
+            );
+            RawToken(restricted)
+        };
+
+        let serve_one = |mut server: NamedPipeServer| async move {
+            server.connect().await.unwrap();
+            request(&mut server).await;
+            server.write_all(&[0, 0, 0, 2, b'{', b'}']).await.unwrap();
+            let mut rest = [0u8; 1];
+            let _ = tokio::time::timeout(Duration::from_secs(3), server.read(&mut rest)).await;
+        };
+
+        let endpoint_client = endpoint.clone();
+        let legacy_endpoint_client = legacy_endpoint.clone();
+        let client_thread = std::thread::spawn(move || {
+            let token = restricted_token;
+            let mut check_admins = well_known_sid(WinBuiltinAdministratorsSid);
+            unsafe {
+                assert_ne!(ImpersonateLoggedOnUser(token.0), 0);
+            }
+            let _revert = RevertGuard;
+
+            let mut is_admin = 1;
+            unsafe {
+                assert_ne!(
+                    CheckTokenMembership(
+                        std::ptr::null_mut(),
+                        check_admins.as_mut_ptr().cast(),
+                        &mut is_admin,
+                    ),
+                    0
+                );
+            }
+            assert_eq!(is_admin, 0, "impersonated UAC token must not be admin");
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            // 1. Reproduce 0.7.8 UAC outage: both `GENERIC_READ | GENERIC_WRITE`
+            //    openers fail with `ERROR_ACCESS_DENIED` (5) against the 0.7.8 DACL.
+            let tokio_legacy = rt
+                .block_on(async { ClientOptions::new().open(&legacy_endpoint_client) })
+                .unwrap_err();
+            assert_eq!(
+                tokio_legacy.raw_os_error(),
+                Some(ERROR_ACCESS_DENIED as i32)
+            );
+            let std_legacy = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&legacy_endpoint_client)
+                .unwrap_err();
+            assert_eq!(std_legacy.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+
+            // 2. On the fixed 0.7.9 DACL, non-admin secondary pipe instance
+            //    creation (`FILE_CREATE_PIPE_INSTANCE`) and ACL/owner mutation
+            //    remain denied with `ERROR_ACCESS_DENIED`.
+            let wide: Vec<u16> = OsStr::new(&endpoint_client)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let hijack = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_UNLIMITED_INSTANCES,
+                    4096,
+                    4096,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(hijack, INVALID_HANDLE_VALUE);
+            assert_eq!(unsafe { GetLastError() }, ERROR_ACCESS_DENIED);
+
+            let write_owner = std::fs::OpenOptions::new()
+                .access_mode(WRITE_OWNER)
+                .open(&endpoint_client)
+                .unwrap_err();
+            assert_eq!(write_owner.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+            if owner_is_admins {
+                let write_dac = std::fs::OpenOptions::new()
+                    .access_mode(WRITE_DAC)
+                    .open(&endpoint_client)
+                    .unwrap_err();
+                assert_eq!(write_dac.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+            }
+
+            // 3a. Production async RPC path (`async_pipe::transact`) succeeds
+            //     on this exact impersonated thread.
+            let reply = rt
+                .block_on(transact(
+                    &endpoint_client,
+                    b"{}",
+                    Duration::from_secs(3),
+                    false,
+                ))
+                .unwrap();
+            assert_eq!(reply, b"{}");
+
+            // 3b. Production sync watch opener (`service::open_pipe`) + owner
+            //     SID read (`READ_CONTROL`) + bidirectional I/O succeeds.
+            let mut sync_pipe = super::super::open_pipe(&endpoint_client).unwrap();
+            let mut owner: PSID = std::ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let status = unsafe {
+                GetSecurityInfo(
+                    sync_pipe.as_raw_handle() as _,
+                    SE_KERNEL_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    &mut owner,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut sd,
+                )
+            };
+            if !sd.is_null() {
+                unsafe { LocalFree(sd) };
+            }
+            assert_eq!(status, ERROR_SUCCESS);
+            assert!(!owner.is_null());
+            if owner_is_admins {
+                super::super::verify_pipe_owner_sids(
+                    sync_pipe.as_raw_handle(),
+                    &[WinLocalSystemSid, WinBuiltinAdministratorsSid],
+                )
+                .unwrap();
+            }
+            sync_pipe.write_all(&[0, 0, 0, 2, b'{', b'}']).unwrap();
+            let mut echoed = [0u8; 6];
+            sync_pipe.read_exact(&mut echoed).unwrap();
+            assert_eq!(echoed, [0, 0, 0, 2, b'{', b'}']);
+        });
+
+        let ((), (), joined) = tokio::join!(
+            serve_one(server1),
+            serve_one(server2),
+            tokio::task::spawn_blocking(move || client_thread.join().unwrap()),
+        );
+        joined.unwrap();
+        drop(legacy_server);
     }
 }
