@@ -20,6 +20,7 @@ class AndroidMetrics(unittest.TestCase):
         self.memory = iter([45000, 45800, 44400])
         self.launch_state = "COLD"
         self.focus = f"  mCurrentFocus=Window{{abc u0 {metrics.PACKAGE}/MainActivity}}"
+        self.original_stay_on = "0"
         self.installed = ""
         self.calls = []
         self.enterContext(patch.object(metrics, "adb", self.adb))
@@ -29,6 +30,10 @@ class AndroidMetrics(unittest.TestCase):
         self.calls.append(args)
         if args[:2] == ("shell", "pm"):
             return self.installed
+        if args[:4] == ("shell", "settings", "get", "global"):
+            return self.original_stay_on
+        if args[:2] in (("shell", "settings"), ("shell", "svc"), ("shell", "wm")):
+            return ""
         if args[0] in ("install", "uninstall"):
             return "Success"
         if args[:3] == ("shell", "am", "start"):
@@ -39,7 +44,7 @@ class AndroidMetrics(unittest.TestCase):
         if args == ("shell", "pidof", "-s", metrics.PACKAGE):
             return "412"
         if args == ("shell", "dumpsys", "window", "displays"):
-            return self.focus
+            return self.focus if isinstance(self.focus, str) else next(self.focus)
         if args == ("shell", "dumpsys", "meminfo", "412"):
             return f" TOTAL PSS: {next(self.memory)}    TOTAL RSS: 123456    TOTAL SWAP PSS: 0"
         if args[:2] == ("shell", "getprop"):
@@ -55,6 +60,17 @@ class AndroidMetrics(unittest.TestCase):
         self.assertEqual(result["median_foreground_idle_pss_kib"], 45000)
         self.assertEqual(self.calls[-1], ("uninstall", metrics.PACKAGE))
 
+    def test_transient_system_window_is_allowed_and_power_setting_is_restored(self):
+        self.original_stay_on = "null"
+        # The app loses focus during the first idle interval. Start a new
+        # interval once its window is foreground again.
+        self.focus = iter([self.focus, "mCurrentFocus=null", self.focus, self.focus] +
+                          [self.focus] * 4)
+        self.assertEqual(len(metrics.measure(self.apk)["foreground_idle_pss_kib"]), 3)
+        self.assertIn(("shell", "wm", "dismiss-keyguard"), self.calls)
+        self.assertIn(("shell", "settings", "delete", "global", "stay_on_while_plugged_in"),
+                      self.calls)
+
     def test_hot_launch_and_background_app_fail_and_clean_up(self):
         for launch, focus, expected in [("HOT", self.focus, "cold launch"),
                                          ("COLD", "mCurrentFocus=null", "foreground")]:
@@ -63,6 +79,8 @@ class AndroidMetrics(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, expected):
                     metrics.measure(self.apk)
                 self.assertEqual(self.calls[-1], ("uninstall", metrics.PACKAGE))
+                self.assertIn(("shell", "settings", "put", "global",
+                               "stay_on_while_plugged_in", "0"), self.calls)
 
     def test_preinstalled_app_is_left_alone(self):
         self.installed = f"package:{metrics.PACKAGE}"

@@ -1,5 +1,6 @@
 """Measure the release APK on the CI emulator before the debug smoke tests."""
 
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -29,15 +30,29 @@ def cold_start_ms():
     return int(fields["TotalTime"])
 
 
+def focused_window():
+    windows = adb("shell", "dumpsys", "window", "displays")
+    return next((line.strip() for line in windows.splitlines() if "mCurrentFocus=" in line),
+                "mCurrentFocus=<missing>")
+
+
 def idle_pss_kib():
     pid = adb("shell", "pidof", "-s", PACKAGE)
-    time.sleep(IDLE_SECONDS)
+    # The Activity may have drawn before the emulator has given its window
+    # focus. Allow a short transition, then give the app a full idle interval.
+    for attempt in range(4):
+        if attempt:
+            time.sleep(2)
+        window = focused_window()
+        if PACKAGE + "/" in window:
+            time.sleep(IDLE_SECONDS)
+            window = focused_window()
+            if PACKAGE + "/" in window:
+                break
+    else:
+        raise ValueError(f"App did not keep a foreground window ({window})")
     if not pid.isdecimal() or adb("shell", "pidof", "-s", PACKAGE) != pid:
         raise ValueError("UI process changed while waiting for it to settle")
-    windows = adb("shell", "dumpsys", "window", "displays")
-    if not any("mCurrentFocus=Window{" in line and PACKAGE + "/" in line
-               for line in windows.splitlines()):
-        raise ValueError("App does not have a foreground window")
     memory = adb("shell", "dumpsys", "meminfo", pid)
     total = re.search(r"^\s*TOTAL PSS:\s*(\d+)\b", memory, re.MULTILINE)
     if not total or int(total[1]) == 0:
@@ -52,8 +67,19 @@ def measure(apk):
     installed = adb("shell", "pm", "list", "packages", PACKAGE).splitlines()
     if f"package:{PACKAGE}" in installed:
         raise ValueError("Use a clean emulator without the app installed")
+    setting = "stay_on_while_plugged_in"
+    original = adb("shell", "settings", "get", "global", setting)
     adb("install", str(apk))
-    try:
+    with ExitStack() as cleanup:
+        # Leave a clean emulator for the debug smoke tests.
+        cleanup.callback(adb, "uninstall", PACKAGE)
+        if original == "null":
+            cleanup.callback(adb, "shell", "settings", "delete", "global", setting)
+        else:
+            cleanup.callback(adb, "shell", "settings", "put", "global", setting, original)
+        # Android's power command wakes the screen as well as keeping it on.
+        adb("shell", "svc", "power", "stayon", "true")
+        adb("shell", "wm", "dismiss-keyguard")
         # Exclude first-install setup. Keep account and tunnel state at their defaults.
         cold_start_ms()
         time.sleep(IDLE_SECONDS)
@@ -69,9 +95,6 @@ def measure(apk):
             "cold_start_ms": startup, "median_cold_start_ms": median(startup),
             "foreground_idle_pss_kib": pss, "median_foreground_idle_pss_kib": median(pss),
         }
-    finally:
-        # The smoke tests install their own debug APK and expect fresh app data.
-        adb("uninstall", PACKAGE)
 
 
 if __name__ == "__main__":
