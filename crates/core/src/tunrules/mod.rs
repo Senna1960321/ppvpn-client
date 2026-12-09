@@ -27,6 +27,8 @@ pub(crate) mod linux_tests;
 mod netlink;
 #[cfg(not(target_os = "linux"))]
 mod other;
+#[cfg(target_os = "linux")]
+mod replies;
 #[cfg(test)]
 mod tests;
 

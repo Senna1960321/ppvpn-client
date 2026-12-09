@@ -20,7 +20,7 @@ use netlink_packet_route::rule::{
 use netlink_packet_route::{AddressFamily, IpProtocol, RouteNetlinkMessage};
 use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr};
 
-use super::{Action, Family, Prefix, Route, Rule};
+use super::{replies, Action, Family, Prefix, Route, Rule, Scope};
 
 /// How many times a dump the kernel interrupted (the rules changed while it
 /// was read) is started over.
@@ -81,6 +81,18 @@ impl Netlink {
         self.ack(RouteNetlinkMessage::NewRule(rule_message(rule)), flags)
     }
 
+    /// Delete precisely this rule. Its priority may also contain other rules.
+    pub(super) fn delete_rule(&mut self, rule: &Rule) -> io::Result<bool> {
+        match self.ack(
+            RouteNetlinkMessage::DelRule(rule_message(rule)),
+            NLM_F_REQUEST | NLM_F_ACK,
+        ) {
+            Ok(()) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn add_route(&mut self, route: &Route, table: u32) -> io::Result<()> {
         let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
         self.ack(
@@ -106,20 +118,21 @@ impl Netlink {
         Ok(deleted)
     }
 
-    /// Deletes every rule of either family at a priority in `priorities`,
-    /// and every route of `tables`, whatever made them; returns how many.
-    pub(super) fn delete_scope(
-        &mut self,
-        priorities: std::ops::RangeInclusive<u32>,
-        tables: &[u32],
-    ) -> io::Result<usize> {
+    /// Sweep the reserved priorities and tables and the exact reply rules
+    /// immediately before that range.
+    pub(super) fn delete_scope(&mut self, scope: &Scope) -> io::Result<(usize, bool)> {
         let mut present = std::collections::HashSet::new();
+        let mut deleted = 0;
+        let mut had_reply_rule = false;
         for rule in self.rules()? {
-            if priorities.contains(&rule.priority) {
+            if rule == replies::rule(scope, rule.family) {
+                // Another program may own different rules at this priority.
+                had_reply_rule = true;
+                deleted += usize::from(self.delete_rule(&rule)?);
+            } else if scope.in_range(rule.priority) {
                 present.insert((rule.family, rule.priority));
             }
         }
-        let mut deleted = 0;
         for (family, priority) in present {
             let family = address_family(family);
             // A delete with only a priority takes the first rule there.
@@ -134,8 +147,8 @@ impl Netlink {
                 }
             }
         }
-        deleted += self.delete_tables(tables)?;
-        Ok(deleted)
+        deleted += self.delete_tables(&[scope.table, scope.dns_table])?;
+        Ok((deleted, had_reply_rule))
     }
 
     fn send(&mut self, message: RouteNetlinkMessage, flags: u16) -> io::Result<u32> {
