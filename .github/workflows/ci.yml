@@ -1292,7 +1292,10 @@ jobs:
           arch: x86_64
       # A tablet: in landscape (1280 dp across, the desktop layout), then set
       # to a phone's screen in portrait (the phone layout, #448 step 5).
-      - name: Smoke test (emulator)
+      - name: Release APK metrics and smoke test (emulator)
+        id: android_emulator
+        env:
+          ANDROID_RELEASE_APK: ${{ steps.build.outputs.bundle }}
         if: steps.scope.outputs.android == 'true'
         timeout-minutes: 30
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
@@ -1303,7 +1306,19 @@ jobs:
           profile: pixel_c
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
-          script: apps/flutter/e2e/android_smoke.sh
+          # Uploading a missing report fails the job; still run both smoke legs
+          # if a measurement fails.
+          script: |
+            python3 apps/flutter/e2e/android_metrics.py "$ANDROID_RELEASE_APK" || echo "::error::Could not measure the release APK"
+            apps/flutter/e2e/android_smoke.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() && (steps.android_emulator.outcome == 'success' || steps.android_emulator.outcome == 'failure') }}
+        timeout-minutes: 10
+        with:
+          name: android-app-metrics
+          path: apps/flutter/build/android-app-metrics.json
+          if-no-files-found: error
+          retention-days: 14
       # A failed smoke test's evidence: each leg's flutter test report (JSON
       # events) and TunnelService's log lines.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

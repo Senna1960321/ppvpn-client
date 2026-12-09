@@ -103,6 +103,8 @@ L1 和 L2 只跑一遍（`unit`、`integration`）；`macos`、`windows` 不重�
 
 手动重跑：`gh workflow run ci.yml --ref <分支>`（`windows` 的 G7 Windows 这时跑 5 遍）。
 
+Android job 在 VPN 冒烟测试前，把同次构建的双 ABI、官网渠道 release APK 安装到 API 34 的 x86_64 模拟器上。未登录、未连接时先启动一次完成首次安装初始化，再强制停止并冷启动三次。冷启动取 Android 启动 Activity 的 `TotalTime`，空闲内存取前台静置 10 秒后界面进程的总 PSS（KiB）。job 摘要列出两项中位数和 APK 字节数，`android-app-metrics` 工件保留各次样本与系统镜像信息 14 天，供相同配置的运行比较。
+
 ### Android 分发与更新测试
 
 - `tools/desktop/ci/android_distribution_test.py` 执行实际 flavor 生成、构建和冒烟脚本中的命令，验证参数、产物路径及 CI 范围；`android_release_test.py` 和 `upload_site_test.py` 执行实际打包、站点构建及上传脚本，验证 APK/PKG 收集、拒绝时不写文件、不可变对象和上传顺序。运行整个 Python 集合需要 Python 3.11+ 和 Linux 的 Bash（上传脚本用关联数组，macOS 自带的 Bash 3 不支持）：`python3 -m unittest discover -s tools/desktop/ci -p '*_test.py'`。
