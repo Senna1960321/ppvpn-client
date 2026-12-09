@@ -216,52 +216,15 @@ async fn a_reload_moves_new_connections_to_the_new_default_interface() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An instance made to fail on purpose (sail's fault points, feature
-/// `fault-injection`) undoes what it changed in the system while this
-/// process lives on: the host's side of #208.
-/// #317: while the TUN runs, a TCP connection another host of the LAN
-/// opens to this one completes. Its replies are for a directly connected,
-/// private address: they leave by the LAN link, not into the TUN. (Before
-/// the fix the SYN-ACK went into the tunnel and an SSH from the LAN timed
-/// out.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs root in a network namespace of its own: test/netns/run.sh"]
-async fn an_inbound_connection_from_the_lan_completes_while_the_tun_runs() {
+fn expect_inbound_echo(address: &str) {
     use std::io::{Read, Write};
-
-    use crate::config::{EngineConfig, Platform, Role};
-    use crate::engine::Engine;
-    use crate::request::ApplyRequest;
-
-    if let Some(why) = skip_reason() {
-        eprintln!("SKIP: {why}");
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!("ppvpn-netns-inbound-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let engine = Engine::new(EngineConfig::new(Role::Tun, Platform::Linux, &dir))
-        .await
-        .expect("an engine");
-    let profile = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../testdata/golden/contract/profiles/base.json"
-    ))
-    .unwrap();
-    engine.apply(ApplyRequest::new(profile)).await.unwrap();
-    engine.start().await.unwrap();
-
-    // This host's LAN address (run.sh's pt0); the client is the uplink.
-    let listener = std::net::TcpListener::bind("10.243.0.1:0").expect("listen on the LAN");
+    let listener = std::net::TcpListener::bind(address).expect("listen on the uplink");
     let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            let Ok(mut conn) = conn else { continue };
-            let mut buf = [0u8; 4];
-            if conn.read_exact(&mut buf).is_ok() {
-                let _ = conn.write_all(&buf);
-            }
-        }
+    let echo = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 4];
+        conn.read_exact(&mut buf).expect("read");
+        conn.write_all(&buf).expect("echo");
     });
     let client = Command::new("ip")
         .args(["netns", "exec", UPLINK])
@@ -273,15 +236,146 @@ async fn an_inbound_connection_from_the_lan_completes_while_the_tun_runs() {
             "--nocapture",
         ])
         .env("PPVPN_NETNS_CONNECT", addr.to_string())
-        .output();
-    let report = engine.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    let client = client.expect("the client");
+        .output()
+        .expect("the client");
     assert!(
         client.status.success(),
-        "a connection from the LAN did not complete: {}",
-        String::from_utf8_lossy(&client.stdout)
+        "inbound to {address}: {} {}",
+        String::from_utf8_lossy(&client.stdout),
+        String::from_utf8_lossy(&client.stderr)
     );
+    echo.join().expect("echo");
+}
+
+fn nft(command: &str) -> String {
+    let out = Command::new("nft").arg(command).output().expect("nft");
+    assert!(
+        out.status.success(),
+        "nft {command}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Count actual locally generated datagrams after the route hook, so a
+/// regression that tags active traffic as well as replies fails this test.
+fn check_active_opens() {
+    use std::net::{IpAddr, UdpSocket};
+    nft("add table inet ppvpn_test_out");
+    nft("add chain inet ppvpn_test_out count { type filter hook postrouting priority 0; }");
+    for (peer, source) in [
+        ("192.0.2.2", "192.0.2.1"),
+        ("198.51.100.2", "198.51.100.1"),
+        ("2001:db8:243::2", "2001:db8:243::1"),
+    ] {
+        let peer: IpAddr = peer.parse().unwrap();
+        let source: IpAddr = source.parse().unwrap();
+        let family = if peer.is_ipv4() { "ip" } else { "ip6" };
+        nft("flush chain inet ppvpn_test_out count");
+        nft(&format!("add rule inet ppvpn_test_out count oifname ppvpn0 {family} saddr {source} {family} daddr {peer} udp dport 18765 counter"));
+        UdpSocket::bind((source, 0))
+            .unwrap()
+            .send_to(b"active", (peer, 18765))
+            .unwrap();
+        let counts = nft("list chain inet ppvpn_test_out count");
+        assert!(
+            counts.contains("counter packets 1 "),
+            "active datagram from {source} to {peer}: {counts}"
+        );
+    }
+    nft("delete table inet ppvpn_test_out");
+}
+
+/// A private LAN connection (#317) and public IPv4 / global IPv6 connections
+/// (#320) receive their replies over the uplink. Active traffic to those same
+/// public peers still belongs in the TUN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root in a network namespace of its own: test/netns/run.sh"]
+async fn an_inbound_connection_from_the_lan_completes_while_the_tun_runs() {
+    use crate::config::{EngineConfig, Platform, Role};
+    use crate::engine::Engine;
+    use crate::request::ApplyRequest;
+
+    if let Some(why) = skip_reason() {
+        eprintln!("SKIP: {why}");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ppvpn-netns-inbound-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _v6 = Pt0Ipv6Guard::enable("0");
+    let rp = "/proc/sys/net/ipv4/conf/pt0/rp_filter";
+    let previous_rp_filter = std::fs::read_to_string(rp).unwrap();
+    // Strict reverse-path filtering rejects the incoming SYN before INPUT.
+    std::fs::write(rp, "2").unwrap();
+    ip(&["addr", "add", "192.0.2.1/24", "dev", "pt0"]);
+    ip(&["-n", UPLINK, "addr", "add", "192.0.2.2/24", "dev", "pw0"]);
+    ip(&["addr", "add", "198.51.100.1/32", "dev", "lo"]);
+    ip(&["-n", UPLINK, "addr", "add", "198.51.100.2/32", "dev", "lo"]);
+    ip(&[
+        "-n",
+        UPLINK,
+        "route",
+        "add",
+        "198.51.100.1/32",
+        "via",
+        "10.243.0.1",
+        "src",
+        "198.51.100.2",
+    ]);
+    // An unrelated administrator rule at the reply rule's priority survives
+    // both startup sweep and shutdown.
+    ip(&[
+        "rule", "add", "pref", "9090", "fwmark", "17", "lookup", "main",
+    ]);
+    let engine = Engine::new(EngineConfig::new(Role::Tun, Platform::Linux, &dir))
+        .await
+        .expect("an engine");
+    engine.enable_routing_for_test();
+    let profile = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/golden/contract/profiles/base.json"
+    ))
+    .unwrap();
+    engine.apply(ApplyRequest::new(profile)).await.unwrap();
+    engine.start().await.unwrap();
+
+    for address in [
+        "10.243.0.1:0",
+        "192.0.2.1:0",
+        "198.51.100.1:0",
+        "[2001:db8:243::1]:0",
+    ] {
+        expect_inbound_echo(address);
+    }
+    check_active_opens();
+    let report = engine.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    for family in ["-4", "-6"] {
+        let out = Command::new("ip")
+            .args([family, "rule", "show", "pref", "9090"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            !text.contains("0x50505250"),
+            "reply rule left after shutdown: {text}"
+        );
+        if family == "-4" {
+            assert!(text.contains("fwmark 0x11"), "foreign rule lost: {text}");
+        }
+    }
+    assert!(!nft("list tables inet").contains("ppvpn_replies_ppvpn0"));
+    ip(&[
+        "rule", "del", "pref", "9090", "fwmark", "17", "lookup", "main",
+    ]);
+    ip(&["-n", UPLINK, "route", "del", "198.51.100.1/32"]);
+    ip(&["-n", UPLINK, "addr", "del", "198.51.100.2/32", "dev", "lo"]);
+    ip(&["addr", "del", "198.51.100.1/32", "dev", "lo"]);
+    std::fs::write(rp, previous_rp_filter).unwrap();
+    ip(&["addr", "del", "192.0.2.1/24", "dev", "pt0"]);
+    ip(&["-n", UPLINK, "addr", "del", "192.0.2.2/24", "dev", "pw0"]);
     assert!(report.leftovers.is_empty(), "{report:?}");
 }
 

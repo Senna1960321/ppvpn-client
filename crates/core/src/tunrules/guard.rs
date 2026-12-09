@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::netlink::{Netlink, Notification, Watch};
+use super::replies;
 use super::{
     dns_routes, missing, names_all, restore_order, route_restore_order, Action, Family, Route,
     Rule, Scope, TunRoutingStatus,
@@ -143,16 +144,24 @@ impl Drop for Guard {
     }
 }
 
+/// Even a failed route sweep must attempt to clean up the nft table. A
+/// previously installed reply rule makes an nft permission error actionable.
+fn clear_policy(scope: &Scope) -> io::Result<usize> {
+    let routes = Netlink::open().and_then(|mut nl| nl.delete_scope(scope));
+    let had_reply_rules = routes.as_ref().is_ok_and(|(_, had)| *had);
+    let table = replies::remove(&scope.interface, had_reply_rules);
+    let (deleted, _) = routes?;
+    table?;
+    Ok(deleted)
+}
+
 /// Removes any unattached persistent TUN of the scope, every rule of either
 /// family in the scope's priorities, and every route of its tables, whatever
 /// made them: what a previous instance left (a crash before cleanup). Nothing
 /// else is touched.
 pub(crate) fn sweep(scope: &Scope) -> io::Result<usize> {
     reap_unattached_tun(&scope.interface)?;
-    let deleted = Netlink::open()?.delete_scope(
-        scope.rule_start..=scope.rule_end,
-        &[scope.table, scope.dns_table],
-    )?;
+    let deleted = clear_policy(scope)?;
     if deleted > 0 {
         tracing::info!(deleted, "tun routing leftovers removed");
     }
@@ -165,14 +174,7 @@ pub(crate) fn sweep(scope: &Scope) -> io::Result<usize> {
 /// scope.
 pub(crate) fn teardown_after_stop(scope: &Scope) -> io::Result<()> {
     let tun_err = reap_unattached_tun(&scope.interface).err();
-    let scope_err = Netlink::open()
-        .and_then(|mut nl| {
-            nl.delete_scope(
-                scope.rule_start..=scope.rule_end,
-                &[scope.table, scope.dns_table],
-            )
-        })
-        .err();
+    let scope_err = clear_policy(scope).err();
     if let Some(e) = tun_err.or(scope_err) {
         return Err(e);
     }
@@ -298,6 +300,7 @@ struct Worker {
     rules: Vec<Rule>,
     routes: Vec<Route>,
     dns_routes: Vec<Route>,
+    mark_replies: bool,
     broken: bool,
     restores: Vec<Instant>,
     stopped: Arc<Mutex<bool>>,
@@ -311,7 +314,8 @@ impl Worker {
         let mut netlink = Netlink::open()?;
         install_dns(&scope, &mut netlink, link)?;
         let watch = Watch::open()?;
-        let (owned, foreign) = scope.owned(&netlink.rules()?);
+        let current = netlink.rules()?;
+        let (mut owned, foreign) = scope.owned(&current);
         for rule in &foreign {
             tracing::info!(rule = %rule, "tun routing rule not ours");
         }
@@ -321,6 +325,18 @@ impl Worker {
                 scope.interface, scope.rule_start, scope.rule_end
             )));
         }
+        // Keep the existing DNS and route guard on kernels without nftables.
+        let mark_replies = match replies::start(&scope, &mut netlink, &current, &owned) {
+            Ok(reply_rules) => {
+                let enabled = !reply_rules.is_empty();
+                owned.extend(reply_rules);
+                enabled
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "inbound reply routing unavailable");
+                false
+            }
+        };
         let routes = netlink.routes(scope.table, link)?;
         let dns_routes = netlink.routes(scope.dns_table, link)?;
         let worker = Worker {
@@ -331,6 +347,7 @@ impl Worker {
             rules: owned,
             routes,
             dns_routes,
+            mark_replies,
             broken: false,
             restores: Vec::new(),
             stopped,
@@ -416,7 +433,9 @@ impl Worker {
     /// A deletion in the scope becomes a check, after the burst settles.
     fn relevant(&self, n: &Notification) -> Option<Request> {
         let (reason, sender) = match *n {
-            Notification::RuleDeleted { priority, sender } if self.scope.in_range(priority) => {
+            Notification::RuleDeleted { priority, sender }
+                if self.scope.in_range(priority) || priority == self.scope.rule_start - 1 =>
+            {
                 ("rule deleted", sender)
             }
             Notification::RouteDeleted { table, sender }
@@ -456,6 +475,11 @@ impl Worker {
         // detached rules back or overwrite a runtime failure with `Broken`.
         if link_index(&self.scope.interface).ok() != Some(self.link) {
             return;
+        }
+        if self.mark_replies && self.tuning.restore {
+            if let Err(e) = replies::ensure(&self.scope.interface) {
+                tracing::warn!(error = %e, "checking inbound reply routing");
+            }
         }
         let (rules, routes, dns_routes) = match self.missing() {
             Ok(found) => found,
