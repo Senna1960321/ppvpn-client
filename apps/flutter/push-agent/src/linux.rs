@@ -20,15 +20,14 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use ppvpn_client::{
     MessageSeverity, PushAgent, PushAgentConfig, PushAgentListener, PushAgentState, PushMessage,
 };
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{signal, SignalKind};
-use zbus::export::futures_util::StreamExt;
 use zbus::message::Type as MessageType;
-use zbus::zvariant::Value;
-use zbus::{Connection, MatchRule, MessageStream};
+use zbus::{Connection, MatchRule, MessageStream, Variant};
 
 const LOCK_FILE: &str = "ppvpn-push-agent.lock";
 const SERVER_NAME: &str = "org.freedesktop.Notifications";
@@ -237,13 +236,13 @@ async fn signal_stream(
 ) -> zbus::Result<MessageStream> {
     let mut rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
-        .path(path)?
-        .interface(interface)?
-        .member(member)?;
+        .path(path)
+        .interface(interface)
+        .member(member);
     if let Some(arg0) = arg0 {
-        rule = rule.arg(0, arg0)?;
+        rule = rule.arg(0, arg0);
     }
-    MessageStream::for_match_rule(rule.build(), connection, None).await
+    MessageStream::for_match_rule(rule.build()?, connection, None).await
 }
 
 impl Notifier {
@@ -387,8 +386,8 @@ impl Notifier {
             1
         };
         let hints = HashMap::from([
-            ("desktop-entry", Value::from(DESKTOP_ENTRY)),
-            ("urgency", Value::from(urgency)),
+            ("desktop-entry", Variant::from(DESKTOP_ENTRY)),
+            ("urgency", Variant::from(urgency)),
         ]);
         let reply = self
             .connection

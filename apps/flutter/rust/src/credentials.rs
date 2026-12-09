@@ -394,11 +394,13 @@ mod secret_service {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
+    use futures_util::StreamExt;
     use ppvpn_client::PlatformError;
-    use zbus::export::futures_util::StreamExt;
     use zbus::message::Type as MessageType;
-    use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Value};
-    use zbus::{Connection, MatchRule, Message, MessageStream};
+    use zbus::{
+        Connection, DBusError, DynamicType, MatchRule, Message, MessageStream, OwnedObjectPath,
+        OwnedVariant, Variant,
+    };
 
     use super::{failure, FileStore};
 
@@ -433,7 +435,7 @@ mod secret_service {
 
     impl From<zbus::Error> for Failure {
         fn from(error: zbus::Error) -> Self {
-            match error_name(&error) {
+            match error_name(&error).as_deref() {
                 Some(
                     "org.freedesktop.DBus.Error.ServiceUnknown"
                     | "org.freedesktop.DBus.Error.NameHasNoOwner",
@@ -462,16 +464,17 @@ mod secret_service {
         }
     }
 
-    fn error_name(error: &zbus::Error) -> Option<&str> {
+    fn error_name(error: &zbus::Error) -> Option<zbus::names::ErrorName<'_>> {
         match error {
-            zbus::Error::MethodError(name, _, _) => Some(name.as_str()),
+            zbus::Error::MethodError(name, _, _) => Some(name.as_ref()),
+            zbus::Error::FDO(error) => Some(error.name()),
             _ => None,
         }
     }
 
     fn missing_object(error: &zbus::Error) -> bool {
         matches!(
-            error_name(error),
+            error_name(error).as_deref(),
             Some(
                 "org.freedesktop.Secret.Error.NoSuchObject"
                     | "org.freedesktop.DBus.Error.UnknownObject"
@@ -596,10 +599,10 @@ mod secret_service {
                 SERVICE_PATH,
                 SERVICE_INTERFACE,
                 "OpenSession",
-                &("plain", Value::from("")),
+                &("plain", Variant::from("")),
             )
             .await?;
-            let (_, session): (OwnedValue, OwnedObjectPath) = reply.body().deserialize()?;
+            let (_, session): (OwnedVariant, OwnedObjectPath) = reply.body().deserialize()?;
             Ok(Self {
                 connection,
                 session,
@@ -671,13 +674,13 @@ mod secret_service {
         async fn prompt_result(
             &self,
             prompt: &OwnedObjectPath,
-        ) -> Result<Option<OwnedValue>, Failure> {
+        ) -> Result<Option<OwnedVariant>, Failure> {
             let rule = MatchRule::builder()
                 .msg_type(MessageType::Signal)
-                .path(prompt.as_str())?
-                .interface(PROMPT_INTERFACE)?
-                .member("Completed")?
-                .build();
+                .path(prompt.as_str())
+                .interface(PROMPT_INTERFACE)
+                .member("Completed")
+                .build()?;
             let mut completed = MessageStream::for_match_rule(rule, &self.connection, None).await?;
             // No parent window to attach the prompt to.
             self.call(prompt.as_str(), PROMPT_INTERFACE, "Prompt", &("",))
@@ -686,17 +689,17 @@ mod secret_service {
                 .next()
                 .await
                 .ok_or_else(|| Failure::Failed("the prompt ended without an answer".into()))??;
-            let (dismissed, result): (bool, OwnedValue) = signal.body().deserialize()?;
+            let (dismissed, result): (bool, OwnedVariant) = signal.body().deserialize()?;
             Ok((!dismissed).then_some(result))
         }
 
         /// CreateItem in `collection`, replacing the matching item.
         async fn create_item(&self, collection: &str, blob: &[u8]) -> zbus::Result<Message> {
             let properties = HashMap::from([
-                ("org.freedesktop.Secret.Item.Label", Value::from(LABEL)),
+                ("org.freedesktop.Secret.Item.Label", Variant::from(LABEL)),
                 (
                     "org.freedesktop.Secret.Item.Attributes",
-                    Value::from(attributes()),
+                    Variant::from(attributes()),
                 ),
             ]);
             let secret = (&self.session, Vec::<u8>::new(), blob, CONTENT_TYPE);
@@ -755,7 +758,7 @@ mod secret_service {
     /// a collection: unlocked first, and created when there is none yet.
     async fn save(blob: &[u8]) -> Result<(), Failure> {
         let secrets = Secrets::open().await?;
-        let default = OwnedObjectPath::try_from(DEFAULT_COLLECTION).map_err(zbus::Error::from)?;
+        let default = OwnedObjectPath::try_from(DEFAULT_COLLECTION)?;
         match secrets.unlock(vec![default]).await {
             Ok(true) | Err(Failure::Missing(_)) => {}
             Ok(false) => return Err(Failure::Locked),
@@ -779,7 +782,7 @@ mod secret_service {
     async fn create_default_collection(secrets: &Secrets) -> Result<OwnedObjectPath, Failure> {
         let properties = HashMap::from([(
             "org.freedesktop.Secret.Collection.Label",
-            Value::from("Default keyring"),
+            Variant::from("Default keyring"),
         )]);
         let reply = secrets
             .call(
@@ -799,7 +802,7 @@ mod secret_service {
             .prompt_result(&prompt)
             .await?
             .ok_or(Failure::Locked)?;
-        OwnedObjectPath::try_from(created).map_err(|error| zbus::Error::from(error).into())
+        Ok(OwnedObjectPath::try_from(created)?)
     }
 
     /// Deletes the matching unlocked items, as libsecret's clear does.
@@ -816,5 +819,47 @@ mod secret_service {
             }
         }
         Ok(())
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn reply_error(name: &str) -> zbus::Error {
+            let call = Message::method_call(SERVICE_PATH, "OpenSession")
+                .build(&())
+                .unwrap();
+            Message::error(&call.header(), name)
+                .build(&"test error")
+                .unwrap()
+                .into()
+        }
+
+        #[test]
+        fn keyring_distinguishes_standard_bus_and_secret_service_errors() {
+            for name in [
+                "org.freedesktop.DBus.Error.ServiceUnknown",
+                "org.freedesktop.DBus.Error.NameHasNoOwner",
+            ] {
+                assert!(matches!(
+                    Failure::from(reply_error(name)),
+                    Failure::Unavailable(_)
+                ));
+            }
+            for name in [
+                "org.freedesktop.DBus.Error.UnknownObject",
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                "org.freedesktop.Secret.Error.NoSuchObject",
+            ] {
+                assert!(missing_object(&reply_error(name)));
+            }
+            assert!(matches!(
+                Failure::from(reply_error("org.freedesktop.Secret.Error.IsLocked")),
+                Failure::Locked
+            ));
+            assert!(matches!(
+                Failure::from(reply_error("org.freedesktop.DBus.Error.AccessDenied")),
+                Failure::Failed(_)
+            ));
+        }
     }
 }
