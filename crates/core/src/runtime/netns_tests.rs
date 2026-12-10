@@ -331,7 +331,6 @@ async fn an_inbound_connection_from_the_lan_completes_while_the_tun_runs() {
     let engine = Engine::new(EngineConfig::new(Role::Tun, Platform::Linux, &dir))
         .await
         .expect("an engine");
-    engine.enable_routing_for_test();
     let profile = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../testdata/golden/contract/profiles/base.json"
