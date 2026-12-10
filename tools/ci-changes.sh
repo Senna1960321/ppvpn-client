@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # What a pull request or a main push changes: prints `name=true|false` lines
-# for $GITHUB_OUTPUT.
+# for $GITHUB_OUTPUT. The Flutter matrix passes its runner OS as argument 1.
 #   code  anything outside docs/ and Markdown. ci.yml's jobs skip their
 #         build and test steps when it is false (the jobs still run and
 #         report, so a docs-only pull request passes quickly).
@@ -10,7 +10,8 @@
 #         (crates/service), what its macOS packaging takes from apps/macos
 #         (the scripts, the push agent and what it builds from, the
 #         LaunchAgent, the .pkg's postinstall), the dependencies or the
-#         workflows. ci.yml's flutter job builds only when it is true.
+#         workflows. For the Windows matrix leg this also includes the
+#         WinSparkle build inputs and window_manager layout hook.
 #         Outside apps/flutter/rust/ it does not set code: a
 #         change to the Flutter app's Dart, scripts or assets runs only the
 #         flutter job (and lint's sensitive check, which always runs). Its
@@ -68,7 +69,7 @@ files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" \
 n=$(grep -c . <<<"$files" || true)
 (( n > 0 && n < 300 )) || all
 
-code=false flutter=false deps=false lock=false macpkg=false memory=false tunnel=false android=false
+code=false flutter=false deps=false lock=false macpkg=false memory=false tunnel=false android=false windows_flutter=false
 while IFS= read -r f; do
   case $f in
     *.md) ;;
@@ -103,10 +104,15 @@ while IFS= read -r f; do
     apps/macos/LaunchAgents/* | apps/macos/packaging/* | apps/macos/project.yml)
       flutter=true code=true ;;
     tools/desktop/macos/*) flutter=true code=true ;;
+    tools/desktop/windows/build-winsparkle.ps1 | tools/desktop/windows/winsparkle-*.patch | \
+    tools/desktop/windows/update_fullscreen.h | tools/desktop/windows/window-manager-hidden-layout.cmake)
+      windows_flutter=true code=true ;;
     apps/* | tools/desktop/*) code=true ;;
     *) code=true ;;
   esac
 done <<<"$files"
+if [[ $flutter == true || $tunnel == true ]]; then android=true; fi
+if [[ ${1:-} == Windows && $windows_flutter == true ]]; then flutter=true; fi
 echo "code=$code"
 echo "flutter=$flutter"
 echo "deps=$deps"
@@ -114,8 +120,4 @@ echo "lock=$lock"
 echo "macpkg=$macpkg"
 echo "memory=$memory"
 echo "tunnel=$tunnel"
-if [ "$android" = true ] || [ "$flutter" = true ] || [ "$tunnel" = true ]; then
-  echo "android=true"
-else
-  echo "android=false"
-fi
+echo "android=$android"
