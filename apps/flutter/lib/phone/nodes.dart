@@ -434,7 +434,7 @@ class _SearchFieldState extends State<_SearchField> {
   }
 }
 
-/// The regions as chips (34 high), scrolling sideways; 全部 first.
+/// Region pills scroll sideways, with a 34-high face centered in each touch target.
 class _RegionChips extends StatelessWidget {
   const _RegionChips({
     required this.regions,
@@ -457,23 +457,25 @@ class _RegionChips extends StatelessWidget {
         selected: on,
         label: text,
         radius: 17,
-        builder: (context, _) => AnimatedContainer(
-          duration: Tokens.motion(context, Tokens.motionFast),
-          curve: Tokens.motionFastCurve,
-          height: 34,
-          padding: const EdgeInsets.symmetric(horizontal: 15),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: on ? t.accent : t.phoneSunk,
-            borderRadius: BorderRadius.circular(17),
-          ),
-          child: Text(
-            text,
-            style: t.phoneBody.copyWith(
-              fontSize: 14,
-              height: 20 / 14,
-              fontWeight: on ? FontWeight.w600 : FontWeight.w500,
-              color: on ? t.onAccent : t.t2,
+        builder: (context, _) => Center(
+          child: AnimatedContainer(
+            duration: Tokens.motion(context, Tokens.motionFast),
+            curve: Tokens.motionFastCurve,
+            height: 34,
+            padding: const EdgeInsets.symmetric(horizontal: 15),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: on ? t.accent : t.phoneSunk,
+              borderRadius: BorderRadius.circular(17),
+            ),
+            child: Text(
+              text,
+              style: t.phoneBody.copyWith(
+                fontSize: 14,
+                height: 20 / 14,
+                fontWeight: on ? FontWeight.w600 : FontWeight.w500,
+                color: on ? t.onAccent : t.t2,
+              ),
             ),
           ),
         ),
@@ -481,7 +483,7 @@ class _RegionChips extends StatelessWidget {
     }
 
     return SizedBox(
-      height: 34,
+      height: Tokens.phoneControl,
       child: ListView(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: Tokens.phonePadding),
