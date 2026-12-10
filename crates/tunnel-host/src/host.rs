@@ -266,15 +266,20 @@ pub(crate) fn start_with(
     Ok(())
 }
 
+async fn shut_down_engine(engine: Engine, log: Arc<HostLog>) {
+    if let Err(error) = engine.shutdown().await {
+        log.line(&format!(
+            "engine shutdown: {}: {}",
+            error.code, error.message
+        ));
+    }
+}
+
 pub(crate) fn stop() {
     stop_using(|host| {
         let _ = host.shutdown.send(true);
-        if let Err(error) = host.runtime.block_on(host.engine.shutdown()) {
-            host.log.line(&format!(
-                "engine shutdown: {}: {}",
-                error.code, error.message
-            ));
-        }
+        host.runtime
+            .block_on(shut_down_engine(host.engine, host.log));
         host.runtime.shutdown_timeout(RUNTIME_SHUTDOWN);
     });
 }
@@ -354,11 +359,21 @@ fn stop_with_executor(
             Err(error) => {
                 let _ = host.shutdown.send(true);
                 host.log.line(&format!(
-                    "shutdown worker: {error}; stopping the runtime in background"
+                    "shutdown worker: {error}; shutting down the engine on the host runtime"
                 ));
-                // Tokio's nonblocking shutdown is valid in a caller's
-                // runtime too. Completion still cancels/drains the native
-                // callback before the caller may free its context.
+                // The caller may be inside another Tokio runtime. Run engine
+                // teardown on the host's existing workers and wait for its
+                // state directory to be released before completing the stop.
+                let shutdown = shut_down_engine(host.engine, host.log.clone());
+                let (done, finished) = std::sync::mpsc::channel();
+                host.runtime.spawn(async move {
+                    shutdown.await;
+                    let _ = done.send(());
+                });
+                if finished.recv().is_err() {
+                    host.log
+                        .line("engine shutdown task ended without completing");
+                }
                 host.runtime.shutdown_background();
             }
         }
@@ -783,6 +798,9 @@ mod tests {
             tun.as_raw_fd(),
         )
         .unwrap();
+        // A sibling host operation can still own an engine handle while stop
+        // returns. Directory release must follow explicit engine shutdown.
+        let _old_engine = engine().unwrap().1;
         let stop = || {
             stop_with_executor(
                 |_| panic!("no shutdown task can run without its worker"),
