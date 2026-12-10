@@ -1,8 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/material.dart' show MaterialApp;
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ppvpn_flutter/app_state.dart';
+import 'package:ppvpn_flutter/phone/overview.dart';
+import 'package:ppvpn_flutter/settings.dart';
 import 'package:ppvpn_flutter/src/rust/api.dart' as rust;
 import 'package:ppvpn_flutter/src/rust/frb_generated.dart';
 import 'package:ppvpn_flutter/vpn.dart';
@@ -29,9 +33,9 @@ class ConnectionApi implements RustLibApi {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-rust.UiSnapshot snapshot() => const rust.UiSnapshot(
+rust.UiSnapshot snapshot({rust.UiProfile profile = rust.UiProfile.loading}) => rust.UiSnapshot(
   auth: rust.UiAuth.signedIn,
-  profile: rust.UiProfile.loading,
+  profile: profile,
   profilePrevious: false,
   phase: rust.UiPhase.off,
   standardReady: false,
@@ -127,6 +131,40 @@ void main() {
     await app.connect();
     expect(calls, ['prepare']);
     expect(api.connectionCalls, 0);
+  });
+
+  for (final (language, hint) in [
+    (rust.UiLanguage.english, 'VPN permission is required. Tap Connect again and allow the system request.'),
+    (rust.UiLanguage.chinese, '连接需要 VPN 权限。请再次点击连接，并在系统提示中允许。'),
+  ]) {
+    testWidgets('Android shows the permission hint in ${language.name} when the user declines', (tester) async {
+      final previousLanguage = Settings.language.value;
+      Settings.language.value = language;
+      addTearDown(() => Settings.language.value = previousLanguage);
+      app = AppState.fixed(snapshot(profile: rust.UiProfile.ready), useSystemVpn: true);
+      await tester.pumpWidget(MaterialApp(
+        home: PhoneOverview(app: app, bell: const SizedBox.shrink(), onNodes: () {}),
+      ));
+      final connect = find.byKey(const ValueKey('connect'));
+      permission = Completer<bool>()..complete(false);
+      await tester.tap(connect);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text(hint), findsOneWidget);
+      expect(calls, ['prepare']);
+      expect(api.connectionCalls, 0);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  test('approval after a denial clears the permission hint', () async {
+    permission = Completer<bool>()..complete(false);
+    await app.connect();
+    expect(SystemVpn.permissionDenied.value, isTrue);
+    permission = Completer<bool>()..complete(true);
+    api.connecting = () async {};
+    await app.connect();
+    expect(SystemVpn.permissionDenied.value, isFalse);
+    expect(api.connectionCalls, 1);
   });
 
   test('successful connection keeps its native VPN', () async {
@@ -279,6 +317,30 @@ void main() {
     await pending;
     expect(calls, ['prepare']);
     expect(api.connectionCalls, 0);
+  });
+
+  test('late rejection after disconnect does not show a permission hint', () async {
+    permission = Completer<bool>();
+    final pending = app.connect();
+    await Future<void>.delayed(Duration.zero);
+    await app.disconnect();
+    permission!.complete(false);
+    await pending;
+    expect(SystemVpn.permissionDenied.value, isFalse);
+    expect(api.connectionCalls, 0);
+  });
+
+  test('late rejection after a newer approval does not show a permission hint', () async {
+    final first = permission = Completer<bool>();
+    final pending = app.connect();
+    await Future<void>.delayed(Duration.zero);
+    permission = Completer<bool>()..complete(true);
+    api.connecting = () async {};
+    await app.connect();
+    first.complete(false);
+    await pending;
+    expect(SystemVpn.permissionDenied.value, isFalse);
+    expect(api.connectionCalls, 1);
   });
 
   test('disconnect invalidates permission before waiting for the Rust client', () async {

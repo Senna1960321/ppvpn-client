@@ -28,6 +28,9 @@ class SystemVpn {
   /// As last reported; off until the platform says otherwise.
   static final ValueNotifier<VpnState> state = ValueNotifier(VpnState.off);
 
+  /// Android's system consent dialog returned without granting VPN permission.
+  static final permissionDenied = ValueNotifier(false);
+
   static StreamSubscription<Object?>? _subscription;
   static int _request = 0;
   static int _attempt = 0;
@@ -48,9 +51,16 @@ class SystemVpn {
   /// tear down a successful or still-pending sibling.
   static Future<void> connect(Future<void> Function() connectClient) async {
     final attempt = ++_request;
-    if (!await prepare() || attempt < _attempt) return;
+    final allowed = await prepare();
+    if (attempt < _attempt) return;
+    if (!allowed) {
+      // iOS also returns false for configuration errors unrelated to consent.
+      if (defaultTargetPlatform == TargetPlatform.android) permissionDenied.value = true;
+      return;
+    }
     // A rejected/busy permission request must not supersede an earlier dialog.
     _attempt = attempt;
+    permissionDenied.value = false;
     _NativeStart? started;
     try {
       final current = await _native(() async {
@@ -119,7 +129,10 @@ class SystemVpn {
   }
 
   /// Called as soon as disconnect is requested, before the client stops.
-  static void cancelPending() => _attempt = ++_request;
+  static void cancelPending() {
+    _attempt = ++_request;
+    permissionDenied.value = false;
+  }
 
   static Future<void> _stopNative() async {
     if (state.value != VpnState.off) {
