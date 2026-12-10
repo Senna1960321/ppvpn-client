@@ -19,6 +19,7 @@ import '../pages/overview.dart';
 import '../src/rust/api.dart' as rust;
 import '../strings.dart';
 import '../theme.dart';
+import '../vpn.dart';
 import '../widgets.dart';
 import 'phone.dart';
 
@@ -185,17 +186,26 @@ class _ConnectionCard extends StatelessWidget {
                   ),
                   const SizedBox(height: 6),
                   _Orb(app: app, snapshot: snapshot, tone: tone),
-                  Reveal(
-                    child: detail == null
-                        ? null
-                        : Padding(
-                            padding: const EdgeInsets.only(top: 4),
-                            child: Text(
-                              detail,
-                              textAlign: TextAlign.center,
-                              style: t.phoneNote.copyWith(color: t.t2),
-                            ),
-                          ),
+                  ValueListenableBuilder(
+                    valueListenable: SystemVpn.permissionDenied,
+                    builder: (context, denied, _) {
+                      final hint = denied ? S.current('vpnPermissionHint') : detail;
+                      return Reveal(
+                        child: hint == null
+                            ? null
+                            : Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Semantics(
+                                  liveRegion: denied,
+                                  child: Text(
+                                    hint,
+                                    textAlign: TextAlign.center,
+                                    style: t.phoneNote.copyWith(color: denied ? t.warn : t.t2),
+                                  ),
+                                ),
+                              ),
+                      );
+                    },
                   ),
                   Reveal(
                     child:
