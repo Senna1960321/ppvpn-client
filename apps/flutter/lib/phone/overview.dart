@@ -19,6 +19,7 @@ import '../pages/overview.dart';
 import '../src/rust/api.dart' as rust;
 import '../strings.dart';
 import '../theme.dart';
+import '../vpn.dart';
 import '../widgets.dart';
 import 'phone.dart';
 
@@ -73,7 +74,6 @@ class PhoneOverview extends StatelessWidget {
   );
 
   Widget _page(BuildContext context, rust.UiSnapshot snapshot) {
-    final problem = ProblemCard.of(app, snapshot);
     return ListView(
       padding: phoneScrollPadding(context),
       children: [
@@ -89,14 +89,27 @@ class PhoneOverview extends StatelessWidget {
               : null,
         ),
         _ConnectionCard(app: app, snapshot: snapshot),
-        Reveal(
-          id: problem?.title,
-          child: problem == null
-              ? null
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [const SizedBox(height: 12), problem],
-                ),
+        ValueListenableBuilder(
+          valueListenable: SystemVpn.state,
+          builder: (context, state, _) {
+            final problem = state == VpnState.revoked
+                ? ProblemCard(
+                    warn: true,
+                    title: S.current('vpnRevoked'),
+                    description: S.current('vpnRevokedHint'),
+                    actions: const [],
+                  )
+                : ProblemCard.of(app, snapshot);
+            return Reveal(
+              id: problem?.title,
+              child: problem == null
+                  ? null
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [const SizedBox(height: 12), problem],
+                    ),
+            );
+          },
         ),
         const SizedBox(height: 12),
         _NodeCard(app: app, snapshot: snapshot, onNodes: onNodes),

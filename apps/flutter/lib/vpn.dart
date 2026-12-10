@@ -13,7 +13,11 @@ const _methods = MethodChannel('com.peakpassvpn.ppvpn/vpn');
 const _events = EventChannel('com.peakpassvpn.ppvpn/vpn-state');
 
 /// The system VPN's state as the platform reports it.
-enum VpnState { off, connecting, on, disconnecting }
+enum VpnState {
+  off, connecting, on, disconnecting, revoked;
+
+  bool get stopped => this == off || this == revoked;
+}
 
 /// Client actions sharing one native start. Any successful action establishes
 /// it; a failed sibling may only clean up once every pending action has failed.
@@ -55,7 +59,7 @@ class SystemVpn {
     try {
       final current = await _native(() async {
         if (attempt != _attempt) return false;
-        if (state.value == VpnState.off || state.value == VpnState.disconnecting) {
+        if (state.value.stopped || state.value == VpnState.disconnecting) {
           _started = started = _NativeStart();
           started!.pending.add(attempt);
           await start();
@@ -102,7 +106,10 @@ class SystemVpn {
 
   /// True once the user has allowed the VPN (the system asks the first
   /// time); false when they declined.
-  static Future<bool> prepare() async => await _methods.invokeMethod<bool>('prepare') ?? false;
+  static Future<bool> prepare() async {
+    if (state.value == VpnState.revoked) state.value = VpnState.off;
+    return await _methods.invokeMethod<bool>('prepare') ?? false;
+  }
 
   /// Connecting from here on, before the platform first reports it: a
   /// [stop] right after still reaches the service.
@@ -122,7 +129,7 @@ class SystemVpn {
   static void cancelPending() => _attempt = ++_request;
 
   static Future<void> _stopNative() async {
-    if (state.value != VpnState.off) {
+    if (!state.value.stopped) {
       state.value = VpnState.disconnecting;
       await _methods.invokeMethod<void>('stop');
     }

@@ -1,8 +1,11 @@
 package com.peakpassvpn.ppvpn
 
+import android.app.Activity
 import android.content.Intent
 import android.os.ParcelFileDescriptor
 import com.peakpassvpn.ppvpn.tunnel.TunnelHost
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.EventChannel
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
@@ -15,7 +18,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers.createNullProxy
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26, 35])
@@ -62,7 +68,75 @@ class TunnelServiceTest {
         }
     }
 
-    @Test fun queuedOldExitDoesNotStopANewerTunnel() {
+    @Test fun revokedStopIsBroadcastAndSurvivesTeardownUntilAnotherStart() {
+        val controller = Robolectric.buildService(TunnelService::class.java).create()
+        val service = controller.get()
+        val app = RuntimeEnvironment.getApplication()
+        fun states() = shadowOf(app).broadcastIntents
+            .filter { it.action == TunnelService.ACTION_STATE }
+            .map { it.getStringExtra(TunnelService.EXTRA_STATE) }
+        try {
+            setField(service, "state", TunnelService.STATE_ON)
+            service.onRevoke()
+            drain(service)
+            assertEquals(listOf("disconnecting", "revoked"), states())
+            // The Rust client can request cleanup after it loses its host.
+            service.onStartCommand(Intent().setAction(TunnelService.ACTION_STOP), 0, 1)
+            drain(service)
+        } finally {
+            controller.destroy()
+        }
+        assertEquals("revoked", states().last())
+        // No live service remains to answer the query from a recreated activity.
+        val activity = Robolectric.buildActivity(Activity::class.java).setup()
+        val plugin = VpnPlugin(activity.get(), createNullProxy(BinaryMessenger::class.java))
+        try {
+            val replay = mutableListOf<Any?>()
+            plugin.onListen(null, object : EventChannel.EventSink {
+                override fun success(value: Any?) { replay.add(value) }
+                override fun error(code: String, message: String?, details: Any?) = throw AssertionError(code)
+                override fun endOfStream() {}
+            })
+            assertEquals(listOf("revoked"), replay)
+        } finally {
+            plugin.close()
+            activity.destroy()
+        }
+
+        val next = Robolectric.buildService(TunnelService::class.java).create()
+        try {
+            next.get().onStartCommand(Intent().setAction(TunnelService.ACTION_START), 0, 1)
+            drain(next.get())
+            // The fake host has no settings. Its fresh start failure is a
+            // regular off, not a replay of the previous connection's revocation.
+            assertEquals(listOf("connecting", "off"), states().takeLast(2))
+            assertEquals("off", TunnelService.stoppedState(app))
+        } finally {
+            next.destroy()
+        }
+    }
+
+    @Test fun manualStopAndLateRevokeStayOff() {
+        val controller = Robolectric.buildService(TunnelService::class.java).create()
+        val service = controller.get()
+        try {
+            setField(service, "state", TunnelService.STATE_ON)
+            service.onStartCommand(Intent().setAction(TunnelService.ACTION_STOP), 0, 1)
+            drain(service)
+            service.onRevoke()
+            drain(service)
+            assertEquals("off", field(service, "state"))
+            assertEquals("off", TunnelService.stoppedState(RuntimeEnvironment.getApplication()))
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    private fun drain(service: TunnelService) {
+        (field(service, "worker") as ExecutorService).submit {}.get(5, TimeUnit.SECONDS)
+    }
+
+    @Test fun queuedOldCallbacksDoNotStopANewerTunnel() {
         val controller = Robolectric.buildService(TunnelService::class.java).create()
         val service = controller.get()
         val worker = field(service, "worker") as ExecutorService
@@ -92,6 +166,7 @@ class TunnelServiceTest {
             service.onStartCommand(Intent().setAction(TunnelService.ACTION_STOP), 0, 10)
             worker.execute { active(3) }
             old.onExit("old host exit")
+            service.onRevoke() // Also queued while generation 1 was still active.
             release.countDown()
             drain()
             assertEquals("old exit must not stop the new run", 1, TunnelHost.stops)

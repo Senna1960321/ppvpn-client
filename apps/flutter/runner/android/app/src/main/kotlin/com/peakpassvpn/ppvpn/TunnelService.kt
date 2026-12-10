@@ -17,6 +17,7 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.peakpassvpn.ppvpn.tunnel.TunnelHost
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -47,15 +48,16 @@ import org.json.JSONObject
 // network's addresses go to the host with its IPv6 ones: a global one
 // tells the engine the network reaches the IPv6 internet.
 class TunnelService : VpnService() {
-    // Written on the worker only; read by publish from any thread.
+    // Initialized at creation, then updated by the worker until teardown.
     @Volatile private var state = STATE_OFF
+    private val stopped get() = state == STATE_OFF || state == STATE_REVOKED
     /** The last start's id, for a stop from the host or the system. */
     @Volatile private var lastStartId = 0
     private val worker = Executors.newSingleThreadExecutor()
     private var tun: ParcelFileDescriptor? = null
     private var network: NetworkWatch? = null
-    // Worker-owned. A queued native exit must not stop a newer tunnel.
-    private var generation = 0L
+    // Advanced on the worker; callbacks capture it before their stop is queued.
+    @Volatile private var generation = 0L
 
     private val query = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = publish()
@@ -63,6 +65,7 @@ class TunnelService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        state = stoppedState(this)
         val filter = IntentFilter(ACTION_QUERY)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(query, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -76,13 +79,13 @@ class TunnelService : VpnService() {
         when (intent?.action) {
             ACTION_START -> run(::start)
             ACTION_STOP -> stop(startId)
-            else -> run { if (state == STATE_OFF) stopSelfResult(startId) }
+            else -> run { if (stopped) stopSelfResult(startId) }
         }
         return START_NOT_STICKY
     }
 
     /** Another VPN app took over, or the user revoked the permission. */
-    override fun onRevoke() = stop(lastStartId)
+    override fun onRevoke() = stop(lastStartId, generation, revoked = true)
 
     override fun onDestroy() {
         unregisterReceiver(query)
@@ -91,7 +94,7 @@ class TunnelService : VpnService() {
         run(::shutDown)
         worker.shutdown()
         worker.awaitTermination(SHUTDOWN_WAIT_S, TimeUnit.SECONDS)
-        set(STATE_OFF)
+        if (stopped) publish() else set(STATE_OFF)
         super.onDestroy()
     }
 
@@ -106,11 +109,15 @@ class TunnelService : VpnService() {
 
     /** On the worker. */
     private fun start() {
-        if (state != STATE_OFF) {
+        if (!stopped) {
             publish()
             return
         }
         generation += 1
+        val marker = revokedMarker(this)
+        if (!marker.delete() && marker.exists()) {
+            Log.w(TAG, "Could not clear the previous VPN revocation")
+        }
         set(STATE_CONNECTING)
         val failure = try {
             open()
@@ -178,12 +185,19 @@ class TunnelService : VpnService() {
     }
 
     /** Ends the service unless a start newer than [startId] came. */
-    private fun stop(startId: Int, hostGeneration: Long? = null) = run {
-        if (hostGeneration != null && hostGeneration != generation) return@run
-        if (state != STATE_OFF) {
+    private fun stop(startId: Int, expectedGeneration: Long? = null, revoked: Boolean = false) = run {
+        if (expectedGeneration != null && expectedGeneration != generation) return@run
+        if (!stopped) {
+            if (revoked) {
+                try {
+                    revokedMarker(this).createNewFile()
+                } catch (e: IOException) {
+                    Log.w(TAG, "Could not remember the VPN revocation", e)
+                }
+            }
             set(STATE_DISCONNECTING)
             shutDown()
-            set(STATE_OFF)
+            set(if (revoked) STATE_REVOKED else STATE_OFF)
         }
         stopSelfResult(startId)
     }
@@ -219,6 +233,7 @@ class TunnelService : VpnService() {
         const val ACTION_QUERY = "com.peakpassvpn.ppvpn.vpn.QUERY"
         const val EXTRA_STATE = "state"
         const val STATE_OFF = "off"
+        const val STATE_REVOKED = "revoked"
         const val STATE_CONNECTING = "connecting"
         const val STATE_ON = "on"
         const val STATE_DISCONNECTING = "disconnecting"
@@ -231,6 +246,13 @@ class TunnelService : VpnService() {
         private const val SOCKET_FILE = "tunnel.sock"
         private const val STATE_DIR = "tunnel-state"
         private const val SHUTDOWN_WAIT_S = 10L
+
+        // The UI and service run in separate processes. Only the service writes
+        // this empty marker; a fresh UI can read it after the service has exited.
+        private fun revokedMarker(context: Context) = File(context.noBackupFilesDir, "vpn-revoked")
+
+        fun stoppedState(context: Context): String =
+            if (revokedMarker(context).exists()) STATE_REVOKED else STATE_OFF
 
         fun intent(context: Context, action: String): Intent =
             Intent(context, TunnelService::class.java).setAction(action)

@@ -1,8 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/material.dart' show MaterialApp;
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ppvpn_flutter/app_state.dart';
+import 'package:ppvpn_flutter/phone/overview.dart';
+import 'package:ppvpn_flutter/settings.dart';
 import 'package:ppvpn_flutter/src/rust/api.dart' as rust;
 import 'package:ppvpn_flutter/src/rust/frb_generated.dart';
 import 'package:ppvpn_flutter/vpn.dart';
@@ -29,9 +33,9 @@ class ConnectionApi implements RustLibApi {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-rust.UiSnapshot snapshot() => const rust.UiSnapshot(
+rust.UiSnapshot snapshot({rust.UiProfile profile = rust.UiProfile.loading}) => rust.UiSnapshot(
   auth: rust.UiAuth.signedIn,
-  profile: rust.UiProfile.loading,
+  profile: profile,
   profilePrevious: false,
   phase: rust.UiPhase.off,
   standardReady: false,
@@ -330,6 +334,52 @@ void main() {
     await app.connect();
     expect(calls, ['prepare', 'start', 'stop']);
     expect(app.actionError.value, contains('PROFILE_REQUIRED'));
+  });
+
+  testWidgets('the phone explains a revoked VPN until the next connection', (tester) async {
+    const events = MethodChannel('com.peakpassvpn.ppvpn/vpn-state');
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(events, (_) async => null);
+    Future<void> report(String state) => binding.defaultBinaryMessenger.handlePlatformMessage(
+      events.name, events.codec.encodeSuccessEnvelope(state), null,
+    );
+    final previousLanguage = Settings.language.value;
+    Settings.language.value = rust.UiLanguage.english;
+    addTearDown(() => Settings.language.value = previousLanguage);
+    SystemVpn.listen();
+    app = AppState.fixed(snapshot(profile: rust.UiProfile.ready), useSystemVpn: true);
+    await tester.pumpWidget(MaterialApp(
+      home: PhoneOverview(app: app, bell: const SizedBox.shrink(), onNodes: () {}),
+    ));
+    final warning = find.text('VPN disconnected by Android');
+    await report('on');
+    await report('off'); // Ordinary stop on either platform.
+    await tester.pump();
+    expect(warning, findsNothing);
+
+    await report('revoked'); // Also the initial event after a background revocation.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(SystemVpn.state.value, VpnState.revoked);
+    expect(warning, findsOneWidget);
+    expect(find.textContaining('Another VPN may have taken over.'), findsOneWidget);
+    await report('connecting');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(warning, findsNothing);
+    await report('off');
+  });
+
+  test('cleanup keeps a revoked VPN stopped and another connection starts it', () async {
+    SystemVpn.state.value = VpnState.revoked;
+    await SystemVpn.stop();
+    expect(calls, isEmpty);
+    expect(SystemVpn.state.value, VpnState.revoked);
+
+    api.connecting = () async {};
+    await app.connect();
+    expect(calls, ['prepare', 'start']);
+    expect(api.connectionCalls, 1);
+    expect(SystemVpn.state.value, VpnState.on);
   });
 
   test('desktop actions do not call the native VPN channel', () async {

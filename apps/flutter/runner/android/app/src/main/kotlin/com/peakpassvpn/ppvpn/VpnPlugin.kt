@@ -17,9 +17,9 @@ import io.flutter.plugin.common.MethodChannel
 //   the user has allowed the VPN; the system asks the first time), start()
 //   and stop() of TunnelService.
 // - EventChannel com.peakpassvpn.ppvpn/vpn-state: TunnelService's state,
-//   off / connecting / on / disconnecting. TunnelService runs in its own
-//   process and broadcasts it within the package; a new listener gets off,
-//   then the service's state if it is running.
+//   off / connecting / on / disconnecting, or revoked when Android withdrew
+//   the VPN. A new listener gets the last stop reason, then the live
+//   service's state if it is running.
 class VpnPlugin(private val activity: Activity, messenger: BinaryMessenger) :
     EventChannel.StreamHandler {
     private val methods = MethodChannel(messenger, "com.peakpassvpn.ppvpn/vpn")
@@ -82,7 +82,7 @@ class VpnPlugin(private val activity: Activity, messenger: BinaryMessenger) :
             activity.registerReceiver(next, filter)
         }
         receiver = next
-        sink.success(TunnelService.STATE_OFF)
+        sink.success(TunnelService.stoppedState(activity))
         activity.sendBroadcast(Intent(TunnelService.ACTION_QUERY).setPackage(activity.packageName))
     }
 
