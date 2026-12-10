@@ -65,6 +65,65 @@ void main() {
     expect(find.text('Tokyo node'), findsNothing);
   }
 
+  testWidgets('region filters respond at both edges of the touch target', (
+    tester,
+  ) async {
+    await selectHongKong(tester);
+    final japan = find.text('Japan').first;
+    final face = find
+        .ancestor(of: japan, matching: find.byType(AnimatedContainer))
+        .first;
+    expect(tester.getSize(face).height, 34);
+    expect(tester.getSemantics(japan).rect.height, Tokens.phoneControl);
+    final edge = Tokens.phoneControl / 2 - 1;
+    await tester.tapAt(tester.getCenter(japan) - Offset(0, edge));
+    await tester.pumpAndSettle();
+    expect(find.text('Tokyo node'), findsOneWidget);
+    expect(find.text('Hong Kong node'), findsNothing);
+
+    await tester.tapAt(
+      tester.getCenter(find.text('Hong Kong').first) + Offset(0, edge),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Hong Kong node'), findsOneWidget);
+    expect(find.text('Tokyo node'), findsNothing);
+  });
+
+  testWidgets('dragging the filter row scrolls without selecting a chip', (
+    tester,
+  ) async {
+    await selectHongKong(tester);
+    app.nodes.value = [
+      hongKong,
+      tokyo,
+      for (var i = 1; i <= 6; i++) node('r$i', 'Node $i', 'Region $i'),
+    ];
+    await tester.pumpAndSettle();
+    final row = find.byWidgetPredicate(
+      (widget) =>
+          widget is ListView && widget.scrollDirection == Axis.horizontal,
+    );
+    final scrollable = find.descendant(
+      of: row,
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      find.text('Region 6'),
+      180,
+      scrollable: scrollable,
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester.state<ScrollableState>(scrollable).position.pixels,
+      greaterThan(0),
+    );
+    expect(find.text('Hong Kong node'), findsOneWidget);
+    await tester.tap(find.text('Region 6').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Node 6'), findsOneWidget);
+    expect(find.text('Hong Kong node'), findsNothing);
+  });
+
   testWidgets('removed region clears before single-region controls disappear', (
     tester,
   ) async {
