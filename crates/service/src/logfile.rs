@@ -15,6 +15,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use time::OffsetDateTime;
 
 /// Size cap of one log file.
 pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
@@ -154,17 +155,26 @@ impl RotatingLog {
 #[derive(Debug)]
 struct RotatingAppender {
     log: parking_lot::Mutex<RotatingLog>,
-    encoder: Box<dyn log4rs::encode::Encode>,
+}
+
+fn format_record(local_time: OffsetDateTime, record: &log::Record<'_>) -> String {
+    format!(
+        "[{} {:02}:{:02}:{:02}.{:03}][{}] {}\n",
+        local_time.date(),
+        local_time.hour(),
+        local_time.minute(),
+        local_time.second(),
+        local_time.millisecond(),
+        record.level(),
+        record.args()
+    )
 }
 
 impl log4rs::append::Append for RotatingAppender {
     fn append(&self, record: &log::Record) -> anyhow::Result<()> {
-        let mut line = Vec::new();
-        self.encoder.encode(
-            &mut log4rs::encode::writer::simple::SimpleWriter(&mut line),
-            record,
-        )?;
-        self.log.lock().write(&line)?;
+        let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let line = format_record(now, record);
+        self.log.lock().write(line.as_bytes())?;
         Ok(())
     }
 
@@ -180,14 +190,10 @@ pub fn init_service_logger() -> Result<PathBuf, Box<dyn std::error::Error>> {
 /// The same logger, writing to `<log_dir>/<name>` (the update runner's).
 pub fn init_logger(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     use log4rs::config::{Appender, Config, Root};
-    use log4rs::encode::pattern::PatternEncoder;
 
     let path = prepare_log_dir()?.join(name);
     let appender = RotatingAppender {
         log: parking_lot::Mutex::new(RotatingLog::open(&path, MAX_BYTES, KEEP_FILES)?),
-        encoder: Box::new(PatternEncoder::new(
-            "[{d(%Y-%m-%d %H:%M:%S%.3f)}][{l}] {m}\n",
-        )),
     };
     let config = Config::builder()
         .appender(Appender::builder().build("file", Box::new(appender)))
@@ -215,6 +221,22 @@ mod tests {
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn service_records_keep_local_time_milliseconds_and_message() {
+        let local_time = OffsetDateTime::UNIX_EPOCH
+            .to_offset(time::UtcOffset::from_hms(5, 45, 0).unwrap())
+            .replace_nanosecond(7_999_999)
+            .unwrap();
+        let record = log::Record::builder()
+            .level(log::Level::Warn)
+            .args(format_args!("update 42\nretry"))
+            .build();
+        assert_eq!(
+            format_record(local_time, &record),
+            "[1970-01-01 05:45:00.007][WARN] update 42\nretry\n"
+        );
     }
 
     #[test]
