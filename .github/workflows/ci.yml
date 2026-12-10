@@ -910,9 +910,9 @@ jobs:
     timeout-minutes: 90
     env:
       FRB_CODEGEN_VERSION: 2.13.0
-      # The backend the app is built for (#517): the GitHub variable, as
-      # release.yml's; ci-build.sh fails without it.
-      PPVPN_API_BASE_DEFAULT: ${{ vars.PPVPN_API_BASE }}
+      # Only packaged apps need a backend (#517). Exercise the Ubuntu
+      # checks with an empty address even when the variable is configured.
+      PPVPN_API_BASE_DEFAULT: ${{ matrix.os != 'ubuntu-latest' && vars.PPVPN_API_BASE || '' }}
     defaults:
       run:
         shell: bash
