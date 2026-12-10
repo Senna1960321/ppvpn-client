@@ -49,7 +49,7 @@
 - 正式后端的主机本来就是公开的，所以用变量；变量会原样出现在公开仓库的运行日志里。dev 后端的主机不能公开，所以 dev 构建读 secret，日志里会被遮住。不要把 dev 后端放进变量。
 - `desktop-release-stable` 里不设 `PPVPN_API_BASE`：stable 只读仓库变量。
 
-- 值为空时构建失败：`apps/flutter/scripts/ci-build.sh`（桌面、Android、iOS）、`tools/cli/build-release.sh`、`tools/desktop/ci/build-macos-native.sh` 都会检查。
+- 值为空时构建失败：`apps/flutter/scripts/ci-build.sh`（桌面、Android、iOS）、`tools/cli/build-release.sh`、`tools/desktop/ci/build-macos-native.sh` 都会检查。Flutter 的 `FLUTTER_TARGET=checks` 只生成绑定、分析代码并运行测试，无需配置后端地址。
 - 应用里，登录页只信任这个地址的同源 Origin（同时接受该同源地址或以 `/` 开头的同源相对路径 `verification_uri` / `verification_uri_complete`，统一解析到 `PPVPN_API_BASE` 的 Origin，见 #667），代理配置的规则集下载同样支持将 `/` 同源相对路径按 `PPVPN_API_BASE` 补全为绝对 `https` URL，增强模式的健康检查对它的主机做完整检查，应用打开的网页（购买、路由规则、手机「我的」里的页面）也从它推出。
 - 本地构建不设它时：Flutter 应用需要环境变量 `PPVPN_API_BASE`（或调试构建的设置项），CLI 按 dev 构建处理，也需要 `PPVPN_API_BASE`。
 - 换后端域名只改变量，不改代码。
