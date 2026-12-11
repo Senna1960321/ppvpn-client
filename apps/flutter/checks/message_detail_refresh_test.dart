@@ -1,0 +1,119 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:forui/forui.dart';
+import 'package:ppvpn_flutter/app_state.dart';
+import 'package:ppvpn_flutter/messages_state.dart';
+import 'package:ppvpn_flutter/pages/messages.dart';
+import 'package:ppvpn_flutter/sample.dart';
+import 'package:ppvpn_flutter/src/rust/api.dart';
+import 'package:ppvpn_flutter/src/rust/frb_generated.dart';
+import 'package:ppvpn_flutter/strings.dart';
+import 'package:ppvpn_flutter/theme.dart';
+
+class InboxApp extends AppState {
+  InboxApp(this.messages) : super.fixed(sampleState().snapshot.value);
+
+  @override
+  final MessagesState messages;
+}
+
+class InboxApi implements RustLibApi {
+  var page = Completer<UiMessagePage>();
+  final unread = <int>[];
+
+  @override
+  Future<UiMessagePage> crateApiNotifications({
+    required int page,
+    required int pageSize,
+  }) => this.page.future;
+
+  @override
+  Future<void> crateApiMarkNotificationUnread({required int id}) async =>
+      unread.add(id);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+UiMessage message(int id, {String? content}) => UiMessage(
+  id: id,
+  title: 'Title $id',
+  content: content ?? 'Body $id',
+  category: UiMessageCategory.other,
+  severity: UiMessageSeverity.normal,
+  read: true,
+  createdAt: '2026-12-10T00:00:00Z',
+);
+
+void main() {
+  testWidgets(
+    'desktop detail follows its message through reloads and closes when removed',
+    (tester) async {
+      final api = InboxApi();
+      RustLib.initMock(api: api);
+      addTearDown(RustLib.dispose);
+      final inbox = MessagesState(fixed: false, onError: fail);
+      final cached = [message(1), message(2)];
+      inbox.view.value = MessagesView(
+        items: cached,
+        loaded: true,
+        total: cached.length,
+      );
+      await tester.pumpWidget(
+        WidgetsApp(
+          color: Tokens.light.bg,
+          home: FTheme(
+            data: Tokens.light.forui,
+            child: MessagesPage(app: InboxApp(inbox)),
+          ),
+          pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
+            settings: settings,
+            pageBuilder: (context, _, _) => builder(context),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Title 2'));
+      await tester.pump();
+      expect(find.textContaining(RegExp(r'^\d+ / \d+$')), findsOneWidget);
+
+      api.page.complete(
+        UiMessagePage(
+          items: [
+            message(3),
+            message(1),
+            message(2, content: 'Refreshed detail'),
+          ],
+          total: 3,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Refreshed detail'), findsOneWidget);
+      expect(find.text('3 / 3'), findsOneWidget);
+      await tester.tap(find.text(S.current('markUnread')));
+      await tester.pump();
+      expect(api.unread, [2]);
+
+      api.page = Completer<UiMessagePage>();
+      final removed = inbox.reload();
+      api.page.complete(
+        UiMessagePage(items: [message(3), message(1)], total: 2),
+      );
+      await removed;
+      await tester.pump();
+      expect(find.textContaining(RegExp(r'^\d+ / \d+$')), findsNothing);
+      expect(find.text('Title 3'), findsOneWidget);
+
+      api.page = Completer<UiMessagePage>();
+      final restored = inbox.reload();
+      api.page.complete(UiMessagePage(items: cached, total: 2));
+      await restored;
+      await tester.pump();
+      expect(find.textContaining(RegExp(r'^\d+ / \d+$')), findsNothing);
+      expect(find.text('Title 2'), findsOneWidget);
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 100));
+    },
+  );
+}
