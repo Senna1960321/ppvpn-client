@@ -100,7 +100,8 @@ report core's `PROFILE_NOT_APPLIED`.
 - `use <node-id>` selects the node of new connections; open connections stay where they are. `ingress pin`
   takes effect at once and turns failover off for that node; `ingress auto` turns it back on. Core does not
   persist these choices: the CLI saves them to `settings.json` only after core accepted them, and passes them
-  with the next apply.
+  with the next apply. Concurrent mode, node and ingress changes are serialized with their settings writes,
+  including when a start or restart reapplies the profile.
 - `mode <rules|global>` applies the profile the daemon holds again with the new mode, then saves it; `--json`
   reports `"applied": true`. With nothing running, the mode is saved for the next start (`"applied": false`).
   When the held profile has expired, the CLI downloads a new one and applies that with the new mode. When

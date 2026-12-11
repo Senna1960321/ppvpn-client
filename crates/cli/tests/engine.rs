@@ -505,3 +505,51 @@ fn traffic_answers_with_a_reading_taken_after_the_question() {
         assert!(measured >= asked, "{traffic} predates {asked} ms");
     }
 }
+
+#[test]
+fn concurrent_choices_survive_the_next_start() {
+    let session = Session::new();
+    session.write_profile(&fixture());
+    session.ok(&["start"]);
+    let choices: &[&[&str]] = &[
+        &["use", SAN_JOSE],
+        &["ingress", "pin", TOKYO, "9002"],
+        &["ingress", "pin", SAN_JOSE, "9003"],
+    ];
+    let barrier = std::sync::Barrier::new(choices.len());
+    std::thread::scope(|scope| {
+        for &args in choices {
+            let barrier = &barrier;
+            let home = session.home.path();
+            scope.spawn(move || {
+                barrier.wait();
+                let output = std::process::Command::new(env!("CARGO_BIN_EXE_ppvpn"))
+                    .arg("--json")
+                    .args(args)
+                    .env_clear()
+                    .env("HOME", home)
+                    .env("XDG_STATE_HOME", home.join("state"))
+                    .env("XDG_CONFIG_HOME", home.join("config"))
+                    .env("TOKIO_WORKER_THREADS", "2")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+            });
+        }
+    });
+    assert_eq!(session.settings()["selected_node_id"], SAN_JOSE);
+    assert_eq!(
+        session.settings()["ingress_pins"],
+        json!({TOKYO: "9002", SAN_JOSE: "9003"})
+    );
+    let started = session.ok(&["start"]);
+    assert_eq!(started["selected_node_id"], SAN_JOSE);
+    for (id, pin) in [(TOKYO, "9002"), (SAN_JOSE, "9003")] {
+        let state = session.ok(&["ingress", id]);
+        assert_eq!(state["nodes"][0]["pinned_endpoint_key"], pin);
+    }
+}
