@@ -64,6 +64,31 @@ fn lenient_mode<'de, D: serde::Deserializer<'de>>(
 const MAX_SIZE: u64 = 64 << 10;
 
 impl Settings {
+    /// Serializes a live change and its saved choices across CLI processes.
+    /// The lock file stays in place while settings.json is atomically replaced.
+    pub(crate) fn lock(dir: &Path) -> Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let acquire = || -> io::Result<fs::File> {
+            ensure_private_dir(dir, true)?;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(dir.join("settings.lock"))?;
+            file.lock()?;
+            Ok(file)
+        };
+        acquire().map_err(|err| {
+            CliError::environment(
+                "SETTINGS_UNAVAILABLE",
+                format!("could not lock settings: {err}"),
+            )
+        })
+    }
+
     /// Reads the settings file; a missing file means defaults.
     pub fn load(path: &Path) -> Result<Settings> {
         let unreadable = |detail: String| {

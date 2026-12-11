@@ -142,10 +142,9 @@ fn completion(shell: &str, out: &mut Printer) -> std::io::Result<()> {
 
 fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer) -> Result<()> {
     let paths = Paths::resolve(env)?;
-    let settings = Settings::load(&paths.settings)?;
     let io = |err: std::io::Error| CliError::new(Exit::Other, "OUTPUT_FAILED", err.to_string());
     let Some(mode) = mode.and_then(RoutingMode::parse) else {
-        let mode = settings.routing_mode.as_str();
+        let mode = Settings::load(&paths.settings)?.routing_mode.as_str();
         return out
             .success(
                 &json!({"ok": true, "routing_mode": mode}),
@@ -153,6 +152,8 @@ fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer)
             )
             .map_err(io);
     };
+    let _lock = Settings::lock(&paths.config_dir)?;
+    let settings = Settings::load(&paths.settings)?;
     // A running instance takes the mode first; when it refuses, the saved
     // mode stays what is live.
     let applied = match queries::set_routing_mode(&paths, mode) {
@@ -384,6 +385,7 @@ fn start(
         // Fetch the profile before touching the daemon, so a missing login
         // or an unreachable backend never stops a running instance.
         let profile = load_profile(env, hooks, &config).await?;
+        let lock = Settings::lock(&paths.config_dir)?;
         let request = apply_request(profile, &Settings::load(&paths.settings)?, &config);
         if restart {
             stop_daemon(&paths).await?;
@@ -404,6 +406,7 @@ fn start(
                     return Err(err);
                 }
             }
+            drop(lock); // Foreground serving may last until the user stops the daemon.
             return serve
                 .await
                 .map_err(|e| CliError::new(Exit::Other, "INTERNAL_ERROR", e.to_string()))?;
