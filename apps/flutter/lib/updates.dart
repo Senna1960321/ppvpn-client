@@ -241,9 +241,11 @@ class Updates {
         if (available && autoUpdate.value == true) await _prepare();
         await _promptChecks();
       }
-      if (_silent && _prepared == rust.UiSilentPrepared.ready && await _idle()) {
+      if (readyAtQuit && await _idle()) {
+        // A user quit or a preference change can win the visibility check.
+        if (_quitting) return;
         // Refused or let go: the package is checked again in an hour.
-        if (!await _installIdle()) _due = DateTime.now().add(const Duration(hours: 1));
+        if (readyAtQuit && !await _installIdle()) _due = DateTime.now().add(const Duration(hours: 1));
       }
     }
   }
@@ -267,23 +269,28 @@ class Updates {
       return false;
     });
     _idleRequest = request;
-    final accepted = await request;
-    _idleRequest = null;
-    if (!accepted) {
-      _prepared = null;
-      return false;
+    try {
+      if (!await request) {
+        _prepared = null;
+        return false;
+      }
+      // Keep the accepted request visible to quitting() until the final
+      // window check finishes. Only one of the two paths should exit the app.
+      if (_quitting) return true;
+      final idle = await _idle();
+      if (_quitting) return true;
+      if (!idle || !readyAtQuit) {
+        rust.clearStartHidden();
+        _prepared = null;
+        // The service waits a minute for the app to exit, then opens the app
+        // again, which comes here as another launch.
+        _quietUntil = DateTime.now().add(const Duration(seconds: 90));
+        return false;
+      }
+      _quitting = true;
+    } finally {
+      _idleRequest = null;
     }
-    // Quitting meanwhile: quit() goes on, the service installs.
-    if (_quitting) return true;
-    if (!await _idle()) {
-      rust.clearStartHidden();
-      _prepared = null;
-      // The service waits a minute for the app to exit, then opens the app
-      // again, which comes here as another launch.
-      _quietUntil = DateTime.now().add(const Duration(seconds: 90));
-      return false;
-    }
-    _quitting = true;
     await _quit();
     return true;
   }
