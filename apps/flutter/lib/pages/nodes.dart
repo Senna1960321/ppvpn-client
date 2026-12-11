@@ -46,6 +46,11 @@ class _NodesPageState extends State<NodesPage> {
       return ValueListenableBuilder(
         valueListenable: app.nodes,
         builder: (context, nodes, _) {
+          // A refreshed profile can remove the inspected row. Follow the
+          // current node again, even if the removed ID later reappears.
+          if (_selectedRow != null && app.nodeById(_selectedRow) == null) {
+            _selectedRow = null;
+          }
           if (nodes.isEmpty) {
             return snapshot.profile == rust.UiProfile.invalid
                 ? const _InvalidEmpty()
