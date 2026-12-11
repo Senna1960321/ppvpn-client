@@ -59,7 +59,7 @@ class LogTail {
   Uint8List _carry = Uint8List(0);
 
   /// The lines added since the previous call; [reset] when the file got
-  /// shorter (cut or replaced): what was shown before is gone.
+  /// shorter or disappeared: what was shown before is gone.
   Future<({List<String> lines, bool reset})> poll() async {
     const none = <String>[];
     final file = File(path);
@@ -83,8 +83,14 @@ class LogTail {
       } finally {
         await raf.close();
       }
+    } on PathNotFoundException {
+      // The previous file is gone. A replacement at this path starts at zero.
+      reset = reset || _offset != 0;
+      _offset = 0;
+      _carry = Uint8List(0);
+      return (lines: none, reset: reset);
     } on FileSystemException {
-      // Not written yet (no such day), or removed by the log retention.
+      // For a transient read error, keep the cursor and the displayed lines.
       return (lines: none, reset: reset);
     }
     final skipped = start > _offset;
