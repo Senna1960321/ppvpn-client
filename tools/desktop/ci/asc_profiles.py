@@ -75,8 +75,7 @@ def token(key_id, issuer, p8, now=None):
     return f"{signing_input}.{b64url(der_to_raw(der))}"
 
 
-def call(bearer, path, query=None, body=None):
-    url = f"{API}{path}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
+def request_json(bearer, url, body=None):
     headers = {"Authorization": f"Bearer {bearer}"}
     data = None
     if body is not None:
@@ -85,14 +84,28 @@ def call(bearer, path, query=None, body=None):
     request = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            return json.load(response)["data"]
+            return json.load(response)
     except urllib.error.HTTPError as error:
-        raise SystemExit(f"{request.method} {path}: HTTP {error.code}: {error.read().decode(errors='replace')[:2000]}")
+        raise SystemExit(f"{request.method} {urllib.parse.urlsplit(url).path}: HTTP {error.code}: "
+                         f"{error.read().decode(errors='replace')[:2000]}")
+
+
+def resources(bearer, path, query):
+    url = f"{API}{path}?{urllib.parse.urlencode(query)}"
+    while True:
+        page = request_json(bearer, url)
+        yield from page["data"]
+        next_link = page.get("links", {}).get("next")
+        if not next_link:
+            return
+        url = urllib.parse.urljoin(url, next_link)
+        if urllib.parse.urlsplit(url)[:2] != urllib.parse.urlsplit(API)[:2]:
+            raise SystemExit("unexpected origin for App Store Connect pagination")
 
 
 def find_profile(name, bearer):
     """The active App Store profile with exactly this name, or None."""
-    data = call(bearer, "/v1/profiles", {
+    data = resources(bearer, "/v1/profiles", {
         "filter[name]": name,
         "filter[profileState]": "ACTIVE",
         "filter[profileType]": "IOS_APP_STORE",
@@ -105,7 +118,7 @@ def find_profile(name, bearer):
 
 
 def find_one(bearer, path, query, keep, what):
-    found = [item for item in call(bearer, path, query) if keep(item["attributes"])]
+    found = [item for item in resources(bearer, path, query) if keep(item["attributes"])]
     if len(found) != 1:
         raise SystemExit(f"{len(found)} {what}, need exactly 1")
     return found[0]["id"]
@@ -119,14 +132,14 @@ def create_profile(name, bundle, serial, bearer):
     certificate_id = find_one(bearer, "/v1/certificates", {"filter[certificateType]": "DISTRIBUTION"},
                               lambda a: a["serialNumber"].lstrip("0").upper() == serial.lstrip("0").upper(),
                               f"Apple Distribution certificates with serial {serial}")
-    return call(bearer, "/v1/profiles", body={"data": {
+    return request_json(bearer, f"{API}/v1/profiles", body={"data": {
         "type": "profiles",
         "attributes": {"name": name, "profileType": "IOS_APP_STORE"},
         "relationships": {
             "bundleId": {"data": {"type": "bundleIds", "id": bundle_id}},
             "certificates": {"data": [{"type": "certificates", "id": certificate_id}]},
         },
-    }})["attributes"]
+    }})["data"]["attributes"]
 
 
 def install(attributes, dirs=PROFILE_DIRS):
