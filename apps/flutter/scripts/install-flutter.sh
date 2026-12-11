@@ -28,6 +28,8 @@ if [ ! -x "$dir/flutter/bin/flutter" ]; then
   mkdir -p "$dir"
   case $archive in
     *.tar.xz) tar -xJf "$tmp/sdk" -C "$dir" ;;
+    # Git Bash may lack unzip or put GNU tar ahead of Windows' ZIP-capable tar.
+    stable/windows/*) "$(cygpath -S)/tar.exe" -xf "$tmp/sdk" -C "$dir" ;;
     *) unzip -q "$tmp/sdk" -d "$dir" ;;
   esac
   rm -rf "$tmp"
