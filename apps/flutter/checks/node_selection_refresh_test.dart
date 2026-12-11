@@ -1,8 +1,6 @@
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ppvpn_flutter/main.dart';
-import 'package:ppvpn_flutter/node_identity.dart';
 import 'package:ppvpn_flutter/pages/nodes.dart';
 import 'package:ppvpn_flutter/sample.dart';
 import 'package:ppvpn_flutter/strings.dart';
