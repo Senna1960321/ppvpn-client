@@ -89,7 +89,9 @@ for platform in "${PLATFORMS[@]}"; do
   [[ "$(field .version)" == "$VERSION" ]] || die "$platform: version is $(field .version), not $VERSION"
   [[ "$(field .build)" == "$VERSION.$BUILD" ]] || die "$platform: build is $(field .build), not $VERSION.$BUILD"
   [[ -n "$(field .min_os)" ]] || die "$platform: min_os is missing"
-  date -u -d "$(field .published_at)" +%s >/dev/null 2>&1 || die "$platform: published_at is not a time: $(field .published_at)"
+  published_at="$(field .published_at)"
+  [[ "$published_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] &&
+    date -u -d "$published_at" +%s >/dev/null 2>&1 || die "$platform: published_at is not a UTC timestamp: $published_at"
   file="$(field .file)"
   [[ "$file" =~ ^[A-Za-z0-9._+~-]+$ ]] || die "$platform: unexpected file name: $file"
   [[ -f "$DIR/$file" ]] || die "$platform: $file is missing"
