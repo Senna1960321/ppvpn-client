@@ -227,7 +227,7 @@ impl Command {
             return Err(CliError::argument("not a probe command"));
         };
         let timeout = parse_duration(timeout)
-            .filter(|t| !t.is_zero() && *t <= Duration::from_secs(120))
+            .filter(|t| *t >= Duration::from_millis(1) && *t <= Duration::from_secs(120))
             .ok_or_else(|| CliError::argument("probe timeout must be between 1ms and 2m"))?;
         match probe_type.as_str() {
             "entrance" => {

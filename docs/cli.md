@@ -149,7 +149,8 @@ ppvpn [--json] [--no-color] <command>
 
 Argument values are checked before any file, keychain, network or core access. For example, `probe` needs
 either one node ID or `--all` for entrance probes and exactly one node ID for availability probes, a timeout
-between 1 ms and 2 minutes, and a concurrency between 1 and 32.
+between 1 ms and 2 minutes, and a concurrency between 1 and 32. Each ingress gets its own timeout;
+the CLI allows enough time for the selected ingresses to run in batches of that concurrency.
 
 ## Output
 

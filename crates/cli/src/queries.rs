@@ -237,20 +237,10 @@ pub fn probe(
             )
             .with_node_ids(node_id.map(str::to_string).into_iter().collect());
             let data = runtime()?.block_on(async {
-                // Every node is probed in rounds of `concurrency`.
-                let nodes = match node_id {
-                    Some(_) => 1,
-                    None => client.call(Call::Status).await?["node_count"]
-                        .as_u64()
-                        .unwrap_or(1)
-                        .max(1),
-                };
-                let rounds = nodes.div_ceil(u64::from(concurrency)) as u32;
+                let nodes = client.call(Call::Nodes).await?;
+                let budget = entrance_budget(&nodes, node_id, timeout, concurrency);
                 client
-                    .call_within(
-                        Call::ProbeEntrances(request),
-                        timeout * rounds + PROBE_MARGIN,
-                    )
+                    .call_within(Call::ProbeEntrances(request), budget)
                     .await
             })?;
             let human = entrances_text(&data);
@@ -271,6 +261,26 @@ fn outcome(result: &Value) -> String {
         "" => "failed".to_string(),
         code => format!("failed ({code})"),
     }
+}
+
+/// Core bounds concurrency across individual ingresses of the selected nodes.
+fn entrance_budget(
+    nodes: &Value,
+    selected: Option<&str>,
+    timeout: Duration,
+    concurrency: u32,
+) -> Duration {
+    let ingresses: usize = nodes["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|node| selected.is_none_or(|id| node["id"].as_str() == Some(id)))
+        .filter_map(|node| node["ingresses"].as_array())
+        .map(Vec::len)
+        .sum();
+    // The control protocol bounds the size of the node list to MAX_MESSAGE.
+    let rounds = ingresses.max(1).div_ceil(concurrency as usize) as u32;
+    timeout * rounds + PROBE_MARGIN
 }
 
 fn availability_text(result: &Value) -> String {
@@ -519,6 +529,26 @@ pub fn pin(env: &Env, out: &mut Printer, node_id: &str, endpoint_key: Option<&st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entrance_deadline_counts_only_the_requested_ingresses_in_parallel_rounds() {
+        let nodes = json!({"nodes": [
+            {"id": "first", "ingresses": [{}, {}, {}, {}, {}]},
+            {"id": "second", "ingresses": [{}, {}]}
+        ]});
+        let per_ingress = Duration::from_secs(20);
+        for (selected, rounds) in [
+            (None, 4),
+            (Some("first"), 3),
+            (Some("second"), 1),
+            (Some("absent"), 1),
+        ] {
+            assert_eq!(
+                entrance_budget(&nodes, selected, per_ingress, 2),
+                rounds * per_ingress + PROBE_MARGIN
+            );
+        }
+    }
 
     #[test]
     fn proxy_urls_encode_the_credential_and_bracket_ipv6() {

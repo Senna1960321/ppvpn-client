@@ -140,6 +140,7 @@ fn arguments_are_checked_before_anything_else() {
         &["probe", "node", "--type", "ping"],
         &["probe", "--all", "--timeout", "3m"],
         &["probe", "--all", "--timeout", "0s"],
+        &["probe", "--all", "--timeout", "0.5ms"],
         &["probe", "--all", "--timeout", "soon"],
         &["probe", "--all", "--concurrency", "0"],
         &["probe", "--all", "--concurrency", "33"],
