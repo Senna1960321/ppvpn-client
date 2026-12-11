@@ -37,12 +37,18 @@ class PhoneNodes extends StatefulWidget {
 class _PhoneNodesState extends State<PhoneNodes> {
   rust.UiProbeMethod _method = rust.UiProbeMethod.icmp;
   bool _testing = false;
-  String _query = '';
+  final _search = TextEditingController();
 
   /// The region chip; null for 全部.
   String? _region;
 
   AppState get app => widget.app;
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
   Future<void> _testAll() async {
     setState(() => _testing = true);
@@ -120,7 +126,7 @@ class _PhoneNodesState extends State<PhoneNodes> {
         // A refreshed profile can remove the selected region. Clear it before
         // the single-region layout hides the controls for changing it.
         if (_region != null && !regions.contains(_region)) _region = null;
-        final query = _query.trim().toLowerCase();
+        final query = _search.text.trim().toLowerCase();
         final shown = [
           for (final node in nodes)
             if ((_region == null || node.exitRegion == _region) &&
@@ -158,7 +164,8 @@ class _PhoneNodesState extends State<PhoneNodes> {
                       12,
                     ),
                     child: _SearchField(
-                      onChanged: (value) => setState(() => _query = value),
+                      controller: _search,
+                      onChanged: (_) => setState(() {}),
                     ),
                   ),
                   if (regions.length > 1)
@@ -355,7 +362,9 @@ class _TestAllButton extends StatelessWidget {
 
 /// The search field: 44 high on the phone's sunk fill, radius 12.
 class _SearchField extends StatefulWidget {
-  const _SearchField({required this.onChanged});
+  const _SearchField({required this.controller, required this.onChanged});
+
+  final TextEditingController controller;
 
   final ValueChanged<String> onChanged;
 
@@ -364,12 +373,10 @@ class _SearchField extends StatefulWidget {
 }
 
 class _SearchFieldState extends State<_SearchField> {
-  final TextEditingController _controller = TextEditingController();
   final FocusNode _focus = FocusNode();
 
   @override
   void dispose() {
-    _controller.dispose();
     _focus.dispose();
     super.dispose();
   }
@@ -400,7 +407,7 @@ class _SearchFieldState extends State<_SearchField> {
                   alignment: Alignment.centerLeft,
                   children: [
                     ValueListenableBuilder(
-                      valueListenable: _controller,
+                      valueListenable: widget.controller,
                       builder: (context, value, _) => value.text.isEmpty
                           ? ExcludeSemantics(
                               child: Text(
@@ -412,7 +419,7 @@ class _SearchFieldState extends State<_SearchField> {
                           : const SizedBox(),
                     ),
                     EditableText(
-                      controller: _controller,
+                      controller: widget.controller,
                       focusNode: _focus,
                       style: style,
                       cursorColor: t.accent,

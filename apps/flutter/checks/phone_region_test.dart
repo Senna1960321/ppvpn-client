@@ -146,6 +146,27 @@ void main() {
     );
   });
 
+  testWidgets(
+    'node search remains visible and editable after the list reloads',
+    (tester) async {
+      await tester.pumpWidget(screen(app));
+      final field = find.byType(EditableText);
+      await tester.enterText(field, 'Tokyo');
+      await tester.pumpAndSettle();
+      expect(find.text('Hong Kong node'), findsNothing);
+      app.nodes.value = [];
+      await tester.pump();
+      app.nodes.value = [hongKong, tokyo];
+      await tester.pumpAndSettle();
+      expect(tester.widget<EditableText>(field).controller.text, 'Tokyo');
+      expect(find.text('Tokyo node'), findsOneWidget);
+      expect(find.text('Hong Kong node'), findsNothing);
+      await tester.enterText(field, '');
+      await tester.pumpAndSettle();
+      expect(find.text('Hong Kong node'), findsOneWidget);
+    },
+  );
+
   testWidgets('a removed region is not silently selected again on return', (
     tester,
   ) async {
