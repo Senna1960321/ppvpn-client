@@ -49,8 +49,9 @@ fail() {
 	exit 1
 }
 
-crate=$(cargo metadata --locked --no-deps --format-version 1 |
-	jq -r '.packages[] | select(.name == "ppvpn-cli") | .version')
+metadata=$(cargo metadata --locked --no-deps --format-version 1)
+crate=$(jq -r '.packages[] | select(.name == "ppvpn-cli") | .version' <<<"$metadata")
+target_dir=$(jq -er '.target_directory' <<<"$metadata")
 [ -n "$crate" ] || fail "no ppvpn-cli in cargo metadata"
 
 # What the binary is built as: release builds take no profile or version
@@ -98,8 +99,8 @@ linux)
 	[ -x "$tools/$target-objcopy" ] || fail "no $target-objcopy in the cross toolchain"
 	symbols=$work/ppvpn.debug
 	bin=$work/ppvpn
-	"$tools/$target-objcopy" --only-keep-debug "$root/target/$target/release/ppvpn" "$symbols"
-	"$tools/$target-objcopy" --strip-all --add-gnu-debuglink="$symbols" "$root/target/$target/release/ppvpn" "$bin"
+	"$tools/$target-objcopy" --only-keep-debug "$target_dir/$target/release/ppvpn" "$symbols"
+	"$tools/$target-objcopy" --strip-all --add-gnu-debuglink="$symbols" "$target_dir/$target/release/ppvpn" "$bin"
 	"$tools/$target-nm" "$symbols" | grep 'ppvpn_cli8commands3run' >/dev/null || fail "ppvpn.debug lacks the CLI's symbols"
 	! "$tools/$target-nm" "$bin" 2>/dev/null | grep . >/dev/null || fail "the shipped ppvpn still has symbols"
 	# Static: it runs on any Linux of its architecture, glibc or not.
@@ -135,10 +136,10 @@ macos)
 	*) fail "macos builds aarch64-apple-darwin, or it and x86_64-apple-darwin in that order" ;;
 	esac
 	[ "$platform" = macos-universal ] || [ "${CHANNEL:-}" != stable ] || fail "a stable build is universal"
-	bin=$root/target/$platform/ppvpn
+	bin=$target_dir/$platform/ppvpn
 	mkdir -p "$(dirname "$bin")"
 	slices=()
-	for target in "${targets[@]}"; do slices+=("target/$target/release/ppvpn"); done
+	for target in "${targets[@]}"; do slices+=("$target_dir/$target/release/ppvpn"); done
 	lipo -create -output "$bin" "${slices[@]}"
 	lipo "$bin" -verify_arch "${archs[@]}"
 	# Symbols out before signing: a dSYM (the symbol tables of both slices;
