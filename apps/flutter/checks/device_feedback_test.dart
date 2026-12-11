@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:ppvpn_flutter/app_state.dart';
 import 'package:ppvpn_flutter/icons.dart';
+import 'package:ppvpn_flutter/messages_state.dart';
 import 'package:ppvpn_flutter/phone/sign_in.dart';
 import 'package:ppvpn_flutter/node_identity.dart';
 import 'package:ppvpn_flutter/phone/phone.dart';
@@ -462,6 +463,31 @@ void main() {
       }
     },
   );
+  testWidgets('phone inbox distinguishes load failures from empty results', (
+    tester,
+  ) async {
+    final app = sampleState();
+    final cached = app.messages.view.value;
+    app.messages.view.value = const MessagesView(failed: true);
+    await tester.pumpWidget(host(PhoneMessagesPage(app: app)));
+    expect(find.text('消息加载失败'), findsOneWidget);
+    expect(find.text('重试'), findsOneWidget);
+    expect(find.text('全部已读'), findsNothing);
+    expect(find.text('暂无消息'), findsNothing);
+
+    app.messages.view.value = const MessagesView(loaded: true);
+    await tester.pump();
+    expect(find.text('暂无消息'), findsOneWidget);
+    expect(find.text('消息加载失败'), findsNothing);
+    expect(find.text('重试'), findsNothing);
+
+    app.messages.view.value = cached.copyWith(failed: true);
+    await tester.pump();
+    expect(find.text(cached.items.first.title), findsOneWidget);
+    expect(find.text('消息加载失败'), findsOneWidget);
+    expect(find.text('重试'), findsOneWidget);
+  });
+
   testWidgets(
     'a read-only push never mutates an inbox message with the same id',
     (tester) async {
