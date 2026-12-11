@@ -40,8 +40,8 @@ class _MessagesPageState extends State<MessagesPage> {
   final _scroll = ScrollController();
   final _selection = FocusNode();
 
-  /// The message the detail shows, else the list.
-  int? _open;
+  /// The selected inbox ID, stable when a reload changes the row order.
+  int? _openId;
 
   /// A clicked notification's push the detail shows read-only, else the
   /// list.
@@ -77,11 +77,13 @@ class _MessagesPageState extends State<MessagesPage> {
     }
   }
 
+  void _showId(int id) => _show(messages.view.value.items.indexWhere((message) => message.id == id));
+
   void _show(int index) {
     final items = messages.view.value.items;
     if (index < 0 || index >= items.length) return;
     setState(() {
-      _open = index;
+      _openId = items[index].id;
       _push = null;
     });
     unawaited(messages.setRead(items[index], true));
@@ -90,7 +92,7 @@ class _MessagesPageState extends State<MessagesPage> {
   }
 
   void _back() => setState(() {
-    _open = null;
+    _openId = null;
     _push = null;
   });
 
@@ -108,7 +110,7 @@ class _MessagesPageState extends State<MessagesPage> {
       _show(index);
     } else {
       setState(() {
-        _open = null;
+        _openId = null;
         _push = request.push;
       });
     }
@@ -125,7 +127,9 @@ class _MessagesPageState extends State<MessagesPage> {
           if (mounted) _nearEnd();
         });
         final unread = widget.app.fixed ? view.items.where((message) => !message.read).length : snapshot.unread;
-        final open = _open != null && _open! < view.items.length ? _open : null;
+        final selected = _openId == null ? -1 : view.items.indexWhere((message) => message.id == _openId);
+        final open = selected < 0 ? null : selected;
+        if (open == null) _openId = null;
         final push = _push;
         return Padding(
           padding: Tokens.messagesPadding,
@@ -141,7 +145,7 @@ class _MessagesPageState extends State<MessagesPage> {
                     unread: unread,
                     scroll: _scroll,
                     messages: messages,
-                    onOpen: _show,
+                    onOpen: _showId,
                   ),
                   if (open != null)
                     _Detail(
@@ -149,8 +153,8 @@ class _MessagesPageState extends State<MessagesPage> {
                       position: (index: open, total: view.total > view.items.length ? view.total : view.items.length),
                       selection: _selection,
                       onBack: _back,
-                      onPrevious: open > 0 ? () => _show(open - 1) : null,
-                      onNext: open + 1 < view.items.length ? () => _show(open + 1) : null,
+                      onPrevious: open > 0 ? () => _showId(view.items[open - 1].id) : null,
+                      onNext: open + 1 < view.items.length ? () => _showId(view.items[open + 1].id) : null,
                       onToggleRead: () => unawaited(messages.setRead(view.items[open], !view.items[open].read)),
                       onLink: () => messages.openLink(view.items[open]),
                     )
@@ -204,7 +208,7 @@ class _List extends StatelessWidget {
                 message: view.items[index],
                 first: index == 0,
                 now: now,
-                onOpen: () => onOpen(index),
+                onOpen: () => onOpen(view.items[index].id),
                 onMarkRead: () => unawaited(messages.setRead(view.items[index], true)),
                 onLink: () => messages.openLink(view.items[index]),
               )
