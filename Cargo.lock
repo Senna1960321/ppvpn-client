@@ -2927,7 +2927,6 @@ dependencies = [
  "sha2",
  "sys-locale",
  "sysinfo",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

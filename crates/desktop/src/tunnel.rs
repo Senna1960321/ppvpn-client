@@ -201,18 +201,10 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
     Ok(Some(frame))
 }
 
-/// The macOS temporary root plus a UUID and socket name can exceed sun_path.
-#[cfg(all(test, unix))]
-pub(crate) fn socket_dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("ppvpn-sock-")
-        .tempdir_in("/tmp")
-        .expect("create short socket directory")
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::test_dir::socket_dir;
     use tokio::net::UnixListener;
 
     /// A tunnel host that answers each connection's request with `reply`
