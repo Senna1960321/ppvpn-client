@@ -28,7 +28,9 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   @override
   void initState() {
     super.initState();
-    if (!messages.view.value.loaded) unawaited(messages.reload());
+    // The bell count can change while this route is closed. Refresh the
+    // cached list on entry, unless a first-page request is still running.
+    if (!messages.view.value.loading) unawaited(messages.reload());
     messages.openRequests.addListener(_requested);
     WidgetsBinding.instance.addPostFrameCallback((_) => _requested());
   }
@@ -73,6 +75,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
     builder: (context, view, _) {
       final t = Tokens.of(context);
       final s = S.current;
+      final waitingForRows = view.items.isEmpty && view.loading;
       return NotificationListener<ScrollNotification>(
         onNotification: (event) {
           if (event.metrics.extentAfter < 240) unawaited(messages.loadMore());
@@ -107,7 +110,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
                           kind: ButtonKind.text,
                           height: 44,
                           label: s('markAllRead'),
-                          onPress: unread > 0 && view.loaded
+                          onPress: unread > 0 && view.items.isNotEmpty
                               ? () => unawaited(messages.markAllRead())
                               : null,
                         ),
@@ -128,7 +131,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
                   ),
                 ),
               ),
-            if (!view.loaded && !view.failed)
+            if ((!view.loaded || waitingForRows) && !view.failed)
               SliverFillRemaining(
                 hasScrollBody: false,
                 child: Center(child: Spinner(size: 24, color: t.accent)),
