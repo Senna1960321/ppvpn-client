@@ -10,6 +10,9 @@ import 'package:ppvpn_flutter/app_state.dart';
 import 'package:ppvpn_flutter/icons.dart';
 import 'package:ppvpn_flutter/phone/sign_in.dart';
 import 'package:ppvpn_flutter/node_identity.dart';
+import 'package:ppvpn_flutter/pages/nodes.dart';
+import 'package:ppvpn_flutter/pages/overview.dart';
+import 'package:ppvpn_flutter/phone/overview.dart';
 import 'package:ppvpn_flutter/phone/phone.dart';
 import 'package:ppvpn_flutter/phone/nodes.dart';
 import 'package:ppvpn_flutter/phone/messages.dart';
@@ -17,7 +20,7 @@ import 'package:ppvpn_flutter/sample.dart';
 import 'package:ppvpn_flutter/settings.dart';
 import 'package:ppvpn_flutter/src/rust/api.dart' as rust;
 import 'package:ppvpn_flutter/theme.dart';
-import 'package:ppvpn_flutter/widgets.dart' show Pressable, lineNames;
+import 'package:ppvpn_flutter/widgets.dart' show Button, Pressable, lineNames;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -249,6 +252,92 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+  for (final page in [
+    'desktop overview',
+    'desktop nodes',
+    'phone overview',
+    'phone nodes',
+  ]) {
+    testWidgets('$page waits for unpublished nodes and allows refresh', (
+      tester,
+    ) async {
+      final phone = page.startsWith('phone');
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = phone
+          ? const Size(375, 812)
+          : Tokens.windowSize;
+      addTearDown(tester.view.reset);
+      if (phone) Settings.language.value = rust.UiLanguage.english;
+      final title = phone ? 'Setting Up Servers' : '节点准备中';
+      final app = _WaitingApp();
+      final screen = switch (page) {
+        'desktop overview' => OverviewPage(app: app),
+        'desktop nodes' => NodesPage(app: app),
+        'phone overview' => PhoneOverview(
+          app: app,
+          bell: const SizedBox(),
+          onNodes: () {},
+        ),
+        _ => PhoneNodes(app: app),
+      };
+      await tester.pumpWidget(host(screen));
+      expect(find.byKey(const ValueKey('connect')), findsNothing);
+      expect(find.byKey(const ValueKey('switch-system-proxy')), findsNothing);
+      expect(find.byType(LoadingNodes), findsNothing);
+      expect(find.text(title), findsOneWidget);
+      // The tray asks for the same restriction without a refresh callback.
+      expect(LimitedAccess.of(app.snapshot.value)?.title, title);
+      expect(
+        find.textContaining(phone ? 'automatically' : '自动刷新'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text(phone ? 'Refresh' : '刷新'));
+      await tester.pump();
+      expect(app.refreshes, 1);
+
+      final ready = sampleState();
+      app.nodes.value = ready.nodes.value;
+      app.snapshot.value = ready.snapshot.value;
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(find.text(title), findsNothing);
+      expect(find.byType(LimitedAccess), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+  testWidgets('phone refresh stays above the tab bar at large text sizes', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.padding = const FakeViewPadding(top: 50, bottom: 34);
+    addTearDown(tester.view.reset);
+    Settings.language.value = rust.UiLanguage.english;
+    final app = _WaitingApp();
+    await tester.pumpWidget(
+      host(
+        Builder(
+          builder: (context) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(Tokens.phoneTextMax)),
+            child: PhoneShell(app: app),
+          ),
+        ),
+      ),
+    );
+    final refresh = find.text('Refresh');
+    await tester.ensureVisible(refresh);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getBottomLeft(find.widgetWithText(Button, 'Refresh')).dy,
+      lessThanOrEqualTo(568 - 34 - Tokens.phoneTabBar),
+    );
+    await tester.tap(refresh);
+    await tester.pumpAndSettle();
+    expect(app.refreshes, 1);
+    await tester.pumpWidget(const SizedBox());
+  });
   testWidgets('restoring a stored session never shows sign-in', (tester) async {
     final app = AppState.fixed(
       const rust.UiSnapshot(
@@ -530,5 +619,32 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       },
     );
+  }
+}
+
+class _WaitingApp extends AppState {
+  _WaitingApp()
+    : super.fixed(
+        const rust.UiSnapshot(
+          auth: rust.UiAuth.signedIn,
+          profile: rust.UiProfile.nodesNotReady,
+          profilePrevious: false,
+          phase: rust.UiPhase.off,
+          standardReady: false,
+          unread: 0,
+          routingMode: rust.UiRoutingMode.rules,
+          serviceInstalled: false,
+          connectionMode: rust.UiConnectionMode.compatible,
+          canTakeOver: false,
+          suggestCompatible: false,
+          apiUnreachable: false,
+        ),
+      );
+
+  int refreshes = 0;
+
+  @override
+  Future<void> refreshNodes() async {
+    refreshes++;
   }
 }

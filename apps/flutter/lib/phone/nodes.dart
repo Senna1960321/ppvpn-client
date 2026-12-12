@@ -98,7 +98,7 @@ class _PhoneNodesState extends State<PhoneNodes> {
   );
 
   Widget _body(BuildContext context, rust.UiSnapshot snapshot) {
-    final limited = LimitedAccess.of(snapshot);
+    final limited = LimitedAccess.of(snapshot, onRefresh: app.refreshNodes);
     if (limited != null) return limited;
     return ValueListenableBuilder(
       valueListenable: app.nodes,

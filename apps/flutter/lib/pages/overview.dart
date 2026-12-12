@@ -124,7 +124,7 @@ class OverviewPage extends StatelessWidget {
   Widget build(BuildContext context) => ValueListenableBuilder(
     valueListenable: app.snapshot,
     builder: (context, snapshot, _) {
-      final limited = LimitedAccess.of(snapshot);
+      final limited = LimitedAccess.of(snapshot, onRefresh: app.refreshNodes);
       final loading = snapshot.profile == rust.UiProfile.loading;
       return Swap(
         id: limited != null || loading ? snapshot.profile : null,
@@ -1398,22 +1398,33 @@ class ProxyRows extends StatelessWidget {
   }
 }
 
-/// Access limited: no subscription, subscription expired, team disabled
-/// (a full empty state replaces the page; the tray shows its title).
+/// No usable profile yet: the overview and node list show this page,
+/// and the tray uses its title instead of offering connection actions.
 class LimitedAccess extends StatelessWidget {
   const LimitedAccess._({
     required this.icon,
     required this.title,
     required this.description,
+    this.onRefresh,
   });
 
   final IconData icon;
   final String title;
   final String description;
+  final VoidCallback? onRefresh;
 
-  static LimitedAccess? of(rust.UiSnapshot snapshot) {
+  static LimitedAccess? of(
+    rust.UiSnapshot snapshot, {
+    VoidCallback? onRefresh,
+  }) {
     final s = S.current;
     return switch (snapshot.profile) {
+      rust.UiProfile.nodesNotReady => LimitedAccess._(
+        icon: AppIcons.clock,
+        title: s('nodesWaitingT'),
+        description: s('nodesWaitingD'),
+        onRefresh: onRefresh,
+      ),
       rust.UiProfile.noSubscription => LimitedAccess._(
         icon: AppIcons.shield,
         title: s('noSubT'),
@@ -1436,8 +1447,8 @@ class LimitedAccess extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    return Center(
-      child: Padding(
+    final page = Center(
+      child: SingleChildScrollView(
         padding: Tokens.pagePadding,
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1454,10 +1465,21 @@ class LimitedAccess extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             Text(description, style: t.sub, textAlign: TextAlign.center),
+            if (onRefresh case final refresh?) ...[
+              const SizedBox(height: 16),
+              Button(
+                kind: ButtonKind.secondary,
+                height: 44,
+                label: S.current('refresh'),
+                onPress: refresh,
+              ),
+            ],
           ],
         ),
       ),
     );
+    // The phone shell includes its overlaid tab bar in the bottom inset.
+    return SafeArea(top: false, child: page);
   }
 }
 

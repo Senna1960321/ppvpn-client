@@ -41,7 +41,7 @@ class _NodesPageState extends State<NodesPage> {
   Widget build(BuildContext context) => ValueListenableBuilder(
     valueListenable: app.snapshot,
     builder: (context, snapshot, _) {
-      final limited = LimitedAccess.of(snapshot);
+      final limited = LimitedAccess.of(snapshot, onRefresh: app.refreshNodes);
       if (limited != null) return limited;
       return ValueListenableBuilder(
         valueListenable: app.nodes,
