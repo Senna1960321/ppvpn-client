@@ -419,7 +419,11 @@ fn ui_snapshot(snapshot: &ClientSnapshot, local_proxy_generation: Option<u32>) -
             ProfileStatus::Invalid { previous: true, .. }
         ),
         profile_revision: snapshot.profile.as_ref().map(|p| p.revision.clone()),
-        expires_at: snapshot.profile.as_ref().map(|p| p.expires_at.clone()),
+        expires_at: match &snapshot.profile_status {
+            // An expired subscription clears the active profile.
+            ProfileStatus::SubscriptionExpired { expired_at } => expired_at.clone(),
+            _ => snapshot.profile.as_ref().map(|p| p.expires_at.clone()),
+        },
         phase: match connection.phase {
             ConnectionPhase::Off => UiPhase::Off,
             ConnectionPhase::Preparing => UiPhase::Preparing,
@@ -508,6 +512,31 @@ mod tests {
             },
             ..ClientSnapshot::default()
         }
+    }
+
+    #[test]
+    fn subscription_expiry_survives_profile_removal() {
+        let mut snapshot = ready("r1");
+        let paid_until = "2026-09-01T00:00:00Z";
+        snapshot.profile_status = ProfileStatus::Ready;
+        snapshot.profile.as_mut().unwrap().expires_at = paid_until.into();
+        assert_eq!(
+            ui_snapshot(&snapshot, None).expires_at.as_deref(),
+            Some(paid_until)
+        );
+
+        // A blocking SUBSCRIPTION_EXPIRED response removes the profile.
+        snapshot.profile = None;
+        snapshot.profile_status = ProfileStatus::SubscriptionExpired {
+            expired_at: Some(paid_until.into()),
+        };
+        let expired = ui_snapshot(&snapshot, None);
+        assert_eq!(expired.profile, UiProfile::SubscriptionExpired);
+        assert_eq!(expired.expires_at.as_deref(), Some(paid_until));
+        assert!(expired.profile_revision.is_none());
+
+        snapshot.profile_status = ProfileStatus::SubscriptionExpired { expired_at: None };
+        assert!(ui_snapshot(&snapshot, None).expires_at.is_none());
     }
 
     #[test]
