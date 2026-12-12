@@ -129,6 +129,27 @@ void main() {
     expect(find.text('Empty region node'), findsOneWidget);
   });
 
+  testWidgets('a hidden region filter cannot hide unlabelled nodes', (
+    tester,
+  ) async {
+    await selectHongKong(tester);
+    app.nodes.value = [
+      hongKong,
+      node('unknown', 'Unknown node', null),
+      node('empty', 'Empty region node', ''),
+    ];
+    await tester.pumpAndSettle();
+    expect(find.text('Hong Kong node'), findsOneWidget);
+    expect(find.text('Unknown node'), findsOneWidget);
+    expect(find.text('Empty region node'), findsOneWidget);
+
+    await tester.enterText(find.byType(EditableText), 'Unknown');
+    await tester.pumpAndSettle();
+    expect(find.text('Unknown node'), findsOneWidget);
+    expect(find.text('Hong Kong node'), findsNothing);
+    expect(find.text(S.current('noMatches')), findsNothing);
+  });
+
   testWidgets('clearing a removed region preserves the search query', (
     tester,
   ) async {
