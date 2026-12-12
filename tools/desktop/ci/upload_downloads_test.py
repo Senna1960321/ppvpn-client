@@ -172,6 +172,49 @@ class UploadDownloads(unittest.TestCase):
         self.assertEqual(self.calls("put-object"), [f"{POINTERS}/release-meta-{p}.json" for p in PLATFORMS])
         self.assertIn("uploaded 0 release objects to clients-bucket, kept 6 already there", result.stdout)
 
+    def test_last_platform_ahead_blocks_every_write_and_allows_deliberate_rollback(self):
+        pointer = self.bucket / "objects" / POINTERS / "release-meta-windows-x64.json"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text(json.dumps(dict(version="0.6.1", build="0.6.1.1")))
+        for args in ((), ("--check",)):
+            result = self.run_script(*args, ALLOW_DOWNGRADE="false")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("older", result.stderr)
+            self.assertIn("windows-x64", result.stderr)
+            self.assertEqual(self.calls("put-object"), [])
+
+        result = self.run_script(ALLOW_DOWNGRADE="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(pointer.read_text())["build"], "0.6.0.117")
+
+    def test_numeric_build_order_and_partial_retry(self):
+        pointer = self.bucket / "objects" / POINTERS / "release-meta-macos-arm64.json"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text(json.dumps(dict(version="0.6.0", build="0.6.0.10")))
+        for platform in PLATFORMS:
+            self.write_meta(platform, build="0.6.0.9")
+        result = self.run_script(BUILD="9")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("older", result.stderr)
+        self.assertEqual(self.calls("put-object"), [])
+
+        for platform in PLATFORMS:
+            self.write_meta(platform, build="0.6.0.10")
+        result = self.run_script(BUILD="10")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for platform in PLATFORMS:
+            path = pointer.parent / f"release-meta-{platform}.json"
+            self.assertEqual(json.loads(path.read_text())["build"], "0.6.0.10")
+
+    def test_bad_live_build_stops_upload(self):
+        pointer = self.bucket / "objects" / POINTERS / "release-meta-macos-x64.json"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text(json.dumps(dict(version="0.6.1", build="0.6.0.1")))
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("macos-x64", result.stderr)
+        self.assertEqual(self.calls("put-object"), [])
+
     def test_a_release_object_with_other_content_is_refused_before_anything_is_written(self):
         # Uploaded some other way (no sha256 metadata): the content itself is compared.
         other = self.bucket / "objects" / RELEASES / PLATFORMS["windows-x64"]

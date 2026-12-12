@@ -35,6 +35,7 @@
 #   R2_BUCKET              the bucket
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY   an R2 API token with write access to it
 #   AWS_DEFAULT_REGION     auto
+#   ALLOW_DOWNGRADE        true only for an explicit stable rollback
 set -euo pipefail
 
 die() { echo "upload-site: $*" >&2; exit 1; }
@@ -133,6 +134,18 @@ for prefix in desktop/ android/; do
   printf '%s\n' "$listing" | tr '\t' '\n' | grep -v '^None$' || true
 done >"$PLAN.objects"
 s3api head-bucket --bucket "$R2_BUCKET" >/dev/null || die "cannot read the bucket $R2_BUCKET"
+# A retry can deploy an old artifact after a newer release. Check each live
+# object the artifact would move, even if another pointer is still missing.
+while IFS=$'\t' read -r _ path; do
+  case "$path" in
+    desktop/channels/stable.json|desktop/stable/appcast-*.xml|android/stable/latest.json) ;;
+    *) continue ;;
+  esac
+  grep -qxF "$path" "$PLAN.objects" || continue
+  s3api get-object --bucket "$R2_BUCKET" --key "$path" "$PLAN.object" >/dev/null
+  python3 "$(dirname "$0")/check_deployment.py" "$path" "$SITE/$path" "$PLAN.object"
+done <"$PLAN"
+
 : >"$PLAN.skip"
 while IFS=$'\t' read -r t path; do
   [[ "$t" == 1 ]] || continue

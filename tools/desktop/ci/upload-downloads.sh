@@ -42,6 +42,7 @@
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY   an R2 API token with object read and write
 #                             access to it (upload and --check)
 #   AWS_DEFAULT_REGION        auto
+#   ALLOW_DOWNGRADE           true only for an explicit stable rollback
 set -euo pipefail
 
 die() { echo "upload-downloads: $*" >&2; exit 1; }
@@ -192,15 +193,23 @@ done <"$PLAN"
 
 if [[ "$CHECK_ONLY" == 1 ]]; then
   echo "bucket $R2_BUCKET: release objects already there with the same content: ${#SKIP[@]}"
-  for platform in "${PLATFORMS[@]}"; do
-    key="$POINTERS/release-meta-$platform.json"
-    if has "$key"; then
-      s3api get-object --bucket "$R2_BUCKET" --key "$key" "$WORK/pointer" >/dev/null
+fi
+
+# A partial deployment can leave one platform ahead of the others. Compare
+# every existing pointer before uploading any files, including on a job retry.
+for platform in "${PLATFORMS[@]}"; do
+  key="$POINTERS/release-meta-$platform.json"
+  if has "$key"; then
+    s3api get-object --bucket "$R2_BUCKET" --key "$key" "$WORK/pointer" >/dev/null
+    python3 "$(dirname "$0")/check_deployment.py" "$key" "$WORK/release-meta-$platform.json" "$WORK/pointer"
+    if [[ "$CHECK_ONLY" == 1 ]]; then
       echo "would move  $key  from $(jq -r '"\(.version) (build \(.build)), \(.path)"' "$WORK/pointer") to $VERSION (build $VERSION.$BUILD)"
-    else
-      echo "would create  $key"
     fi
-  done
+  elif [[ "$CHECK_ONLY" == 1 ]]; then
+    echo "would create  $key"
+  fi
+done
+if [[ "$CHECK_ONLY" == 1 ]]; then
   echo "check only: wrote nothing"
   exit 0
 fi
