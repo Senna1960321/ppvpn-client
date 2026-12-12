@@ -233,12 +233,15 @@ class MessagesState {
     }
   }
 
-  /// 「查看详情」: opens the link in the browser and marks the message read.
-  void openLink(rust.UiMessage message) {
+  /// 「查看详情」 opens the displayed link. A pushed detail can outlive the
+  /// original message's read state, so mark the current inbox item read.
+  void openLink(rust.UiMessage message, {bool readOnly = false}) {
     final link = message.deepLink;
     if (link == null || !canOpenUrl(link)) return;
     if (!fixed) unawaited(openUrl(link));
-    unawaited(setRead(message, true));
+    if (readOnly) return;
+    final current = view.value.items.where((item) => item.id == message.id).firstOrNull;
+    if (current != null) unawaited(setRead(current, true));
   }
 
   int _beginRead(bool read, {int? id}) {

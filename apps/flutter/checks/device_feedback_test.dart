@@ -482,10 +482,34 @@ void main() {
       expect(app.messages.view.value.items.first.read, isFalse);
       expect(find.text('标为已读'), findsNothing);
       expect(find.text('标为未读'), findsNothing);
+      await tester.tap(find.text('查看详情'));
+      await tester.pumpAndSettle();
+      expect(app.messages.view.value.items.first.read, isFalse);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
     },
   );
+  testWidgets('View Details reads a message marked unread in the detail', (
+    tester,
+  ) async {
+    final app = sampleState();
+    final messages = app.messages;
+    await messages.markAllRead();
+    final message = messages.view.value.items.first;
+    expect(message.read, isTrue);
+    await tester.pumpWidget(host(PhoneMessagesPage(app: app)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(message.title).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('标为未读'));
+    await tester.pumpAndSettle();
+    expect(messages.view.value.items.first.read, isFalse);
+    await tester.tap(find.text('查看详情'));
+    await tester.pumpAndSettle();
+    expect(messages.view.value.items.first.read, isTrue);
+    expect(find.text('标为未读'), findsOneWidget);
+  });
+
   for (final scale in [1.0, 1.6]) {
     testWidgets(
       'phone inbox pushes readable detail and marks read at scale $scale',
