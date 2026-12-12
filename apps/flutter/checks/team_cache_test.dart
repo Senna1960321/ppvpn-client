@@ -1,9 +1,15 @@
 import 'dart:async';
 
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:forui/forui.dart';
 import 'package:ppvpn_flutter/app_state.dart';
+import 'package:ppvpn_flutter/phone/me.dart';
 import 'package:ppvpn_flutter/src/rust/api.dart';
 import 'package:ppvpn_flutter/src/rust/frb_generated.dart';
+import 'package:ppvpn_flutter/strings.dart';
+import 'package:ppvpn_flutter/theme.dart';
+import 'package:ppvpn_flutter/widgets.dart' show Spinner;
 
 UiSnapshot state(UiAuth auth, [String? name, String? team]) => UiSnapshot(
   auth: auth,
@@ -126,10 +132,16 @@ void main() {
   test('a stale failed refresh cannot raise an error in the next account', () async {
     final old = app.refreshTeams();
     await api.publish(state(UiAuth.signedOut));
+    expect(app.teamRefresh.value, TeamRefresh.idle);
     await api.publish(state(UiAuth.signedIn, 'Second account'));
-    api.requests.single.completeError(StateError('previous account request failed'));
+    final current = app.refreshTeams();
+    api.requests.first.completeError(StateError('previous account request failed'));
     await old;
     expect(app.actionError.value, isNull);
+    expect(app.teamRefresh.value, TeamRefresh.loading);
+    api.requests.last.complete([newTeam]);
+    await current;
+    expect(app.teamRefresh.value, TeamRefresh.idle);
   });
   test('switching teams within one account keeps its choices', () async {
     final request = app.refreshTeams();
@@ -175,6 +187,7 @@ void main() {
     await refresh;
     expect(app.teams.value.map((team) => team.id), ['new']);
     expect(app.actionError.value, contains('current request failed'));
+    expect(app.teamRefresh.value, TeamRefresh.failed);
   });
 
   test('refresh after logout does not make an unauthenticated bridge call', () async {
@@ -189,5 +202,64 @@ void main() {
     api.requests.single.complete([oldTeam]);
     await request;
     expect(app.teams.value, isEmpty);
+  });
+
+  testWidgets('phone team picker stops spinning after a failed load and retries in place', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(375, 812);
+    addTearDown(tester.view.reset);
+    final s = S.current;
+    await tester.pumpWidget(
+      WidgetsApp(
+        color: Tokens.light.accent,
+        localizationsDelegates: FLocalizations.localizationsDelegates,
+        pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
+          settings: settings,
+          pageBuilder: (context, _, _) => builder(context),
+        ),
+        home: FTheme(
+          data: Tokens.light.forui,
+          child: DefaultTextStyle(style: Tokens.light.body, child: PhoneMe(app: app)),
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('account')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text(s('switchTeam')), findsOneWidget);
+    expect(find.byType(Spinner), findsOneWidget);
+
+    api.requests.single.completeError(StateError('team load failed'));
+    await tester.pump();
+    expect(app.actionError.value, contains('team load failed'));
+    expect(find.byType(Spinner), findsNothing);
+    expect(find.text(s('teamsFailed')), findsOneWidget);
+    await tester.tap(find.text(s('retry')));
+    await tester.pump();
+    expect(api.requests, hasLength(2));
+    expect(find.byType(Spinner), findsOneWidget);
+
+    api.requests.last.complete([]);
+    await tester.pump();
+    expect(find.byType(Spinner), findsNothing);
+    expect(find.text(s('teamsEmpty')), findsOneWidget);
+    await tester.tap(find.text(s('retry')));
+    await tester.pump();
+    expect(api.requests, hasLength(3));
+    api.requests.last.complete([newTeam]);
+    await tester.pump();
+    expect(find.text(newTeam.name), findsOneWidget);
+    expect(find.text(s('retry')), findsNothing);
+    expect(find.byType(Spinner), findsNothing);
+
+    final refresh = app.refreshTeams();
+    await tester.pump();
+    expect(find.text(newTeam.name), findsOneWidget);
+    api.requests.last.completeError(StateError('refresh failed'));
+    await refresh;
+    await tester.pumpAndSettle();
+    expect(find.text(newTeam.name), findsOneWidget);
+    expect(find.text(s('teamsFailed')), findsNothing);
+    expect(find.byType(Spinner), findsNothing);
   });
 }

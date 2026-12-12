@@ -42,6 +42,8 @@ class LatencyFailed extends Latency {
 /// The window's pages the tray opens.
 enum WindowPage { messages, settings }
 
+enum TeamRefresh { idle, loading, failed }
+
 class AppState with WidgetsBindingObserver {
   AppState(rust.UiSnapshot initial, {bool? useSystemVpn})
     : fixed = false,
@@ -120,6 +122,10 @@ class AppState with WidgetsBindingObserver {
   /// opens ([refreshTeams]).
   final ValueNotifier<List<rust.UiTeam>> teams = ValueNotifier(const []);
 
+  /// An empty list alone cannot distinguish a pending read from an empty
+  /// response or a failed first load.
+  final teamRefresh = ValueNotifier(TeamRefresh.idle);
+
   // Team choices belong to the signed-in account. Invalidate both the cached
   // list and pending reads before listeners can open another account's picker.
   int _teamsRequest = 0;
@@ -127,6 +133,7 @@ class AppState with WidgetsBindingObserver {
   void _clearTeams() {
     _teamsRequest++;
     teams.value = const [];
+    teamRefresh.value = TeamRefresh.idle;
   }
 
   void _listenForTeamChanges() {
@@ -422,11 +429,16 @@ class AppState with WidgetsBindingObserver {
     if (fixed || _stopped || snapshot.value.auth != rust.UiAuth.signedIn)
       return;
     final request = ++_teamsRequest;
+    teamRefresh.value = TeamRefresh.loading;
     try {
       final list = await rust.teams();
-      if (!_stopped && request == _teamsRequest) teams.value = list;
+      if (_stopped || request != _teamsRequest) return;
+      teams.value = list;
+      teamRefresh.value = TeamRefresh.idle;
     } catch (error) {
-      if (!_stopped && request == _teamsRequest) actionError.value = '$error';
+      if (_stopped || request != _teamsRequest) return;
+      teamRefresh.value = TeamRefresh.failed;
+      actionError.value = '$error';
     }
   }
 

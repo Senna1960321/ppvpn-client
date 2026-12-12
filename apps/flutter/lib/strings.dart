@@ -90,6 +90,8 @@ const _zh = <String, String>{
   'teamOffT': '团队已停用',
   'teamOffD': '“{team}”已被管理员停用。切换到其他团队以继续使用。',
   'switchTeam': '切换团队',
+  'teamsFailed': '无法加载团队列表',
+  'teamsEmpty': '暂无团队',
   'personal': '个人',
   'teamDisabled': '已停用',
   'cfgT': '节点配置无效',
@@ -379,6 +381,8 @@ const _en = <String, String>{
   'teamOffD':
       '“{team}” was disabled by its admin. Switch to another team to continue.',
   'switchTeam': 'Switch Team',
+  'teamsFailed': 'Couldn’t load teams',
+  'teamsEmpty': 'No teams found',
   'personal': 'Personal',
   'teamDisabled': 'Disabled',
   'cfgT': 'Node Configuration Invalid',
