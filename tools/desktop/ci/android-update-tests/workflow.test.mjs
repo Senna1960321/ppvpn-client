@@ -207,3 +207,17 @@ test("Linux GUI packaging jobs are retired while cli-linux archives remain requi
   const targets = jobs["cli-linux"].strategy.matrix.include.map(entry => entry.target);
   assert.deepEqual(targets, ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]);
 });
+
+test("only a deliberate stable rollback enables deployment downgrades", () => {
+  for (const job of ["site-deploy", "site-check", "downloads-deploy", "downloads-check"]) {
+    const source = jobs[job].env.ALLOW_DOWNGRADE.replace(/^\$\{\{\s*/, "").replace(/\s*\}\}$/, "");
+    const expression = new Parser(new Lexer(source).lex().tokens, ["inputs"], []).parse();
+    for (const channel of ["site", "stable"]) {
+      for (const allow_downgrade of [false, true]) {
+        const context = JSON.parse(JSON.stringify({ inputs: { channel, allow_downgrade } }), data.reviver);
+        assert.equal(truthy(new Evaluator(expression, context).evaluate()),
+          channel === "stable" && allow_downgrade, job);
+      }
+    }
+  }
+});

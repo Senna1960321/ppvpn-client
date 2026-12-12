@@ -103,6 +103,12 @@ Azure Artifact Signing 给程序、安装包和卸载程序签 Authenticode（#4
 
 ## 更新站点（R2）
 
+单独重跑部署作业时，先前构建的 artifact 可能已经过期。更新站点和官网下载两个上传脚本在写入前及
+`--check` 演练时，都会重新读取各自桶内将被更新的稳定版指针。桌面频道、稳定版 appcast 和各平台
+下载指针按版本号各段再按构建号比较，Android 按 `version_code` 比较。任一已有记录领先或无法解析，
+该脚本就会停止。同版重试和补齐缺失指针可以继续。只有显式选择 `allow_downgrade` 的 stable 运行
+才可回退。`channel=site` 重建仍取最新稳定版，遇到已发布的更新版本会停止。
+
 更新站点 `https://pkg.peakpassvpn.com`（仓库变量 `DESKTOP_SITE_BASE`）是 Cloudflare R2 的一个 bucket。内容：
 
 - `desktop/channels/stable.json`（桌面三平台 `macos-arm64`、`macos-x64`、`windows-x64` 的频道指针）和 `desktop/stable/appcast-<平台>.xml`（macOS、Windows 的 Sparkle 源）；

@@ -12,6 +12,9 @@ SCRIPT = Path(__file__).with_name("upload-site.sh")
 APK = "android/stable/0.4.0/1234/PPVPN-0.4.0-1234-android.apk"
 FEED = "android/stable/latest.json"
 POINTER = "desktop/channels/stable.json"
+SITE_VERSION = b'{"version":"0.4.0","build":1234}'
+APK_VERSION = b'{"version":"0.4.0","version_code":1234}'
+APPCAST = "desktop/stable/appcast-macos-arm64.xml"
 AWS = r'''#!/usr/bin/env python3
 import hashlib, json, os, pathlib, shutil, sys
 args = sys.argv[1:]
@@ -84,8 +87,8 @@ class UploadSite(unittest.TestCase):
         self.site, self.bucket, bins = root / "site", root / "bucket", root / "bin"
         for path in (self.site, self.bucket / "objects", bins):
             path.mkdir(parents=True)
-        for relative, data in ((APK, b"verified APK bytes"), (FEED, b"APK pointer"),
-                               (POINTER, b"desktop pointer")):
+        for relative, data in ((APK, b"verified APK bytes"), (FEED, APK_VERSION),
+                               (POINTER, SITE_VERSION)):
             path = self.site / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
@@ -131,6 +134,59 @@ class UploadSite(unittest.TestCase):
         self.assertEqual(puts[0]["--cache-control"], "public, max-age=31536000, immutable")
         self.assertTrue(all(p["--cache-control"] == "no-cache" for p in puts[1:]))
 
+    def test_stale_site_artifact_stops_before_writing_or_cleanup(self):
+        self.existing(b'{"version":"0.10.0","build":1}', key=POINTER)
+        self.existing(b"old", key="linux/stable/latest.json")
+        for args in ((), ("--check",)):
+            result = self.run_script(*args, ALLOW_DOWNGRADE="false")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("older", result.stderr)
+            self.assertEqual(self.calls("put-object"), [])
+            self.assertEqual(self.calls("delete-object"), [])
+
+        result = self.run_script(ALLOW_DOWNGRADE="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.bucket / "objects" / POINTER).read_bytes(), SITE_VERSION)
+
+    def test_partial_upload_can_leave_a_newer_appcast_without_a_pointer(self):
+        def appcast(version):
+            return (f'<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">'
+                    f'<channel><item><sparkle:version>{version}</sparkle:version></item></channel></rss>').encode()
+
+        feed = self.site / APPCAST
+        feed.parent.mkdir(parents=True)
+        feed.write_bytes(appcast("0.4.0.1234"))
+        self.existing(appcast("0.4.0.1235"), key=APPCAST)
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(APPCAST, result.stderr)
+        self.assertEqual(self.calls("put-object"), [])
+
+        feed.write_bytes(appcast("0.4.0.1235"))
+        (self.site / POINTER).write_bytes(b'{"version":"0.4.0","build":1235}')
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_apk_pointer_checked_only_when_the_release_contains_one(self):
+        apk = self.existing(b'{"version":"0.4.0","version_code":1235}', key=FEED)
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(FEED, result.stderr)
+        self.assertEqual(self.calls("put-object"), [])
+
+        (self.site / APK).unlink()
+        (self.site / FEED).unlink()
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(apk.read_text())["version_code"], 1235)
+
+    def test_unreadable_live_pointer_stops_upload(self):
+        self.existing(b"bad json", key=POINTER)
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(POINTER, result.stderr)
+        self.assertEqual(self.calls("put-object"), [])
+
     def test_existing_apk_with_different_bytes_refuses_all_uploads(self):
         path = self.existing(b"different APK already published")
         for args in ((), ("--check",)):
@@ -167,7 +223,8 @@ class UploadSite(unittest.TestCase):
             "android/stable/0.3.9/1200/PPVPN-0.3.9-1200-android.apk",
             "desktop/stable/0.7.7/380/PPVPN-0.7.7-macos-arm64.dmg",
         ]
-        for key in (*linux_keys, *kept_historical, POINTER):
+        self.existing(SITE_VERSION, key=POINTER)
+        for key in (*linux_keys, *kept_historical):
             self.existing(f"legacy {key}".encode(), key=key)
 
         result = self.run_script(FAKE_SITE_PAGE_SIZE="2")
@@ -177,13 +234,13 @@ class UploadSite(unittest.TestCase):
         self.assertEqual([c.get("--continuation-token") for c in linux_lists], [None, "2", "4"])
         self.assertTrue(all(c.get("--no-paginate") is True for c in linux_lists))
         self.assertEqual(self.bucket_keys(), sorted([APK, FEED, POINTER, *kept_historical]))
-        self.assertEqual((self.bucket / "objects" / POINTER).read_bytes(), b"desktop pointer")
+        self.assertEqual((self.bucket / "objects" / POINTER).read_bytes(), SITE_VERSION)
         for key in kept_historical:
             self.assertEqual((self.bucket / "objects" / key).read_bytes(), f"legacy {key}".encode())
         self.assertIn("deleted 6 retired linux/ objects", result.stdout)
 
     def test_upload_with_empty_linux_prefix_is_idempotent(self):
-        self.existing(b"previous desktop pointer", key=POINTER)
+        self.existing(SITE_VERSION, key=POINTER)
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls("delete-object"), [])
@@ -191,7 +248,8 @@ class UploadSite(unittest.TestCase):
 
     def test_check_and_plan_do_not_delete_linux_objects(self):
         linux_keys = ["linux/apt/dists/stable/Release", "linux/rpm/repodata/repomd.xml"]
-        for key in (*linux_keys, POINTER):
+        self.existing(SITE_VERSION, key=POINTER)
+        for key in linux_keys:
             self.existing(f"existing {key}".encode(), key=key)
 
         plan = self.run_script("--plan", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="")
@@ -214,7 +272,7 @@ class UploadSite(unittest.TestCase):
                 log = self.bucket / "calls.jsonl"
                 if log.exists():
                     log.unlink()
-                self.existing(b"desktop pointer in bucket", key=POINTER)
+                self.existing(SITE_VERSION, key=POINTER)
                 self.existing(b"legacy linux pointer", key="linux/stable/latest.json")
                 result = self.run_script(FAKE_SITE_BAD_LINUX_KEY=bad_key)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
