@@ -296,7 +296,7 @@ class _MessageDetail extends StatelessWidget {
             Button(
               kind: ButtonKind.primary,
               label: s('viewDetails'),
-              onPress: () => messages.openLink(message),
+              onPress: () => messages.openLink(message, readOnly: readOnly),
             ),
           const SizedBox(height: 8),
           ValueListenableBuilder(

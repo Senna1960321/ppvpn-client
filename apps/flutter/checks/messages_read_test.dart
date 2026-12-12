@@ -12,16 +12,24 @@ UiMessage message(int id, {bool read = false, String title = 'original'}) =>
       content: 'message $id',
       category: UiMessageCategory.other,
       severity: UiMessageSeverity.normal,
+      deepLink: 'https://example.com/details',
       read: read,
       createdAt: '2026-11-08T00:00:00Z',
     );
 
 class FakeApi implements RustLibApi {
+  final links = <String>[];
   final all = <Completer<void>>[];
   final single = <({int id, bool read, Completer<void> response})>[];
   final pages = <int>[];
   bool failLoad = false;
   bool refreshed = false;
+
+  @override
+  bool crateApiOpenUrl({required String url}) {
+    links.add(url);
+    return true;
+  }
 
   @override
   Future<UiMessagePage> crateApiNotifications({
@@ -249,6 +257,19 @@ void main() {
       expect(api.single.single.read, isTrue);
       await succeed(api.single.single.response, marking);
       expect(messages.view.value.items, isEmpty);
+    },
+  );
+
+  test(
+    'opening a link after reading the message sends no duplicate read',
+    () async {
+      await messages.reload();
+      final original = messages.view.value.items.first;
+      final reading = messages.setRead(original, true);
+      await succeed(api.single.single.response, reading);
+      messages.openLink(original);
+      expect(api.links, [original.deepLink]);
+      expect(api.single, hasLength(1));
     },
   );
 
