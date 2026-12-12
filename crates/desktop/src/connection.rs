@@ -481,7 +481,7 @@ impl Client {
     }
 
     async fn apply_routing_mode(&self, mode: crate::RoutingMode) -> Result<(), ClientError> {
-        let _settings = self.settings_change.lock().await;
+        let _switch = self.mode_switch.lock().await;
         // A profile refresh must not apply the tentative mode during rollback.
         let _cores = self.cores.lock().await;
         let current = self.routing.get();
@@ -492,6 +492,7 @@ impl Client {
         let result = async {
             self.standard.reapply().await?;
             self.reapply_tunnel_routing().await?;
+            let _settings = self.settings_change.lock().await;
             save_routing_mode(&self.config.data_dir, mode)
                 .map_err(|detail| ClientError::failed(ErrorCode::LocalStorageFailed, detail))
         }
@@ -533,7 +534,8 @@ impl Client {
     /// Persists `mode`; when the connection is not off, disconnects and
     /// connects again in the new mode.
     pub(crate) async fn change_mode(&self, mode: ConnectionMode) -> Result<(), ClientError> {
-        let _settings = self.settings_change.lock().await;
+        let _switch = self.mode_switch.lock().await;
+        let settings = self.settings_change.lock().await;
         let (current, phase) = self
             .snapshot
             .lock()
@@ -544,6 +546,8 @@ impl Client {
         }
         save_mode(&self.config.data_dir, mode)
             .map_err(|detail| ClientError::failed(ErrorCode::LocalStorageFailed, detail))?;
+        // A refresh may have to restart the standard core while we reconnect.
+        drop(settings);
         tracing::info!(
             "connection mode: {} -> {}",
             mode_name(current),
