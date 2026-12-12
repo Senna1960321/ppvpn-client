@@ -1422,7 +1422,10 @@ class LimitedAccess extends StatelessWidget {
       rust.UiProfile.subscriptionExpired => LimitedAccess._(
         icon: AppIcons.clock,
         title: s('expiredT'),
-        description: s('expiredD', {'d': snapshot.expiresAt ?? '—'}),
+        description: switch (subscriptionDate(snapshot.expiresAt)) {
+          final date? => s('expiredD', {'d': date}),
+          null => s('expiredNoDateD'),
+        },
       ),
       rust.UiProfile.teamDisabled => LimitedAccess._(
         icon: AppIcons.circleAlert,

@@ -12,6 +12,14 @@ import 'dart:ui';
 import 'settings.dart';
 import 'src/rust/api.dart' as rust;
 
+/// RFC 3339 as the local subscription date, YYYY-MM-DD.
+String? subscriptionDate(String? rfc3339) {
+  final time = rfc3339 == null ? null : DateTime.tryParse(rfc3339)?.toLocal();
+  if (time == null) return null;
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${time.year}-${two(time.month)}-${two(time.day)}';
+}
+
 class S {
   S._(this._table, this.locale);
 
@@ -85,6 +93,8 @@ const _zh = <String, String>{
   'noSubD': '购买订阅后即可连接节点。',
   'expiredT': '订阅已过期',
   'expiredD': '你的订阅已于 {d} 到期，续费后即可恢复连接。',
+  'expiredNoDateD': '你的订阅已到期，续费后即可恢复连接。',
+  'expiredOn': '已于 {d} 到期',
   'buy': '购买订阅',
   'refresh': '刷新',
   'teamOffT': '团队已停用',
@@ -373,6 +383,8 @@ const _en = <String, String>{
   'noSubD': 'Buy a subscription to start connecting to nodes.',
   'expiredT': 'Subscription Expired',
   'expiredD': 'Your subscription expired on {d}. Renew to reconnect.',
+  'expiredNoDateD': 'Your subscription has expired. Renew to reconnect.',
+  'expiredOn': 'Expired on {d}',
   'buy': 'Buy Subscription',
   'refresh': 'Refresh',
   'teamOffT': 'Team Disabled',

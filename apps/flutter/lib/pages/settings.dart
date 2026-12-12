@@ -407,14 +407,6 @@ class _SubRow extends StatelessWidget {
   );
 }
 
-/// RFC 3339 as the local date, YYYY-MM-DD.
-String _date(String? rfc3339) {
-  final time = rfc3339 == null ? null : DateTime.tryParse(rfc3339)?.toLocal();
-  if (time == null) return '—';
-  String two(int n) => n.toString().padLeft(2, '0');
-  return '${time.year}-${two(time.month)}-${two(time.day)}';
-}
-
 class _Account extends StatelessWidget {
   const _Account({required this.app, required this.snapshot});
 
@@ -438,7 +430,7 @@ class _Account extends StatelessWidget {
           icon: AppIcons.calendar,
           title: s('expires'),
           divider: true,
-          trailing: _Value(_date(snapshot.expiresAt), mono: true),
+          trailing: _Value(subscriptionDate(snapshot.expiresAt) ?? '—', mono: true),
         ),
         SettingRow(
           icon: AppIcons.logOut,

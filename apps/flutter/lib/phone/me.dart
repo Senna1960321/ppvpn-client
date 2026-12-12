@@ -242,10 +242,10 @@ class _AccountCard extends StatelessWidget {
     const soft = Color(0xC7FFFFFF);
     final name = snapshot.accountName ?? '';
     final initial = name.isEmpty ? '?' : name.characters.first.toUpperCase();
-    final days = _daysLeft(snapshot.expiresAt);
-    final until = snapshot.expiresAt == null ? null : DateTime.tryParse(snapshot.expiresAt!)?.toLocal();
+    final expired = snapshot.profile == rust.UiProfile.subscriptionExpired;
+    final days = expired ? null : _daysLeft(snapshot.expiresAt);
+    final until = subscriptionDate(snapshot.expiresAt);
     final team = snapshot.teamName ?? '—';
-    String two(int n) => n.toString().padLeft(2, '0');
     return Pressable(
       key: const ValueKey('account'),
       onPress: () => _teams(context),
@@ -326,7 +326,7 @@ class _AccountCard extends StatelessWidget {
                       const Icon(AppIcons.chevronRight, size: 16, color: soft),
                     ],
                   ),
-                  if (until != null) ...[
+                  if (expired || until != null) ...[
                     const SizedBox(height: 14),
                     // Side by side, one under the other at large text sizes.
                     Wrap(
@@ -335,7 +335,7 @@ class _AccountCard extends StatelessWidget {
                       runSpacing: 2,
                       children: [
                         Text(
-                          s('validUntil', {'d': '${until.year}-${two(until.month)}-${two(until.day)}'}),
+                          until == null ? s('expiredT') : s(expired ? 'expiredOn' : 'validUntil', {'d': until}),
                           style: t.phoneNote.copyWith(fontSize: 12, color: soft),
                         ),
                         if (days != null)
@@ -428,8 +428,8 @@ class _AccountCard extends StatelessWidget {
 int? _daysLeft(String? rfc3339) {
   final time = rfc3339 == null ? null : DateTime.tryParse(rfc3339);
   if (time == null) return null;
-  final days = time.difference(DateTime.now()).inDays;
-  return days < 0 ? null : days;
+  final remaining = time.difference(DateTime.now());
+  return remaining.isNegative ? null : remaining.inDays;
 }
 
 /// A 50 row: the 32 icon tile, the 17 title, the value in t3 (14), then
