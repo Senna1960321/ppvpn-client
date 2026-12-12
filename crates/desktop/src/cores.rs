@@ -1402,6 +1402,38 @@ mod tests {
     }
 
     #[test]
+    fn refresh_can_recover_the_core_while_a_mode_switch_waits_for_it() {
+        use crate::ConnectionMode;
+
+        let launcher = FakeLauncher::new();
+        launcher.fail_apply.store(true, Ordering::SeqCst);
+        let (client, _, launcher, data_dir) =
+            signed_in_client_with(vec![("200 OK", FIXTURE.to_string())], launcher);
+        wait_for(&client, |s| {
+            matches!(s.standard, StandardState::Failed { .. })
+        });
+        // With no enhanced service the next mode change will reconnect.
+        assert!(block_on(client.connect()).is_err());
+        assert_ne!(client.snapshot().connection.phase, ConnectionPhase::Off);
+
+        std::thread::scope(|scope| {
+            let switch =
+                scope.spawn(|| block_on(client.set_connection_mode(ConnectionMode::Compatible)));
+            wait_for(&client, |s| {
+                s.connection_mode == ConnectionMode::Compatible
+                    && s.connection.phase == ConnectionPhase::Connecting
+            });
+            // Only the refresh can retry the failed standard core.
+            launcher.fail_apply.store(false, Ordering::SeqCst);
+            block_on(client.refresh_profile()).unwrap();
+            switch.join().unwrap().unwrap();
+        });
+        assert_eq!(client.snapshot().connection.phase, ConnectionPhase::On);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
     fn simultaneous_line_choices_and_mode_survive_together() {
         use crate::ConnectionMode;
 

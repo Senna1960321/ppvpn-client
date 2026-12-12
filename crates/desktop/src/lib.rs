@@ -625,11 +625,13 @@ pub struct Client {
     ingress_pins: ingress::PinsCell,
     /// Both modes' states, folded into `snapshot.connection`.
     connection: Mutex<connection::ConnectionParts>,
-    /// Serialises edits to client-settings.json, including the in-memory
-    /// choices used by the next edit. Acquire before `cores` if both are needed.
-    settings_change: tokio::sync::Mutex<()>,
+    /// Serialises mode switches, including disconnect and reconnect.
+    mode_switch: tokio::sync::Mutex<()>,
     /// Serialises core reconfiguration (see `cores`).
     cores: tokio::sync::Mutex<cores::CoreSync>,
+    /// Serialises client-settings.json edits and the pins read by the next
+    /// edit. Acquire after `cores` if needed and release before awaiting a core.
+    settings_change: tokio::sync::Mutex<()>,
     /// Set by `shutdown`; no core is started afterwards.
     shut_down: AtomicBool,
     /// Background re-read of a credential store that failed at launch.
@@ -1077,6 +1079,7 @@ impl Client {
                 routing,
                 ingress_pins,
                 connection: Mutex::new(connection::ConnectionParts::default()),
+                mode_switch: tokio::sync::Mutex::new(()),
                 settings_change: tokio::sync::Mutex::new(()),
                 cores: tokio::sync::Mutex::new(cores::CoreSync::default()),
                 shut_down: AtomicBool::new(false),

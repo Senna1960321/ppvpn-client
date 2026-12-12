@@ -1292,7 +1292,7 @@ impl Client {
         }
         // Install the node list and prune obsolete pins as one settings
         // change. The download above never holds up a user edit.
-        let _settings = self.settings_change.lock().await;
+        let settings = self.settings_change.lock().await;
         let mut changed = false;
         let mut standard_failed = false;
         let applied = self.update_session(session, |state, snapshot| {
@@ -1339,6 +1339,7 @@ impl Client {
         // Before the cores get it: they drop such pins on their own too.
         let nodes = self.profile_nodes();
         self.prune_ingress_pins(&nodes);
+        drop(settings);
         // A failed standard core gets another attempt on every refresh (manual
         // or the 5-minute loop), even when the profile is unchanged.
         if changed || standard_failed {
