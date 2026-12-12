@@ -32,6 +32,8 @@ pub(crate) struct Backend {
     pub(crate) forbidden: Mutex<bool>,
     pub(crate) requests: Mutex<Vec<String>>,
     pub(crate) unread: Mutex<u64>,
+    /// Hold the next unread reply after capturing its count.
+    pub(crate) unread_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Push queue: items not yet acked are delivered.
     pub(crate) push_items: Mutex<Vec<Value>>,
     pub(crate) acked: Mutex<Vec<u64>>,
@@ -219,10 +221,14 @@ impl Backend {
                     r#"{"code":"SUBSCRIPTION_NOT_FOUND"}"#.into(),
                 ),
             },
-            ("GET", "/api/v1/messages/unread-count") => (
-                "200 OK",
-                json!({"count": *self.unread.lock().unwrap()}).to_string(),
-            ),
+            ("GET", "/api/v1/messages/unread-count") => {
+                let count = *self.unread.lock().unwrap();
+                let gate = self.unread_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    let _ = gate.recv_timeout(Duration::from_secs(15));
+                }
+                ("200 OK", json!({"count": count}).to_string())
+            }
             ("GET", "/api/v1/messages") => {
                 let mut all = self.messages.lock().unwrap().clone();
                 all.reverse();
