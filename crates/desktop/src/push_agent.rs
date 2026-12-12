@@ -626,11 +626,17 @@ impl Engine {
         stop: watch::Receiver<bool>,
         retry: Arc<Notify>,
     ) -> Self {
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT);
+        #[cfg(not(test))]
+        let http = builder.build().unwrap_or_default();
+        // Unit tests only talk to the in-process loopback server.
+        #[cfg(test)]
+        let http = builder
+            .no_proxy()
             .build()
-            .unwrap_or_default();
+            .expect("build local push test client");
         Self {
             data_dir: PathBuf::from(data_dir),
             listener,
