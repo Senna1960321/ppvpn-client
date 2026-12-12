@@ -457,6 +457,7 @@ pub struct Error {
 - 拉取 Profile 失败时，保留上一份可用的 Profile，不调用 apply。这一条属于 `ppvpn-account` 和宿主，不属于引擎。后端的口径见 proxy-profile 格式文档（ingress-endpoints.md）：
   - **404**：没有有效订阅、订阅已过期、没有可用节点，或者任一实例的入口没有全部渲染出来（"one or more instances have no available ingress"）。`GET /api/v1/me/proxy-profile` 的 404 用问题码 `code` 区分（backend #469）：`SUBSCRIPTION_REQUIRED` 是没有生效的订阅，`PROXY_NODES_NOT_READY` 是订阅已生效、但还没有发布任何入口。旧版后端两种情况都发 `NOT_FOUND` 或不带 `code`；
   - **500**：违反客户端契约，或者规则集读不出来。
+- 桌面和手机端的**手动刷新与后台下载**可以同时进行。对同一团队，较新的请求一旦更新了节点列表或订阅状态，较早请求的迟到响应就不能再覆盖它。若新请求只遇到临时网络错误，客户端仍可采用较早请求返回的有效 Profile。
 - **续用的硬上限**：保留上一份 Profile 最多到它自己的 `expires_at`。过期后不能再用：引擎进入 `Degraded{ProfileExpired}`（第 4.1 节、第 5 节）。宿主收到后去刷新 Profile 并提示用户；拿不到新 Profile 时，是否停止由宿主决定，因为引擎自己不会因为过期而停止转发。
 - **对 `ppvpn-account` 的要求**：拉取错误分成三类，宿主按类别处理：
   - **暂时性错误**（网络错误、5xx、超时）：保留上一份 Profile（以 `expires_at` 为限），退避重试；

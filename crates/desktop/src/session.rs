@@ -110,6 +110,10 @@ pub(crate) struct SessionState {
     /// Bumped when usable profiles are revoked. A delayed core acceptance
     /// cannot restore the cache, even if a later download has recovered.
     profile_epoch: u64,
+    /// Manual and scheduled downloads can overlap. Keep request order across
+    /// the lifetime of the client, independent of core acceptance epochs.
+    profile_issued: u64,
+    profile_published: Arc<tokio::sync::Mutex<u64>>,
     profile_raw: Option<Arc<Vec<u8>>>,
     nodes: Vec<Node>,
     /// Last team list from `/me/teams`, served when the current team is
@@ -1247,23 +1251,53 @@ impl Client {
 
     /// Download the profile, keep its raw bytes and publish the UI summary.
     async fn fetch_profile(&self, session: u64, user_action: bool) -> Result<(), ClientError> {
-        let epoch = self.session_state().team_epoch;
-        let raw = match self
+        let (epoch, request, published) = {
+            let mut state = self.session_state();
+            if !state.is_session(session) {
+                return Err(ClientError::NotSignedIn);
+            }
+            state.profile_issued += 1;
+            (
+                state.team_epoch,
+                state.profile_issued,
+                state.profile_published.clone(),
+            )
+        };
+        let response = self
             .bearer(
                 session,
                 |token| async move { self.auth.api().proxy_profile(&token).await },
                 ApiError::into_profile_error,
             )
-            .await
+            .await;
+
+        // Serialize publication, never the downloads. Keep the guard through
+        // selection and pin cleanup so a late reply cannot undo either one.
+        let mut published = published.lock().await;
         {
+            let state = self.session_state();
+            if !state.is_session(session) {
+                return Err(ClientError::NotSignedIn);
+            }
+            if state.team_epoch != epoch || request <= *published {
+                return Ok(());
+            }
+        }
+        let raw = match response {
             Ok(raw) => raw,
             Err(error) => {
-                return Err(self.report_profile_failure(session, epoch, error, user_action))
+                // A transient failure does not replace the profile. An older
+                // in-flight download can still supply a usable response.
+                if is_steady_failure(&error) {
+                    *published = request;
+                }
+                return Err(self.report_profile_failure(session, epoch, error, user_action));
             }
         };
         let parsed = match api::parse_profile(&raw) {
             Ok(parsed) => parsed,
             Err(error) => {
+                *published = request;
                 // Persistent until the backend serves a valid profile; the
                 // previously valid one (if any) stays in use.
                 if let Some(info) = error.info() {
@@ -1283,6 +1317,7 @@ impl Client {
             }
         };
         if parsed.nodes.is_empty() {
+            *published = request;
             return Err(self.report_profile_failure(
                 session,
                 epoch,
@@ -1333,6 +1368,7 @@ impl Client {
         if !applied {
             return Ok(());
         }
+        *published = request;
         // Before the cores get it: they drop such pins on their own too.
         let nodes = self.profile_nodes();
         self.prune_ingress_pins(&nodes);
@@ -2176,6 +2212,83 @@ mod tests {
 
     fn saved_login() -> Arc<MemoryPlatform> {
         MemoryPlatform::with_blob(r#"{"version":1,"active_refresh":"jyr_old"}"#)
+    }
+
+    #[test]
+    fn older_profile_replies_cannot_replace_a_newer_refresh() {
+        use crate::test_backend::{wait_until, Backend};
+
+        let backend = Backend::new();
+        *backend.profile.lock().unwrap() = Some(FIXTURE.into());
+        let (client, _, dir) = registered_client(&backend, "macos");
+        wait_for(&client, |s| s.profile_status == ProfileStatus::Ready);
+        let session = client.current_session().unwrap();
+        let initial = client.snapshot().profile.unwrap().revision;
+        let renewed = FIXTURE.replace(&initial, &"b".repeat(64));
+
+        let hold_poll = |reply| {
+            *backend.profile.lock().unwrap() = reply;
+            let (release, gate) = std::sync::mpsc::channel();
+            *backend.profile_gate.lock().unwrap() = Some(gate);
+            let polling = client.clone();
+            let poll = std::thread::spawn(move || block_on(polling.fetch_profile(session, false)));
+            wait_until(|| backend.profile_gate.lock().unwrap().is_none());
+            move || {
+                release.send(()).unwrap();
+                poll.join().unwrap().unwrap();
+            }
+        };
+
+        // Complete a manual refresh before the older scheduled reply arrives.
+        for old in [None, Some(FIXTURE.to_string()), Some("{}".to_string())] {
+            let resume = hold_poll(old);
+            *backend.profile.lock().unwrap() = Some(renewed.clone());
+            block_on(client.refresh_profile()).unwrap();
+            assert_eq!(client.profile_raw().unwrap().as_slice(), renewed.as_bytes());
+            resume();
+
+            let snapshot = client.snapshot();
+            assert_eq!(snapshot.profile_status, ProfileStatus::Ready);
+            assert_eq!(snapshot.profile.unwrap().revision, "b".repeat(64));
+            assert_eq!(client.profile_raw().unwrap().as_slice(), renewed.as_bytes());
+            assert!(!client.nodes().is_empty());
+        }
+
+        // A malformed newer reply retains the previous usable profile and
+        // displays the parse error, even when an old valid reply arrives.
+        let resume = hold_poll(Some(FIXTURE.into()));
+        *backend.profile.lock().unwrap() = Some("{}".into());
+        assert!(block_on(client.refresh_profile()).is_err());
+        resume();
+        assert!(matches!(
+            client.snapshot().profile_status,
+            ProfileStatus::Invalid { previous: true, .. }
+        ));
+        assert_eq!(client.profile_raw().unwrap().as_slice(), renewed.as_bytes());
+
+        // A genuine loss of subscription must also survive an older success.
+        let resume = hold_poll(Some(FIXTURE.into()));
+        *backend.profile.lock().unwrap() = None;
+        let error = block_on(client.refresh_profile()).unwrap_err();
+        assert_eq!(error.info().unwrap().code, ErrorCode::NoSubscription);
+        resume();
+        assert_eq!(
+            client.snapshot().profile_status,
+            ProfileStatus::NoSubscription
+        );
+        assert!(client.profile_raw().is_none());
+        assert!(client.nodes().is_empty());
+
+        // A temporary server outage, however, has no new profile decision.
+        let resume = hold_poll(Some(renewed.clone()));
+        *backend.profile_unavailable.lock().unwrap() = true;
+        assert!(block_on(client.refresh_profile()).is_err());
+        resume();
+        assert_eq!(client.snapshot().profile_status, ProfileStatus::Ready);
+        assert_eq!(client.profile_raw().unwrap().as_slice(), renewed.as_bytes());
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -72,6 +72,10 @@ pub(crate) struct Backend {
     /// Body of `GET /api/v1/me/proxy-profile`; none answers 404
     /// `SUBSCRIPTION_NOT_FOUND`.
     pub(crate) profile: Mutex<Option<String>>,
+    /// Return a temporary server error for profile downloads.
+    pub(crate) profile_unavailable: Mutex<bool>,
+    /// Hold the next profile reply after it has been selected.
+    pub(crate) profile_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl Backend {
@@ -212,6 +216,9 @@ impl Backend {
                 "200 OK",
                 r#"{"items":[{"id":"t1","name":"P","is_personal":true,"is_default":true}]}"#.into(),
             ),
+            ("GET", "/api/v1/me/proxy-profile") if *self.profile_unavailable.lock().unwrap() => {
+                ("503 Service Unavailable", "{}".into())
+            }
             ("GET", "/api/v1/me/proxy-profile") => match self.profile.lock().unwrap().clone() {
                 Some(profile) => ("200 OK", profile),
                 None => (
@@ -510,6 +517,12 @@ pub(crate) fn serve(backend: Arc<Backend>) -> String {
                 }
                 let (status, response_body) =
                     backend.route(&method, path, query, &head.to_ascii_lowercase(), &body);
+                if path == "/api/v1/me/proxy-profile" {
+                    let gate = backend.profile_gate.lock().unwrap().take();
+                    if let Some(gate) = gate {
+                        let _ = gate.recv_timeout(Duration::from_secs(15));
+                    }
+                }
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
                     response_body.len()
