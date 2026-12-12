@@ -101,6 +101,8 @@ L1 和 L2 只跑一遍（`unit`、`integration`）；`macos`、`windows` 不重�
 
 只改了 `docs/` 或 Markdown 的 PR，各 job 照样运行并报告，但都跳过构建和测试步骤（`tools/ci-changes.sh` 的 `code`）；`lint` 仍做敏感信息检查，`advisories` 照常检查（只读 Cargo.lock，约一分钟）。
 
+文件移动或重命名时，CI 按新旧两个路径决定要跑的任务。例如把 Flutter 资源移到 `docs/` 后，仍会构建 Flutter 和 Android 应用。
+
 手动重跑：`gh workflow run ci.yml --ref <分支>`（`windows` 的 G7 Windows 这时跑 5 遍）。
 
 ### Android 分发与更新测试

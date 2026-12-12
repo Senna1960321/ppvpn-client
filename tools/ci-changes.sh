@@ -63,10 +63,11 @@ case "${GITHUB_EVENT_NAME:-}" in
 esac
 [[ -n $base && $base != 0000000000000000000000000000000000000000 ]] || all
 
+# A rename removes a build input at the old path as well as adding one at
+# the new path. Check the compare limit before expanding each change to paths.
 files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" \
-          --jq '.files[].filename') || all
-n=$(grep -c . <<<"$files" || true)
-(( n > 0 && n < 300 )) || all
+          --jq '.files | select(length < 300) | .[] | .filename, (.previous_filename // empty)') || all
+[[ -n $files ]] || all
 
 code=false flutter=false deps=false lock=false macpkg=false memory=false tunnel=false android=false
 while IFS= read -r f; do
