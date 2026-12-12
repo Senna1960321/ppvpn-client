@@ -362,12 +362,32 @@ class _AccountCard extends StatelessWidget {
         PhoneScaffold(
           title: S.current('switchTeam'),
           back: true,
-          child: ValueListenableBuilder(
-            valueListenable: app.teams,
-            builder: (context, teams, _) {
+          child: ListenableBuilder(
+            listenable: Listenable.merge([app.teams, app.teamRefresh]),
+            builder: (context, _) {
               final t = Tokens.of(context);
               final current = app.snapshot.value.teamId;
-              if (teams.isEmpty) return Center(child: Spinner(color: t.accent, size: 20));
+              final teams = app.teams.value;
+              if (teams.isEmpty) {
+                final refresh = app.teamRefresh.value;
+                if (refresh == TeamRefresh.loading) return Center(child: Spinner(color: t.accent, size: 20));
+                final s = S.current;
+                return Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(s(refresh == TeamRefresh.failed ? 'teamsFailed' : 'teamsEmpty'), style: t.phoneBody),
+                      const SizedBox(height: 12),
+                      Button(
+                        kind: ButtonKind.secondary,
+                        height: 44,
+                        label: s('retry'),
+                        onPress: () => unawaited(app.refreshTeams()),
+                      ),
+                    ],
+                  ),
+                );
+              }
               return ListView(
                 padding: phoneScrollPadding(context),
                 children: [
