@@ -477,7 +477,8 @@ impl Inner {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::tunnel::{read_frame, socket_dir, write_frame, SOCKET_FILE};
+    use crate::test_dir::socket_dir;
+    use crate::tunnel::{read_frame, write_frame, SOCKET_FILE};
     use serde_json::json;
     use tokio::net::UnixListener;
     use tokio::sync::watch;

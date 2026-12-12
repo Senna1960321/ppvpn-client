@@ -57,6 +57,8 @@ mod storage;
 mod sysproxy;
 #[cfg(test)]
 mod test_backend;
+#[cfg(test)]
+mod test_dir;
 mod testmode;
 mod traffic;
 mod tunnel;
