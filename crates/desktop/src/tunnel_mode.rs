@@ -477,7 +477,7 @@ impl Inner {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::tunnel::{read_frame, write_frame, SOCKET_FILE};
+    use crate::tunnel::{read_frame, socket_dir, write_frame, SOCKET_FILE};
     use serde_json::json;
     use tokio::net::UnixListener;
     use tokio::sync::watch;
@@ -564,12 +564,6 @@ mod tests {
         }
     }
 
-    fn temp_dir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ppvpn-tm-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     fn mode(dir: &Path) -> (TunnelMode, Arc<Mutex<Vec<ConnectionPhase>>>) {
         let phases = Arc::new(Mutex::new(Vec::new()));
         let seen = phases.clone();
@@ -596,9 +590,9 @@ mod tests {
 
     #[tokio::test]
     async fn changed_ingress_pins_reach_the_live_host_without_restarting() {
-        let dir = temp_dir();
-        let host = host(&dir, "configured");
-        let (mode, _) = mode(&dir);
+        let dir = socket_dir();
+        let host = host(dir.path(), "configured");
+        let (mode, _) = mode(dir.path());
         mode.set_profile(PROFILE, "r1").await.unwrap();
         mode.enable().await.unwrap();
         mode.inner
@@ -635,14 +629,13 @@ mod tests {
             );
         }
         mode.disable().await.unwrap();
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn connect_applies_with_the_selection_starts_and_is_on() {
-        let dir = temp_dir();
-        let host = host(&dir, "configured");
-        let (mode, phases) = mode(&dir);
+        let dir = socket_dir();
+        let host = host(dir.path(), "configured");
+        let (mode, phases) = mode(dir.path());
         mode.set_profile(PROFILE, "r1").await.unwrap();
         mode.enable().await.unwrap();
         assert_eq!(mode.state().phase, ConnectionPhase::On);
@@ -674,10 +667,10 @@ mod tests {
 
     #[tokio::test]
     async fn connect_waits_for_the_host_to_listen() {
-        let dir = temp_dir();
-        let (mode, _) = mode(&dir);
+        let dir = socket_dir();
+        let (mode, _) = mode(dir.path());
         mode.set_profile(PROFILE, "r1").await.unwrap();
-        let late = dir.clone();
+        let late = dir.path().to_owned();
         let started = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
             host(&late, "configured")
@@ -689,8 +682,8 @@ mod tests {
 
     #[tokio::test]
     async fn no_host_is_a_retryable_error() {
-        let dir = temp_dir();
-        let (mode, _) = mode(&dir);
+        let dir = socket_dir();
+        let (mode, _) = mode(dir.path());
         mode.set_profile(PROFILE, "r1").await.unwrap();
         let error = mode.enable().await.unwrap_err();
         let state = mode.state();
@@ -708,9 +701,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_host_stopping_is_an_error() {
-        let dir = temp_dir();
-        let host = host(&dir, "configured");
-        let (mode, _) = mode(&dir);
+        let dir = socket_dir();
+        let host = host(dir.path(), "configured");
+        let (mode, _) = mode(dir.path());
         mode.set_profile(PROFILE, "r1").await.unwrap();
         mode.enable().await.unwrap();
         eventually("the watch", || {
@@ -725,9 +718,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_fatal_engine_is_an_error_and_running_again_is_on() {
-        let dir = temp_dir();
-        let host = host(&dir, "configured");
-        let (mode, _) = mode(&dir);
+        let dir = socket_dir();
+        let host = host(dir.path(), "configured");
+        let (mode, _) = mode(dir.path());
         mode.set_profile(PROFILE, "r1").await.unwrap();
         mode.enable().await.unwrap();
         eventually("the watch", || {
@@ -743,9 +736,9 @@ mod tests {
 
     #[tokio::test]
     async fn disconnect_stops_the_engine_and_the_end_of_the_watch_is_not_an_error() {
-        let dir = temp_dir();
-        let host = host(&dir, "configured");
-        let (mode, phases) = mode(&dir);
+        let dir = socket_dir();
+        let host = host(dir.path(), "configured");
+        let (mode, phases) = mode(dir.path());
         mode.set_profile(PROFILE, "r1").await.unwrap();
         mode.enable().await.unwrap();
         mode.disable().await.unwrap();
@@ -759,17 +752,17 @@ mod tests {
 
     #[tokio::test]
     async fn disconnect_without_a_host_ends_off() {
-        let dir = temp_dir();
-        let (mode, _) = mode(&dir);
+        let dir = socket_dir();
+        let (mode, _) = mode(dir.path());
         mode.disable().await.unwrap();
         assert_eq!(mode.state().phase, ConnectionPhase::Off);
     }
 
     #[tokio::test]
     async fn a_new_profile_is_applied_while_on_and_kept_while_off() {
-        let dir = temp_dir();
-        let host = host(&dir, "configured");
-        let (mode, _) = mode(&dir);
+        let dir = socket_dir();
+        let host = host(dir.path(), "configured");
+        let (mode, _) = mode(dir.path());
         mode.set_profile(PROFILE, "r1").await.unwrap();
         assert!(host.paths().is_empty());
         mode.enable().await.unwrap();
@@ -787,9 +780,9 @@ mod tests {
 
     #[tokio::test]
     async fn restore_attaches_to_a_running_tunnel() {
-        let dir = temp_dir();
-        let host = host(&dir, "running");
-        let (mode, _) = mode(&dir);
+        let dir = socket_dir();
+        let host = host(dir.path(), "running");
+        let (mode, _) = mode(dir.path());
         mode.restore().await;
         assert_eq!(mode.state().phase, ConnectionPhase::On);
         assert!(!host.paths().contains(&"/v1/apply-profile".to_string()));
@@ -799,7 +792,8 @@ mod tests {
 
     #[tokio::test]
     async fn restore_without_a_tunnel_stays_off() {
-        let (mode, phases) = mode(&temp_dir());
+        let dir = socket_dir();
+        let (mode, phases) = mode(dir.path());
         mode.restore().await;
         assert_eq!(mode.state().phase, ConnectionPhase::Off);
         assert!(phases.lock().unwrap().is_empty());

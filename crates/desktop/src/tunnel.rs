@@ -201,6 +201,15 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
     Ok(Some(frame))
 }
 
+/// The macOS temporary root plus a UUID and socket name can exceed sun_path.
+#[cfg(all(test, unix))]
+pub(crate) fn socket_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("ppvpn-sock-")
+        .tempdir_in("/tmp")
+        .expect("create short socket directory")
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -229,19 +238,13 @@ mod tests {
         requests
     }
 
-    fn temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ppvpn-tunnel-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[tokio::test]
     async fn a_call_sends_path_and_body_and_returns_the_data() {
-        let dir = temp_dir();
-        let mut requests = host(&dir, |_| {
+        let dir = socket_dir();
+        let mut requests = host(dir.path(), |_| {
             vec![json!({ "ok": true, "data": { "node_count": 3 } })]
         });
-        let transport = TunnelTransport::in_dir(&dir);
+        let transport = TunnelTransport::in_dir(dir.path());
         let data = transport
             .call(
                 "/v1/select-node",
@@ -259,12 +262,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_error_answer_is_the_cores_error() {
-        let dir = temp_dir();
-        let _requests = host(&dir, |_| {
+        let dir = socket_dir();
+        let _requests = host(dir.path(), |_| {
             vec![json!({ "ok": false, "error": {
                 "code": "TUNNEL_NOT_READY", "message": "starting", "retryable": true } })]
         });
-        let error = TunnelTransport::in_dir(&dir)
+        let error = TunnelTransport::in_dir(dir.path())
             .call("/v1/get-status", json!({}), Duration::from_secs(5))
             .await
             .unwrap_err();
@@ -281,7 +284,8 @@ mod tests {
 
     #[tokio::test]
     async fn no_host_is_a_transport_error() {
-        let error = TunnelTransport::in_dir(&temp_dir())
+        let dir = socket_dir();
+        let error = TunnelTransport::in_dir(dir.path())
             .call("/v1/get-status", json!({}), Duration::from_secs(5))
             .await
             .unwrap_err();
@@ -290,8 +294,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_watch_yields_statuses_skips_other_kinds_and_ends_when_the_host_closes() {
-        let dir = temp_dir();
-        let mut requests = host(&dir, |_| {
+        let dir = socket_dir();
+        let mut requests = host(dir.path(), |_| {
             vec![
                 json!({ "ok": true, "data": { "kind": "status", "status": { "state": "starting" } } }),
                 json!({ "ok": true, "data": { "kind": "health", "round": 1 } }),
@@ -299,7 +303,7 @@ mod tests {
                     "state": "running", "selected_node_id": "hk" } } }),
             ]
         });
-        let mut watch = TunnelTransport::in_dir(&dir).watch().await.unwrap();
+        let mut watch = TunnelTransport::in_dir(dir.path()).watch().await.unwrap();
         assert_eq!(watch.next().await.unwrap().unwrap().state, "starting");
         let running = watch.next().await.unwrap().unwrap();
         assert_eq!(running.state, "running");
