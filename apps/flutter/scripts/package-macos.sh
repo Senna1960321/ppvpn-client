@@ -10,6 +10,7 @@
 #   PPVPN_BINARIES_DIR         the service helpers, <bin>-universal-apple-darwin or
 #                              <bin>-<triple> (default build/binaries, as
 #                              tools/desktop/build-service.sh stages them)
+#                              Prefer <bin>-<triple> when both are present.
 #   PPVPN_UPDATE_FEED_URL      Sparkle appcast. Unset: the channel's feed on the update
 #                              site, <PPVPN_UPDATE_SITE>/desktop/<channel>/appcast-<platform>.xml,
 #                              when both the site and the channel are given; otherwise
@@ -108,9 +109,12 @@ plist_set PPVPNUpdateFeedURL string "$feed"
 plist_set SUPublicEDKey string "${PPVPN_SPARKLE_PUBLIC_KEY:-}"
 plist_set SUEnableAutomaticChecks bool true
 plist_set PPVPNDeferUpdatePresentation bool true
+# A full build refreshes both slices before combining them. A subsequent
+# single-architecture build refreshes only its slice, leaving the universal
+# helper from the earlier build in the same directory.
 for bin in ppvpn-service ppvpn-service-install ppvpn-service-uninstall; do
-  file="$bins/$bin-universal-apple-darwin"
-  [ -f "$file" ] || file="$bins/$bin-$triple"
+  file="$bins/$bin-$triple"
+  [ -f "$file" ] || file="$bins/$bin-universal-apple-darwin"
   [ -f "$file" ] || { echo "$bin missing in $bins (tools/desktop/build-service.sh macos)" >&2; exit 1; }
   install -m 755 "$file" "$contents/MacOS/$bin"
 done

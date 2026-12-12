@@ -34,7 +34,8 @@ cargo build --locked -p ppvpn-service --profile service --bins
 tools/desktop/build-service.sh macos
 ```
 
-macOS 的打包（`apps/flutter/scripts/package-macos.sh`）需要这些产物。
+macOS 打包脚本（`apps/flutter/scripts/package-macos.sh`）优先使用目标架构的服务程序，缺少对应文件时才使用通用版。
+用 `tools/desktop/build-service.sh macos-arm64` 或 `macos-x86_64` 单独重建后，可以直接打包该架构。
 
 ## 尚未迁入的部分
 
