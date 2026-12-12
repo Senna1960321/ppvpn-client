@@ -276,12 +276,15 @@ class VersionSettings extends StatelessWidget {
           builder: (context, constraints) {
             final narrow = constraints.maxWidth < 420;
             final canCheck = Updates.installs || Updates.notices;
-            final checkButton = Button(
-              kind: ButtonKind.text,
-              height: Tokens.smallButtonHeight,
-              fontSize: 12,
-              label: s('checkUpdates'),
-              onPress: () => unawaited(Updates.check()),
+            final checkButton = ValueListenableBuilder(
+              valueListenable: Updates.apkStatus,
+              builder: (context, status, _) => Button(
+                kind: ButtonKind.text,
+                height: Tokens.smallButtonHeight,
+                fontSize: 12,
+                label: s(status == ApkStatus.checking ? 'checkingUpdates' : 'checkUpdates'),
+                onPress: status?.busy == true ? null : () => unawaited(Updates.check()),
+              ),
             );
             return Column(
               children: [
@@ -342,36 +345,31 @@ class VersionSettings extends StatelessWidget {
                       CopyButton(text: notice.command!, label: s('copyCommand'))
                     else
                       ValueListenableBuilder(
-                        valueListenable: Updates.busy,
-                        builder: (context, busy, _) => Button(
+                        valueListenable: Updates.apkStatus,
+                        builder: (context, status, _) => Button(
                           kind: ButtonKind.primary,
-                          label: s(busy ? 'apkDownloading' : 'apkInstall'),
-                          onPress: busy ? null : () => unawaited(Updates.installApk()),
+                          label: s(status == ApkStatus.downloading ? 'apkDownloading' : 'apkInstall'),
+                          onPress: status?.busy == true ? null : () => unawaited(Updates.installApk()),
                         ),
                       ),
                   ],
                 ),
         ),
         ValueListenableBuilder(
-          valueListenable: Updates.installPermission,
-          builder: (context, needed, _) => needed
-              ? _SubRow(
-                  children: [Expanded(child: Text(s('apkPermission'), style: t.note))],
-                )
-              : const SizedBox.shrink(),
-        ),
-        ValueListenableBuilder(
-          valueListenable: Updates.checked,
-          builder: (context, checked, _) =>
-              checked == CheckResult.failed && Updates.notice.value?.command == null && Updates.notice.value != null
-              ? _SubRow(
-                  children: [
-                    Expanded(
-                      child: Text(s('apkInstallFailed'), style: t.note.copyWith(color: t.bad)),
-                    ),
-                  ],
-                )
-              : const SizedBox.shrink(),
+          valueListenable: Updates.apkStatus,
+          builder: (context, status, _) => switch (status) {
+            ApkStatus.permissionRequired => _SubRow(
+              children: [Expanded(child: Text(s('apkPermission'), style: t.note))],
+            ),
+            ApkStatus.installFailed => _SubRow(
+              children: [
+                Expanded(
+                  child: Text(s('apkInstallFailed'), style: t.note.copyWith(color: t.bad)),
+                ),
+              ],
+            ),
+            _ => const SizedBox.shrink(),
+          },
         ),
         ValueListenableBuilder(
           valueListenable: Updates.autoUpdate,

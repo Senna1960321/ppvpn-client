@@ -345,7 +345,9 @@ From the native apps' feeds, as they update (`lib/updates.dart`):
   quits on its own after 30 s.
 - Website Android APK: initialized before the phone UI starts, including
   while signed out. It checks after 15 seconds and every 24 hours, or from
-  Check for Updates. Download and Install opens Android's install permission
+  Check for Updates. A new check clears the previous update offer and
+  installation prompts. If the check fails, retry Check for Updates.
+  Download and Install opens Android's install permission
   settings when needed; return and tap again after granting permission.
   The native plugin checks the HTTPS origin, bytes, package/version and
   installed signer before sharing a private-cache file with Android's

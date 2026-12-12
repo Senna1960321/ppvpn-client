@@ -47,8 +47,18 @@ class UpdateNotice {
   final String? command;
 }
 
-/// How a check the user asked for ended (Linux; WinSparkle and Sparkle show their own).
+/// How the Linux or Android update check ended.
 enum CheckResult { upToDate, available, failed }
+
+/// Only an active check or download prevents a retry.
+enum ApkStatus {
+  checking,
+  downloading,
+  permissionRequired,
+  installFailed;
+
+  bool get busy => this == checking || this == downloading;
+}
 
 class Updates {
   Updates._();
@@ -89,13 +99,11 @@ class Updates {
   /// Quits the app once the service accepted an idle install (main.dart).
   static Future<void> Function() _quit = () async {};
 
-  /// Linux: the newer build, while there is one.
+  /// Current Linux or website Android update, while there is one.
   static final ValueNotifier<UpdateNotice?> notice = ValueNotifier(null);
 
-  /// Linux: the last check the user asked for.
   static final ValueNotifier<CheckResult?> checked = ValueNotifier(null);
-  static final ValueNotifier<bool> busy = ValueNotifier(false);
-  static final ValueNotifier<bool> installPermission = ValueNotifier(false);
+  static final ValueNotifier<ApkStatus?> apkStatus = ValueNotifier(null);
   static bool _apk = false;
 
   static String? _feed;
@@ -144,14 +152,19 @@ class Updates {
     return rust.updatePromptDeferred();
   }
 
+  /// Read the Android distribution's capabilities without starting its polling timer.
+  static Future<void> readApkAvailability() async {
+    final state = await _channel.invokeMapMethod<String, Object?>('state');
+    _apk = state?['available'] == true;
+    installs = _apk;
+  }
+
   /// Starts the platform's updater, once the window exists. [idle] tells
   /// whether the app is idle; [quit] quits it for an idle install.
   static Future<void> start({required Future<bool> Function() idle, required Future<void> Function() quit}) async {
     if (Platform.isAndroid) {
       try {
-        final state = await _channel.invokeMapMethod<String, Object?>('state');
-        _apk = state?['available'] == true;
-        installs = _apk;
+        await readApkAvailability();
         if (_apk)
           unawaited(() async {
             await Future<void>.delayed(const Duration(seconds: 15));
@@ -326,8 +339,11 @@ class Updates {
   /// (Linux) the repository's latest.json.
   static Future<void> check() async {
     if (_apk) {
-      if (busy.value) return;
-      busy.value = true;
+      if (apkStatus.value?.busy == true) return;
+      // The previous offer and any instructions for installing it belong
+      // to the previous check. A failed recheck must not offer it again.
+      apkStatus.value = ApkStatus.checking;
+      notice.value = null;
       checked.value = null;
       try {
         final next = await _channel.invokeMapMethod<String, Object?>('check');
@@ -339,7 +355,7 @@ class Updates {
         debugPrint('APK update check: $error');
         checked.value = CheckResult.failed;
       } finally {
-        busy.value = false;
+        apkStatus.value = null;
       }
     } else if (Platform.isMacOS) {
       await _channel.invokeMethod<void>('check');
@@ -352,17 +368,18 @@ class Updates {
   }
 
   static Future<void> installApk() async {
-    if (!_apk || busy.value) return;
-    busy.value = true;
-    checked.value = null;
-    installPermission.value = false;
+    if (!_apk || notice.value == null || apkStatus.value?.busy == true) return;
+    apkStatus.value = ApkStatus.downloading;
+    ApkStatus? result;
     try {
-      installPermission.value = await _channel.invokeMethod<String>('install') == 'permission';
+      if (await _channel.invokeMethod<String>('install') == 'permission') {
+        result = ApkStatus.permissionRequired;
+      }
     } on PlatformException catch (error) {
       debugPrint('APK install: $error');
-      checked.value = CheckResult.failed;
+      result = ApkStatus.installFailed;
     } finally {
-      busy.value = false;
+      apkStatus.value = result;
     }
   }
 
