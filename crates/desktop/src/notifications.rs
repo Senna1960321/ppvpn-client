@@ -25,11 +25,14 @@ const POLL_INTERVAL: Duration = if cfg!(test) {
 #[derive(Default)]
 pub(crate) struct NotificationState {
     pub(crate) task: Option<tokio::task::JoinHandle<()>>,
+    // Polls, inbox loads and read actions can all refresh the same badge.
+    started: u64,
+    applied: u64,
 }
 
 impl NotificationState {
     pub(crate) fn reset(&mut self) {
-        if let Some(task) = self.task.take() {
+        if let Some(task) = std::mem::take(self).task {
             task.abort();
         }
     }
@@ -143,6 +146,14 @@ impl Client {
     }
 
     async fn refresh_unread(&self, session: u64) -> Result<(), ClientError> {
+        let request = {
+            let mut state = self.session_state();
+            if !state.is_session(session) {
+                return Err(ClientError::NotSignedIn);
+            }
+            state.notifications.started += 1;
+            state.notifications.started
+        };
         let count = self
             .bearer(
                 session,
@@ -151,7 +162,12 @@ impl Client {
             )
             .await?;
         let count = u32::try_from(count).unwrap_or(u32::MAX);
-        self.update_session(session, |_, snapshot| {
+        self.update_session(session, |state, snapshot| {
+            // Only a newer successful refresh supersedes an outstanding reply.
+            if request <= state.notifications.applied {
+                return false;
+            }
+            state.notifications.applied = request;
             snapshot.unread_notifications = count;
             true
         });
@@ -339,6 +355,58 @@ mod tests {
 
         block_on(client.logout()).unwrap();
         assert_eq!(client.snapshot().unread_notifications, 0);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_late_poll_cannot_undo_a_read_or_unread_badge_refresh() {
+        let backend = Backend::new();
+        backend.add_message(6);
+        *backend.unread.lock().unwrap() = 1;
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-badge-test");
+        let client = client(&base, &dir);
+        wait_until(|| client.snapshot().unread_notifications == 1);
+
+        // Drive the same poll explicitly so a timer tick cannot mask a stale reply.
+        let task = client.session_state().notifications.task.take().unwrap();
+        task.abort();
+        let _ = block_on(task);
+        let session = client.current_session().unwrap();
+        let hold_poll = || {
+            let (release, gate) = std::sync::mpsc::channel();
+            *backend.unread_gate.lock().unwrap() = Some(gate);
+            let polling = client.clone();
+            let poll = std::thread::spawn(move || block_on(polling.refresh_unread(session)));
+            wait_until(|| backend.unread_gate.lock().unwrap().is_none());
+            move || {
+                release.send(()).unwrap();
+                poll.join().unwrap().unwrap();
+            }
+        };
+
+        for count in [0_u32, 1] {
+            let resume = hold_poll();
+            // The old reply is already captured. Complete the user action first.
+            *backend.unread.lock().unwrap() = u64::from(count);
+            if count == 0 {
+                block_on(client.mark_all_notifications_read()).unwrap();
+            } else {
+                block_on(client.mark_notification_unread(6)).unwrap();
+            }
+            assert_eq!(client.snapshot().unread_notifications, count);
+            resume();
+            assert_eq!(client.snapshot().unread_notifications, count);
+        }
+
+        // A newer request with no count must not discard a useful reply.
+        *backend.unread.lock().unwrap() = 2;
+        let resume = hold_poll();
+        *backend.forbidden.lock().unwrap() = true;
+        assert!(block_on(client.refresh_unread(session)).is_err());
+        resume();
+        assert_eq!(client.snapshot().unread_notifications, 2);
         client.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
