@@ -125,6 +125,10 @@ impl Client {
         node_id: String,
         endpoint_key: Option<String>,
     ) -> Result<(), ClientError> {
+        // Validate after waiting. Keep the read, save and live application
+        // ordered with other edits and any core reconfiguration in flight.
+        let _settings = self.settings_change.lock().await;
+        let _sync = self.cores.lock().await;
         self.current_session()?;
         let Some(node) = self
             .profile_nodes()
@@ -186,7 +190,8 @@ impl Client {
     }
 
     /// A new profile: pins of ingresses it no longer has go back to
-    /// automatic and are reported. Called with the new node list.
+    /// automatic and are reported. Called with the new node list under
+    /// `settings_change`.
     pub(crate) fn prune_ingress_pins(&self, nodes: &[Node]) {
         let mut pins = self.ingress_pins.get();
         let cleared = prune(&mut pins, nodes);

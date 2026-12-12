@@ -1290,6 +1290,9 @@ impl Client {
                 user_action,
             ));
         }
+        // Install the node list and prune obsolete pins as one settings
+        // change. The download above never holds up a user edit.
+        let _settings = self.settings_change.lock().await;
         let mut changed = false;
         let mut standard_failed = false;
         let applied = self.update_session(session, |state, snapshot| {

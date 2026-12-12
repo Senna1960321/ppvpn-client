@@ -1,5 +1,5 @@
 //! Client-wide mutation lease and synchronous invalidation. Lock order:
-//! mutation -> mode_switch/cores -> session/snapshot -> Engine transport gate.
+//! mutation -> settings_change -> cores -> session/snapshot -> Engine transport gate.
 //! Synchronous callbacks invalidate versions but never block waiting for lease.
 use crate::auto_route::Epoch;
 use std::sync::{Arc, Mutex};

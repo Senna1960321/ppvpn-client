@@ -481,7 +481,7 @@ impl Client {
     }
 
     async fn apply_routing_mode(&self, mode: crate::RoutingMode) -> Result<(), ClientError> {
-        let _switch = self.mode_switch.lock().await;
+        let _settings = self.settings_change.lock().await;
         // A profile refresh must not apply the tentative mode during rollback.
         let _cores = self.cores.lock().await;
         let current = self.routing.get();
@@ -533,7 +533,7 @@ impl Client {
     /// Persists `mode`; when the connection is not off, disconnects and
     /// connects again in the new mode.
     pub(crate) async fn change_mode(&self, mode: ConnectionMode) -> Result<(), ClientError> {
-        let _switch = self.mode_switch.lock().await;
+        let _settings = self.settings_change.lock().await;
         let (current, phase) = self
             .snapshot
             .lock()
