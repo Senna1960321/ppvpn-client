@@ -17,7 +17,7 @@ import '../app_state.dart';
 import '../links.dart';
 import '../pages/sign_in.dart' show SignInError, signInError;
 import '../pages/diagnostics.dart';
-import '../pages/settings.dart' show VersionSettings;
+import '../pages/settings.dart' show PhoneVersionSettings;
 import '../src/rust/api.dart' as rust;
 import '../strings.dart';
 import '../theme.dart';
@@ -248,7 +248,7 @@ class _Panel extends StatelessWidget {
                 PhoneScaffold(
                   title: s('checkUpdates'),
                   back: true,
-                  child: const Padding(padding: EdgeInsets.all(16), child: VersionSettings()),
+                  child: const PhoneVersionSettings(),
                 ),
               ),
             ),

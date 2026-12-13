@@ -174,7 +174,7 @@ class PhoneMe extends StatelessWidget {
                       PhoneScaffold(
                         title: s('checkUpdates'),
                         back: true,
-                        child: const Padding(padding: EdgeInsets.all(16), child: VersionSettings()),
+                        child: const PhoneVersionSettings(),
                       ),
                     ),
                   ),
