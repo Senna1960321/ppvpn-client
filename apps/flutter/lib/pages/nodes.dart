@@ -5,6 +5,8 @@
 // the current node. Not in the prototype: the search field and the row
 // context menu.
 
+import 'dart:math' as math;
+
 import 'package:flutter/widgets.dart';
 
 import '../app_state.dart';
@@ -164,61 +166,78 @@ class _Table extends StatelessWidget {
   final String? selected;
   final ValueChanged<String> onSelect;
 
-  // Columns: mark 20, node (flex), tier, region, lines 150, latency 84; 12
-  // apart. Tier and region are the design's 52 and 68 for Chinese, wider
-  // for longer (English) labels.
-  static final _wide = S.current('colTier') != '入口';
-  static final double _tierWidth = _wide ? 76 : 52;
-  static final double _regionWidth = _wide ? 104 : 68;
-  static Widget _cells(List<Widget> c) => Row(
-    children: [
-      SizedBox(width: 20, child: c[0]),
-      const SizedBox(width: 12),
-      Expanded(child: c[1]),
-      const SizedBox(width: 12),
-      SizedBox(width: _tierWidth, child: c[2]),
-      const SizedBox(width: 12),
-      SizedBox(width: _regionWidth, child: c[3]),
-      const SizedBox(width: 12),
-      SizedBox(width: 150, child: c[4]),
-      const SizedBox(width: 12),
-      SizedBox(
-        width: 84,
-        child: Align(alignment: Alignment.centerRight, child: c[5]),
-      ),
-    ],
-  );
-
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(builder: _table);
+
+  Widget _table(BuildContext context, BoxConstraints box) {
     final t = Tokens.of(context);
     final s = S.current;
     final head = t.note.copyWith(fontWeight: FontWeight.w500);
+    // Keep space for the flag and name. On narrow windows, stack each
+    // region above its routes rather than losing the only flexible column.
+    final scale = math.max(
+      1.0,
+      MediaQuery.textScalerOf(context).scale(12) / 12,
+    );
+    final compact = box.maxWidth < (s.zh ? 640 : 700);
+    final padding = EdgeInsets.symmetric(horizontal: compact ? 8 : 16);
+    Widget cells(List<Widget> c, {bool header = false}) => Row(
+      spacing: compact ? 6 : 12,
+      children: [
+        SizedBox(width: compact ? 16 : 20, child: c[0]),
+        Expanded(child: c[1]),
+        SizedBox(width: s.zh ? 52 : 76, child: c[2]),
+        if (compact)
+          SizedBox(
+            width: 116,
+            child: header
+                ? Text(
+                    '${s('colRegion')} / ${s('colRoutes')}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: head,
+                  )
+                : Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [c[3], c[4]],
+                  ),
+          )
+        else ...[
+          SizedBox(width: s.zh ? 68 : 104, child: c[3]),
+          SizedBox(width: 150, child: c[4]),
+        ],
+        SizedBox(
+          width: 84 * scale,
+          child: Align(alignment: Alignment.centerRight, child: c[5]),
+        ),
+      ],
+    );
     return CardBox(
       child: Column(
         children: [
           Container(
             height: Tokens.tableHeaderHeight,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            padding: padding,
             decoration: BoxDecoration(
               color: t.sunk,
               border: Border(bottom: BorderSide(color: t.hair)),
             ),
-            child: _cells([
+            child: cells([
               const SizedBox(),
               Text('${s('colName')} · ${nodes.length}', style: head),
               Text(s('colTier'), style: head),
               Text(s('colRegion'), style: head),
               Text(s('colRoutes'), style: head),
               Text(s('colLatency'), style: head),
-            ]),
+            ], header: true),
           ),
           Expanded(
             child: ValueListenableBuilder(
               valueListenable: app.latency,
               builder: (context, latency, _) => ListView.builder(
                 itemCount: nodes.length,
-                itemExtent: Tokens.tableRowHeight,
+                itemExtent: Tokens.tableRowHeight * scale,
                 itemBuilder: (context, index) {
                   final node = nodes[index];
                   final isCurrent = node.id == current;
@@ -232,7 +251,7 @@ class _Table extends StatelessWidget {
                     builder: (context, hovered) => AnimatedContainer(
                       duration: Tokens.motion(context, Tokens.motionFast),
                       curve: Tokens.motionFastCurve,
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      padding: padding,
                       decoration: BoxDecoration(
                         color: isSelected
                             ? t.accentSoft
@@ -246,7 +265,7 @@ class _Table extends StatelessWidget {
                               : BorderSide.none,
                         ),
                       ),
-                      child: _cells([
+                      child: cells([
                         AnimatedOpacity(
                           opacity: isCurrent ? 1 : 0,
                           duration: Tokens.motion(context, Tokens.motionBase),
