@@ -350,7 +350,8 @@ if [ "$os" = checks ]; then
   exit 0
 fi
 
-lib="$root/target/release"
+target_dir=$("$root/tools/desktop/cargo-target-dir.sh")
+lib="$target_dir/release"
 if [ "$os" = android ]; then
   # The bridge for the APK's two ABIs (arm64 phones, x86_64 emulators),
   # linked by the NDK's clang for API 26, in jniLibs.
@@ -364,7 +365,7 @@ if [ "$os" = android ]; then
       "CC_${triple//-/_}=$bin/${triple}26-clang" "AR_${triple//-/_}=$bin/llvm-ar" \
       "BINDGEN_EXTRA_CLANG_ARGS_${triple//-/_}=--target=${triple}26" \
       cargo build --release --locked -p ppvpn-flutter --target "$triple")
-    so=$root/target/$triple/release/libppvpn_flutter.so
+    so=$target_dir/$triple/release/libppvpn_flutter.so
     mkdir -p "android/app/src/main/jniLibs/$abi"
     cp "$so" "android/app/src/main/jniLibs/$abi/"
     # A C++ dependency linked against the shared libc++ needs it beside.
@@ -407,7 +408,7 @@ elif [ "$os" = ios ]; then
   [ -n "$native" ] || { cat build/ios-rustc.log >&2; echo "rustc printed no native-static-libs" >&2; exit 1; }
   echo "native-static-libs: $native"
   mkdir -p ios/rust
-  cp "$root/target/$triple/release/libppvpn_flutter.a" ios/rust/
+  cp "$target_dir/$triple/release/libppvpn_flutter.a" ios/rust/
   python3 scripts/check-ios-staticlib.py ios/rust/libppvpn_flutter.a runner/ios/Runner/Bridge.exports
   NATIVE="$native" python3 - <<'PY'
 import json, os
@@ -495,9 +496,9 @@ elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
       *) echo "unsupported arch in MACOS_ARCHS: $arch" >&2; exit 1 ;;
     esac
     (cd "$root" && cargo build --release --locked -p ppvpn-flutter --target "$triple")
-    slices+=("$root/target/$triple/release/libppvpn_flutter.dylib")
+    slices+=("$target_dir/$triple/release/libppvpn_flutter.dylib")
   done
-  lib="$root/target/universal-apple-darwin/release"
+  lib="$target_dir/universal-apple-darwin/release"
   mkdir -p "$lib"
   if [ ${#slices[@]} = 1 ]; then
     cp "${slices[0]}" "$lib/libppvpn_flutter.dylib"

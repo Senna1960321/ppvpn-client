@@ -277,6 +277,8 @@ jobs:
       PPVPN_VERSION: ${{ needs.prepare.outputs.version }}
       PPVPN_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
       PPVPN_API_BASE_DEFAULT: ${{ needs.prepare.outputs.channel == 'dev' && secrets.PPVPN_API_BASE || needs.prepare.outputs.channel != 'dev' && vars.PPVPN_API_BASE || '' }}
+      # The packaging job takes the agent from target/release in the artifact.
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
       # bindgen's libclang (btls-sys), from the runner's LLVM.
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
     defaults:

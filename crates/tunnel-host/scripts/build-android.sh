@@ -19,7 +19,7 @@ shift
 abis=("$@")
 [ ${#abis[@]} -gt 0 ] || abis=(arm64-v8a x86_64)
 cd "$(dirname "$0")/../../.."
-root=$(pwd)
+target_dir=$(tools/desktop/cargo-target-dir.sh)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
@@ -48,7 +48,7 @@ for abi in "${abis[@]}"; do
 	fi
 	env "${ndk_env[@]}" cargo rustc --locked --profile mobile -p ppvpn-tunnel-host --lib \
 		--crate-type cdylib --target "$triple"
-	so="$root/target/$triple/mobile/libppvpn_tunnel.so"
+	so="$target_dir/$triple/mobile/libppvpn_tunnel.so"
 	[ -f "$so" ] || { echo "no $so" >&2; exit 1; }
 	mkdir -p "$out/$abi"
 	"$bin/llvm-strip" --strip-unneeded -o "$out/$abi/libppvpn_tunnel.so" "$so"
