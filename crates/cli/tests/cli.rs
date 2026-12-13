@@ -126,6 +126,36 @@ fn help_exits_zero_on_stdout() {
 }
 
 #[test]
+fn json_help_preserves_the_requested_command_and_output_contract() {
+    // A literal argument after the end-of-options marker is not a flag.
+    assert_eq!(
+        run(&["--help", "--", "--json"]).stdout,
+        run(&["--help"]).stdout
+    );
+    for (args, plain) in [
+        (&["--json", "--help"][..], &["--help"][..]),
+        (&["mode", "--json", "-h"], &["mode", "-h"]),
+        (
+            &["--json", "team", "use", "--help"],
+            &["team", "use", "--help"],
+        ),
+        (&["team", "use", "-h", "--json"], &["team", "use", "-h"]),
+    ] {
+        let text = run(plain);
+        assert_eq!(text.code, 0);
+        assert!(text.stdout.contains("Usage:"));
+        let response = run(args);
+        assert_eq!(response.code, 0, "{args:?}");
+        assert!(response.stderr.is_empty());
+        assert_eq!(
+            response.json(),
+            serde_json::json!({"ok": true, "help": text.stdout}),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn arguments_are_checked_before_anything_else() {
     let cases: &[&[&str]] = &[
         &["use"],
