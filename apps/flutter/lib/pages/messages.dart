@@ -795,6 +795,9 @@ class _Detail extends StatelessWidget {
               ),
               Expanded(
                 child: SingleChildScrollView(
+                  // Inbox and broadcast IDs are independent. Only retain the
+                  // scroll position while reading the same article.
+                  key: ValueKey((message.id, position == null)),
                   padding: Tokens.messageDetailPadding,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
