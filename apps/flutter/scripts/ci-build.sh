@@ -110,14 +110,16 @@ replace() {
 }
 
 if [ "$os" != checks ]; then
-  # The runner for this platform, then without the counter sample's test.
-  # flutter create overwrites pubspec.lock with its template's: preserve the
-  # committed lockfile across --no-pub so --enforce-lockfile below enforces it.
-  lock_backup=$(mktemp)
-  cp pubspec.lock "$lock_backup"
-  flutter create --no-pub --platforms="$os" --org com.peakpassvpn --project-name ppvpn_flutter . >/dev/null
-  mv "$lock_backup" pubspec.lock
-  rm -rf test
+  # flutter create preserves existing runner files, including our previous
+  # template edits. Generate a fresh template away from the app and its lockfile.
+  (
+    template=$(mktemp -d)
+    trap 'rm -rf "$template"' EXIT
+    flutter create --no-pub --platforms="$os" --org com.peakpassvpn --project-name ppvpn_flutter "$template" >/dev/null
+    mkdir -p "$os"
+    cp -R "$template/$os/." "$os/"
+    cp "$template/.metadata" .
+  )
   # The native app's icon replaces the template's (other file names).
   if [ "$os" = macos ]; then
     rm -rf macos/Runner/Assets.xcassets/AppIcon.appiconset

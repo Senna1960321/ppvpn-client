@@ -158,8 +158,9 @@ repositories are retired, #677), and mobile apps in `android` and `ios`.
 `tools/ci-changes.sh` selects the affected jobs, including the Android job when
 its updater test harness changes. `scripts/ci-build.sh` does the following:
 
-1. for platform builds, generates the platform runner (`flutter create`),
-   copies `runner/<os>/` over it, gives it the native apps' identity (above),
+1. for platform builds, generates a fresh runner template in a temporary
+   directory on each build. It copies the selected platform into the app,
+   overlays `runner/<os>/`, gives it the native apps' identity (above),
    and keeps the window hidden until `main.dart` shows it on Windows;
 2. generates the bridge glue (`flutter_rust_bridge_codegen generate`);
 3. analyses the Dart code and, when `FLUTTER_TARGET=checks`, runs the host
