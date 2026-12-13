@@ -87,28 +87,34 @@ class PhoneMe extends StatelessWidget {
                   );
                 },
               ),
-              ValueListenableBuilder(
-                valueListenable: Settings.language,
-                builder: (context, language, _) {
-                  // Each language in its own name.
-                  final options = [
-                    (rust.UiLanguage.system, s('sys')),
-                    (rust.UiLanguage.chinese, '中文'),
-                    (rust.UiLanguage.english, 'English'),
-                  ];
-                  return _Row(
-                    icon: AppIcons.languages,
-                    title: s('language'),
-                    value: _name(options, language),
-                    onPress: () => pushPhoneChoice(
-                      context,
-                      title: s('language'),
-                      options: options,
-                      value: language,
-                      onChanged: Settings.setLanguage,
-                    ),
-                  );
-                },
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ValueListenableBuilder(
+                    valueListenable: Settings.language,
+                    builder: (context, language, _) {
+                      // Each language in its own name.
+                      final options = [
+                        (rust.UiLanguage.system, s('sys')),
+                        (rust.UiLanguage.chinese, '中文'),
+                        (rust.UiLanguage.english, 'English'),
+                      ];
+                      return _Row(
+                        icon: AppIcons.languages,
+                        title: s('language'),
+                        value: _name(options, language),
+                        onPress: () => pushPhoneChoice(
+                          context,
+                          title: s('language'),
+                          options: options,
+                          value: language,
+                          onChanged: Settings.setLanguage,
+                        ),
+                      );
+                    },
+                  ),
+                  const PreferenceSaveError(),
+                ],
               ),
               // Network diagnostics (#521): its page says the DoH resolvers
               // are asked only when the user presses Run.
