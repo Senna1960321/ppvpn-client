@@ -53,7 +53,12 @@ pub fn run_with(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    let json = args.iter().skip(1).any(|a| a == "--json");
+    // clap returns early for help and errors, before there is a parsed Cli.
+    let json = args
+        .iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--json");
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(err) => {
@@ -62,7 +67,22 @@ pub fn run_with(
                 err.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             ) {
-                let _ = write!(stdout, "{}", err.render());
+                if json {
+                    let value = match err.kind() {
+                        ErrorKind::DisplayHelp => {
+                            serde_json::json!({"ok": true, "help": err.render().to_string()})
+                        }
+                        _ => serde_json::json!({"ok": true, "cli_version": buildinfo::version()}),
+                    };
+                    let _ = Printer {
+                        json,
+                        stdout,
+                        stderr,
+                    }
+                    .success(&value, "");
+                } else {
+                    let _ = write!(stdout, "{}", err.render());
+                }
                 return 0;
             }
             // clap renders "error: <message>" plus usage; keep the first line.
