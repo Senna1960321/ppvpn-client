@@ -101,9 +101,12 @@ class _MessagesPageState extends State<MessagesPage> {
   Future<void> _openRequested() async {
     final request = messages.takeOpen();
     if (request == null) return;
+    final click = messages.openRequests.value;
     final id = request.messageId;
     final index = id == null ? null : await messages.locate(id);
-    if (!mounted) return;
+    // Locating an inbox item can take several pages. A later click owns
+    // both the visible detail and the read action performed by _show.
+    if (!mounted || click != messages.openRequests.value) return;
     if (index != null) {
       _show(index);
     } else {
