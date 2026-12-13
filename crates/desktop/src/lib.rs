@@ -6,6 +6,7 @@
 //! platform-specific (credential storage, opening the browser, installing the
 //! privileged service) is injected through [`PlatformHooks`].
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -149,6 +150,8 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for PlatformError {
 /// main thread before touching UI.
 #[uniffi::export(with_foreign)]
 pub trait ClientListener: Send + Sync {
+    /// Distinct snapshots arrive in commit order, one callback at a time.
+    /// A change made from the callback is delivered after it returns.
     fn on_snapshot(&self, snapshot: ClientSnapshot);
     /// One result per requested node while a speed test runs; every node gets
     /// exactly one, before the `probe` call returns.
@@ -593,6 +596,13 @@ pub struct TrafficSample {
 // Client
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct SnapshotDelivery {
+    last_sent: Option<ClientSnapshot>,
+    // The front stays in the queue while the listener is running.
+    pending: VecDeque<ClientSnapshot>,
+}
+
 #[derive(uniffi::Object)]
 pub struct Client {
     config: ClientConfig,
@@ -602,8 +612,7 @@ pub struct Client {
     snapshot: Mutex<ClientSnapshot>,
     /// Invalidates diagnostics that span a connection transition, even Off → On → Off.
     connection_revision: AtomicU64,
-    /// Last snapshot handed to the listener; identical ones are not re-sent.
-    last_sent: Mutex<Option<ClientSnapshot>>,
+    delivery: Mutex<SnapshotDelivery>,
     /// Handed to background tasks (see `session::ClientRef`).
     this: Weak<Client>,
     /// Device login and the saved credential.
@@ -1064,7 +1073,7 @@ impl Client {
                 listener,
                 runtime,
                 snapshot: Mutex::new(snapshot),
-                last_sent: Mutex::new(None),
+                delivery: Mutex::default(),
                 connection_revision: AtomicU64::new(0),
                 this: this.clone(),
                 auth,
@@ -1095,32 +1104,54 @@ impl Client {
     }
 
     fn update(&self, change: impl FnOnce(&mut ClientSnapshot)) {
-        let snapshot = {
+        let deliver = {
             let mut guard = self.snapshot.lock().unwrap();
             let before = (guard.connection.phase, guard.connection_mode);
             change(&mut guard);
             if before != (guard.connection.phase, guard.connection_mode) {
                 self.connection_revision.fetch_add(1, Ordering::Relaxed);
             }
-            guard.clone()
+            self.queue_snapshot(&guard)
         };
-        self.emit(snapshot);
+        if deliver {
+            self.deliver_snapshots();
+        }
     }
 
-    /// Hands `snapshot` to the listener unless it equals the last one sent.
-    /// The listener runs after the lock is released, so it may call back in.
-    fn emit(&self, snapshot: ClientSnapshot) {
-        {
-            let mut last = self
-                .last_sent
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if last.as_ref() == Some(&snapshot) {
-                return;
-            }
-            *last = Some(snapshot.clone());
+    /// Called with the snapshot locked so the queue follows commit order.
+    /// Only the writer that starts an empty queue takes responsibility for it.
+    fn queue_snapshot(&self, snapshot: &ClientSnapshot) -> bool {
+        let mut delivery = self.delivery.lock().unwrap();
+        if delivery.pending.back().or(delivery.last_sent.as_ref()) == Some(snapshot) {
+            return false;
         }
-        self.listener.on_snapshot(snapshot);
+        let first = delivery.pending.is_empty();
+        delivery.pending.push_back(snapshot.clone());
+        first
+    }
+
+    /// No locks across the callback. Concurrent and reentrant writers append
+    /// to the same queue instead of invoking the listener out of order.
+    fn deliver_snapshots(&self) {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+        let mut failure = None;
+        let mut delivery = self.delivery.lock().unwrap();
+        while let Some(snapshot) = delivery.pending.front().cloned() {
+            drop(delivery);
+            // A panicking callback must not strand the other writers' snapshots.
+            if let Err(payload) =
+                catch_unwind(AssertUnwindSafe(|| self.listener.on_snapshot(snapshot)))
+            {
+                failure.get_or_insert(payload);
+            }
+            delivery = self.delivery.lock().unwrap();
+            delivery.last_sent = delivery.pending.pop_front();
+        }
+        drop(delivery);
+        if let Some(payload) = failure {
+            resume_unwind(payload);
+        }
     }
 }
 

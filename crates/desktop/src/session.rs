@@ -398,7 +398,7 @@ impl Client {
         session: u64,
         change: impl FnOnce(&mut SessionState, &mut ClientSnapshot) -> bool,
     ) -> bool {
-        let snapshot = {
+        let deliver = {
             let mut state = self.session_state();
             if state.session != session {
                 return false;
@@ -414,9 +414,11 @@ impl Client {
             if was_waiting != (snapshot.profile_status == ProfileStatus::NodesNotReady) {
                 state.refresh_wake.notify_one();
             }
-            snapshot.clone()
+            self.queue_snapshot(&snapshot)
         };
-        self.emit(snapshot);
+        if deliver {
+            self.deliver_snapshots();
+        }
         true
     }
 
@@ -854,7 +856,7 @@ impl Client {
     /// Forget the session, its node selection and everything the snapshot
     /// shows about it; with `only`, only while that session is current.
     fn drop_session(&self, only: Option<u64>, error: Option<ClientErrorInfo>) -> bool {
-        let snapshot = {
+        let deliver = {
             let mut state = self.session_state();
             if only.is_some_and(|session| session != state.session) {
                 return false;
@@ -879,9 +881,11 @@ impl Client {
             snapshot.profile_status = ProfileStatus::Loading;
             snapshot.selected_node_id = None;
             snapshot.last_error = error;
-            snapshot.clone()
+            self.queue_snapshot(&snapshot)
         };
-        self.emit(snapshot);
+        if deliver {
+            self.deliver_snapshots();
+        }
         self.set_connection_detail(crate::ConnectionDetail::default());
         self.on_session_ended();
         true
@@ -2020,9 +2024,7 @@ mod tests {
         client.auth_cancel();
     }
 
-    #[test]
-    fn unchanged_snapshots_are_not_resent() {
-        let recorder = Arc::new(Recorder::default());
+    fn snapshot_client(listener: Arc<dyn ClientListener>) -> (Arc<Client>, String) {
         let data_dir = std::env::temp_dir()
             .join(format!("ppvpn-client-test-{}", uuid::Uuid::new_v4()))
             .to_string_lossy()
@@ -2037,11 +2039,119 @@ mod tests {
         let client = Client::with_parts(
             config,
             Arc::new(MemoryPlatform::default()),
-            recorder.clone(),
+            listener,
             Arc::new(crate::cores::test_support::NoService),
             crate::cores::test_support::FakeLauncher::new(),
             Arc::new(crate::sysproxy::tests::FakeWriter::default()),
         );
+        (client, data_dir)
+    }
+
+    #[test]
+    fn a_delayed_snapshot_listener_cannot_overwrite_a_newer_badge() {
+        use std::sync::mpsc;
+
+        struct PausedListener {
+            entered: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+            displayed: Mutex<Vec<u32>>,
+        }
+        impl ClientListener for PausedListener {
+            fn on_snapshot(&self, snapshot: ClientSnapshot) {
+                let count = snapshot.unread_notifications;
+                if count == 1 {
+                    self.entered.send(()).unwrap();
+                    self.resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
+                if count > 0 {
+                    self.displayed.lock().unwrap().push(count);
+                }
+            }
+            fn on_probe_result(&self, _: ProbeResult) {}
+            fn on_traffic(&self, _: TrafficSample) {}
+        }
+        let (entered, ready) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let listener = Arc::new(PausedListener {
+            entered,
+            resume: Mutex::new(paused),
+            displayed: Mutex::new(Vec::new()),
+        });
+        let (client, dir) = snapshot_client(listener.clone());
+        wait_for(&client, |s| matches!(s.auth, AuthState::SignedOut));
+        let session = client.session_state().session;
+        let first = client.clone();
+        let worker = std::thread::spawn(move || first.update(|s| s.unread_notifications = 1));
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Both writes finish in order. Only the first callback is delayed
+        // before writing the UI's pending snapshot.
+        assert!(client.update_session(session, |_, s| {
+            s.unread_notifications = 2;
+            true
+        }));
+        assert_eq!(client.snapshot().unread_notifications, 2);
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        crate::test_backend::wait_until(|| listener.displayed.lock().unwrap().len() >= 2);
+        client.update(|_| {});
+        assert_eq!(*listener.displayed.lock().unwrap(), [1, 2]);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshot_callbacks_can_reenter_without_nesting_or_repeating() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        #[derive(Default)]
+        struct Reentrant {
+            client: Mutex<std::sync::Weak<Client>>,
+            displayed: Mutex<Vec<u32>>,
+        }
+        impl ClientListener for Reentrant {
+            fn on_snapshot(&self, snapshot: ClientSnapshot) {
+                let count = snapshot.unread_notifications;
+                if matches!(count, 1 | 3) {
+                    let client = self.client.lock().unwrap().upgrade().unwrap();
+                    assert_eq!(client.snapshot().unread_notifications, count);
+                    client.update(|s| s.unread_notifications += 1);
+                    client.update(|_| {});
+                    assert!(self.displayed.lock().unwrap().iter().all(|n| *n < count));
+                    assert_ne!(count, 3, "simulated listener panic after enqueuing 4");
+                }
+                if count > 0 {
+                    self.displayed.lock().unwrap().push(count);
+                }
+            }
+            fn on_probe_result(&self, _: ProbeResult) {}
+            fn on_traffic(&self, _: TrafficSample) {}
+        }
+        let listener = Arc::new(Reentrant::default());
+        let (client, dir) = snapshot_client(listener.clone());
+        *listener.client.lock().unwrap() = Arc::downgrade(&client);
+        wait_for(&client, |s| matches!(s.auth, AuthState::SignedOut));
+        crate::test_backend::wait_until(|| client.delivery.lock().unwrap().pending.is_empty());
+        client.update(|s| s.unread_notifications = 1);
+        assert_eq!(*listener.displayed.lock().unwrap(), [1, 2]);
+        let failure = catch_unwind(AssertUnwindSafe(|| {
+            client.update(|s| s.unread_notifications = 3);
+        }));
+        assert!(failure.is_err());
+        client.update(|s| s.unread_notifications = 5);
+        assert_eq!(*listener.displayed.lock().unwrap(), [1, 2, 4, 5]);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unchanged_snapshots_are_not_resent() {
+        let recorder = Arc::new(Recorder::default());
+        let (client, dir) = snapshot_client(recorder.clone());
         wait_for(&client, |s| matches!(s.auth, AuthState::SignedOut));
         std::thread::sleep(Duration::from_millis(200));
         let before = recorder.0.lock().unwrap().len();
@@ -2050,6 +2160,8 @@ mod tests {
         assert_eq!(recorder.0.lock().unwrap().len(), before);
         let sent = recorder.0.lock().unwrap().clone();
         assert!(sent.windows(2).all(|pair| pair[0] != pair[1]));
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
