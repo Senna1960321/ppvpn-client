@@ -368,10 +368,13 @@ if [ "$os" = android ]; then
     so=$target_dir/$triple/release/libppvpn_flutter.so
     mkdir -p "android/app/src/main/jniLibs/$abi"
     cp "$so" "android/app/src/main/jniLibs/$abi/"
-    # A C++ dependency linked against the shared libc++ needs it beside.
-    if "$bin/llvm-readelf" -d "$so" | grep -qF 'libc++_shared.so'; then
+    # jniLibs may still hold the runtime from an earlier build.
+    dynamic=$("$bin/llvm-readelf" -d "$so")
+    if [[ $dynamic == *libc++_shared.so* ]]; then
       cp "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc++_shared.so" \
         "android/app/src/main/jniLibs/$abi/"
+    else
+      rm -f "android/app/src/main/jniLibs/$abi/libc++_shared.so"
     fi
   done
   # The tunnel host for TunnelService (runner/android, the :tunnel
@@ -384,7 +387,13 @@ if [ "$os" = android ]; then
   fi
   for abi in arm64-v8a x86_64; do
     test -f "$tunnel/$abi/libppvpn_tunnel.so" || { echo "no $tunnel/$abi/libppvpn_tunnel.so" >&2; exit 1; }
-    cp "$tunnel/$abi/"*.so "android/app/src/main/jniLibs/$abi/"
+    # A prebuilt host directory can contain unrelated or obsolete libraries.
+    jni=android/app/src/main/jniLibs/$abi
+    cp "$tunnel/$abi/libppvpn_tunnel.so" "$jni/"
+    dynamic=$("$bin/llvm-readelf" -d "$tunnel/$abi/libppvpn_tunnel.so")
+    if [[ $dynamic == *libc++_shared.so* && ! -f "$jni/libc++_shared.so" ]]; then
+      cp "$tunnel/$abi/libc++_shared.so" "$jni/"
+    fi
   done
 elif [ "$os" = ios ]; then
   python3 scripts/check-ios-exports.py

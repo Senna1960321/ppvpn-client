@@ -62,8 +62,11 @@ for abi in "${abis[@]}"; do
 		grep -q " T $symbol\$" "$symbols" || { echo "$abi: libppvpn_tunnel.so lacks $symbol" >&2; rm -f "$symbols"; exit 1; }
 	done
 	rm -f "$symbols"
-	if "$bin/llvm-readelf" -d "$so" | grep -F 'libc++_shared.so' >/dev/null; then
+	dynamic=$("$bin/llvm-readelf" -d "$so")
+	if [[ $dynamic == *libc++_shared.so* ]]; then
 		cp "$ndk/toolchains/llvm/prebuilt/$host/sysroot/usr/lib/$triple/libc++_shared.so" "$out/$abi/"
+	else
+		rm -f "$out/$abi/libc++_shared.so"
 	fi
 	ls -l "$out/$abi"
 done
