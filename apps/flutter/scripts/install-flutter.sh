@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs the pinned Flutter SDK into $1 (kept when it is already there)
+# Installs the pinned Flutter SDK into $1 (reuse only a matching install)
 # and puts it on GITHUB_PATH. The archive's SHA-256 is
 # pinned here, from Flutter's release index for this version.
 set -euo pipefail
@@ -42,5 +42,13 @@ if [ ! -x "$dir/flutter/bin/flutter" ]; then
 fi
 # The SDK is a git checkout owned by another user on some runners.
 git config --global --add safe.directory '*'
+# An executable in a reused directory might be from a different SDK pin.
+# Check before making it available to the remaining build steps.
+report=$("$dir/flutter/bin/flutter" --version)
+printf '%s\n' "$report"
+actual=$(printf '%s\n' "$report" | sed -n 's/^Flutter \([0-9][^[:space:]]*\).*/\1/p')
+if [ "$actual" != "$version" ]; then
+  echo "Expected Flutter $version, found ${actual:-unknown version} in $dir/flutter. Use a fresh SDK directory." >&2
+  exit 1
+fi
 echo "$dir/flutter/bin" >> "$GITHUB_PATH"
-"$dir/flutter/bin/flutter" --version
