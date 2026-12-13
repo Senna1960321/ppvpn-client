@@ -396,51 +396,7 @@ class _AccountCard extends StatelessWidget {
               }
               return ListView(
                 padding: phoneScrollPadding(context),
-                children: [
-                  Container(
-                    clipBehavior: Clip.antiAlias,
-                    decoration: t.phoneCardDecoration(),
-                    child: Column(
-                      children: [
-                        for (final (i, team) in teams.indexed)
-                          Pressable(
-                            key: ValueKey('team-${team.id}'),
-                            radius: 0,
-                            selected: team.id == current,
-                            label: team.personal ? S.current('personal') : team.name,
-                            onPress: !team.active || team.id == current
-                                ? null
-                                : () {
-                                    unawaited(app.switchTeam(team.id));
-                                    unawaited(Navigator.of(context).maybePop());
-                                  },
-                            builder: (context, pressed) => Container(
-                              constraints: const BoxConstraints(minHeight: Tokens.phoneRow),
-                              padding: const EdgeInsets.symmetric(horizontal: 16),
-                              decoration: BoxDecoration(
-                                color: pressed ? t.phonePress : null,
-                                border: i == 0 ? null : Border(top: BorderSide(color: t.line, width: 0.5)),
-                              ),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      team.personal ? S.current('personal') : team.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: t.phoneRowTitle,
-                                    ),
-                                  ),
-                                  if (!team.active) Text(S.current('teamDisabled'), style: t.phoneNote),
-                                  if (team.id == current) Icon(AppIcons.check, size: 18, color: t.accent),
-                                ],
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
+                children: [_TeamChoices(app: app, teams: teams, current: current)],
               );
             },
           ),
@@ -529,6 +485,98 @@ class _SignOut extends StatelessWidget {
           S.current('signOut'),
           style: t.phoneBodyStrong.copyWith(fontSize: 15, height: 20 / 15, color: t.bad),
         ),
+      ),
+    );
+  }
+}
+
+class _TeamChoices extends StatefulWidget {
+  const _TeamChoices({required this.app, required this.teams, required this.current});
+
+  final AppState app;
+  final List<rust.UiTeam> teams;
+  final String? current;
+
+  @override
+  State<_TeamChoices> createState() => _TeamChoicesState();
+}
+
+class _TeamChoicesState extends State<_TeamChoices> {
+  String? _pending;
+  String? _failedTeam;
+
+  Future<void> _select(String id) async {
+    if (_pending != null) return;
+    setState(() {
+      _pending = id;
+      _failedTeam = null;
+    });
+    final switched = await widget.app.switchTeam(id);
+    if (!mounted) return;
+    if (switched && ModalRoute.of(context)?.isCurrent == true) {
+      await Navigator.of(context).maybePop();
+      return;
+    }
+    setState(() {
+      _pending = null;
+      _failedTeam = switched ? null : id;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Tokens.of(context);
+    final teams = widget.teams;
+    final current = widget.current;
+    return Container(
+      clipBehavior: Clip.antiAlias,
+      decoration: t.phoneCardDecoration(),
+      child: Column(
+        children: [
+          for (final (i, team) in teams.indexed)
+            Pressable(
+              key: ValueKey('team-${team.id}'),
+              radius: 0,
+              selected: team.id == current,
+              label: team.personal ? S.current('personal') : team.name,
+              onPress: !team.active || team.id == current || _pending != null
+                  ? null
+                  : () => unawaited(_select(team.id)),
+              builder: (context, pressed) => Container(
+                constraints: const BoxConstraints(minHeight: Tokens.phoneRow),
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                decoration: BoxDecoration(
+                  color: pressed ? t.phonePress : null,
+                  border: i == 0 ? null : Border(top: BorderSide(color: t.line, width: 0.5)),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            team.personal ? S.current('personal') : team.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: t.phoneRowTitle,
+                          ),
+                          if (team.id == _failedTeam)
+                            Semantics(
+                              liveRegion: true,
+                              child: Text(S.current('teamSwitchFailed'), style: t.phoneNote.copyWith(color: t.bad)),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (!team.active) Text(S.current('teamDisabled'), style: t.phoneNote),
+                    if (_pending == team.id) Spinner(color: t.accent, size: 18),
+                    if (team.id == current) Icon(AppIcons.check, size: 18, color: t.accent),
+                  ],
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
