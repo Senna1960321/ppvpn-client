@@ -221,6 +221,34 @@ fn mode_defaults_to_rules_and_persists() {
 }
 
 #[test]
+fn a_mode_edit_must_not_make_the_next_settings_read_fail() {
+    use ppvpn_cli::settings::{RoutingMode, Settings};
+
+    let home = Home::new();
+    let path = ppvpn_cli::paths::Paths::resolve(&home.env())
+        .unwrap()
+        .settings;
+    // A rules file at exactly 64 KiB, using ordinary IDs and endpoint keys.
+    // "global" needs one more byte.
+    let mut settings = Settings::default();
+    for n in 0..1169 {
+        let id = format!("00000000-0000-4000-8000-{n:012}-101");
+        let key = if n < 18 { "10001" } else { "9001" };
+        settings.ingress_pins.insert(id, key.into());
+    }
+    settings.save(&path).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 64 * 1024);
+    assert_eq!(Settings::load(&path).unwrap(), settings);
+    let changed = home.run(&["--json", "mode", "global"]);
+    assert_eq!(changed.code, 0, "{}", changed.stdout);
+    let next = home.run(&["--json", "mode"]);
+    assert_eq!(next.code, 0, "{}", next.stdout);
+    assert_eq!(next.json()["routing_mode"], "global");
+    settings.routing_mode = RoutingMode::Global;
+    assert_eq!(Settings::load(&path).unwrap(), settings);
+}
+
+#[test]
 fn doctor_reports_build_and_directories() {
     let home = Home::new();
     let out = home.run(&["--json", "doctor"]);
