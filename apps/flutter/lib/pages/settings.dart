@@ -148,6 +148,7 @@ class _General extends StatelessWidget {
             ),
           ),
         ),
+        const PreferenceSaveError(),
         SettingRow(
           icon: AppIcons.split,
           title: s('routing'),
@@ -164,6 +165,27 @@ class _General extends StatelessWidget {
       ],
     );
   }
+}
+
+/// The same preference writer backs both the desktop and phone controls.
+class PreferenceSaveError extends StatelessWidget {
+  const PreferenceSaveError({super.key});
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: Settings.preferenceSaveFailed,
+    builder: (context, failed, _) {
+      if (!failed) return const SizedBox.shrink();
+      final t = Tokens.of(context);
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+        child: Semantics(
+          liveRegion: true,
+          child: Text(S.current('preferencesSaveFailed'), style: t.note.copyWith(color: t.bad)),
+        ),
+      );
+    },
+  );
 }
 
 /// Launch at login: the switch, then, while the system holds the entry
