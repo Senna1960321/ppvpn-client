@@ -19,6 +19,9 @@ core 二进制。
 cargo build --locked -p ppvpn-service --profile service --bins
 ```
 
+打包脚本从仓库根运行 `cargo metadata` 读取原生库和服务的输出目录，支持 `CARGO_TARGET_DIR` 和 Cargo
+配置中的 `build.target-dir`。Bash 脚本用 Python 3 解析结果（Windows 上使用 `python`）。
+
 ## 各平台
 
 - 桌面图形应用为 macOS 与 Windows 的 Flutter 版（`apps/flutter`），由 `apps/flutter/scripts/ci-build.sh` 构建；Linux 平台交付 `ppvpn-cli` 静态归档（`tools/cli/build-release.sh`）。

@@ -15,12 +15,13 @@ ROOT_DIR="$SCRIPT_DIR/../.."
 mkdir -p "$OUT_DIR"
 
 target="${1:-windows}"
+target_dir=$("$SCRIPT_DIR/cargo-target-dir.sh")
 
 build_macos_triple() {
   local triple="$1"
   echo "building ppvpn-service for $triple"
   (cd "$ROOT_DIR" && cargo build --locked -p ppvpn-service --profile service --target "$triple")
-  local src_dir="$ROOT_DIR/target/$triple/service"
+  local src_dir="$target_dir/$triple/service"
   for bin in ppvpn-service ppvpn-service-install ppvpn-service-uninstall; do
     cp "$src_dir/$bin" "$OUT_DIR/$bin-$triple"
     chmod 755 "$OUT_DIR/$bin-$triple"
@@ -65,7 +66,7 @@ esac
 echo "building ppvpn-service for $triple"
 (cd "$ROOT_DIR" && cargo build --locked -p ppvpn-service --profile service --target "$triple")
 
-src_dir="$ROOT_DIR/target/$triple/service"
+src_dir="$target_dir/$triple/service"
 for bin in ppvpn-service ppvpn-service-install ppvpn-service-uninstall; do
   cp "$src_dir/${bin}${suffix}" "$OUT_DIR/${bin}-${triple}${suffix}"
   echo "✓ $OUT_DIR/${bin}-${triple}${suffix}"

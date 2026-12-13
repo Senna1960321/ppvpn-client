@@ -174,6 +174,17 @@ if ($env:PPVPN_WINDOWS_ALLOW_UNSIGNED_CLIENT -eq "0") {
 # run must sign as the service expects (an unsigned ppvpn.exe is refused otherwise).
 $serviceBins = @("ppvpn-service", "ppvpn-service-install", "ppvpn-service-uninstall")
 $serviceRecord = "allow-unsigned-client.txt"
+# A packaging-only job gets both artifacts from earlier jobs and needs no Cargo.
+if (-not $ServiceDir -or -not $PushAgent) {
+  Push-Location $repo
+  try {
+    $metadata = Invoke-Native "cargo" @("metadata", "--locked", "--no-deps", "--format-version", "1") | ConvertFrom-Json
+    $cargoTargetDir = $metadata.target_directory
+    if (-not $cargoTargetDir) { throw "cargo metadata returned no target_directory" }
+  } finally {
+    Pop-Location
+  }
+}
 if ($ServiceDir) {
   $serviceOut = (Resolve-Path -LiteralPath $ServiceDir).Path
   $built = (Get-Content -Raw -LiteralPath (Join-Path $serviceOut $serviceRecord)).Trim()
@@ -194,7 +205,7 @@ if ($ServiceDir) {
   } finally {
     Pop-Location
   }
-  $serviceOut = Join-Path $repo "target\$target\service"
+  $serviceOut = Join-Path $cargoTargetDir "$target\service"
 }
 if ($ServiceOnly) {
   New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -220,7 +231,7 @@ if ($PushAgent) {
   } finally {
     Pop-Location
   }
-  $agentExe = Join-Path $repo "target\release\ppvpn-push-agent.exe"
+  $agentExe = Join-Path $cargoTargetDir "release\ppvpn-push-agent.exe"
 }
 
 # --- 4. stage ------------------------------------------------------------------------

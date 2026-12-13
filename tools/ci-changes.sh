@@ -87,7 +87,7 @@ while IFS= read -r f; do
     *.md) ;;
     Cargo.toml | Cargo.lock | rust-toolchain.toml | .github/workflows/ci.yml | crates/core/Cargo.toml | \
     crates/core/src/hostipv6/mod.rs | crates/core/src/localdns/source.rs | \
-    crates/engine-host/* | crates/tunnel-host/*) tunnel=true ;;
+    crates/engine-host/* | crates/tunnel-host/* | tools/desktop/cargo-target-dir.sh) tunnel=true ;;
   esac
   case $f in
     docs/* | *.md) ;;
@@ -97,7 +97,7 @@ while IFS= read -r f; do
     apps/flutter/rust/* | apps/flutter/push-agent/*) flutter=true code=true ;;
     apps/flutter/*) flutter=true ;;
     tools/desktop/ci/android-update-tests/*) android=true code=true ;;
-    crates/desktop/* | crates/engine-host/* | crates/service/*) flutter=true code=true ;;
+    crates/desktop/* | crates/engine-host/* | crates/service/* | tools/desktop/cargo-target-dir.sh) flutter=true code=true ;;
     crates/account/* | crates/core/*) flutter=true code=true ;;
     apps/macos/scripts/* | apps/macos/PPVPNAgent/* | apps/macos/AppLogic/* | \
     apps/macos/LaunchAgents/* | apps/macos/packaging/* | apps/macos/project.yml)
