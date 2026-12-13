@@ -53,6 +53,12 @@ pub(crate) struct Backend {
     pub(crate) push_pull_max_wait: Mutex<u64>,
     /// Optional cap on how long `GET /api/v1/push/pull` actually blocks in tests.
     pub(crate) push_pull_hold_cap: Mutex<Option<Duration>>,
+    /// Optional team list.
+    pub(crate) teams: Mutex<Option<Value>>,
+    /// Hold the next scripted reply after copying its contents.
+    pub(crate) teams_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// One-shot reply to a team switch.
+    pub(crate) switch_team: Mutex<Option<Value>>,
     /// Status for `POST /devices/register` (e.g. 403 before the scope).
     pub(crate) register_status: Mutex<Option<&'static str>>,
     /// Bodies of `POST /devices/register` and `/devices/unregister`.
@@ -81,6 +87,15 @@ impl Backend {
         *backend.push_stream_ping.lock().unwrap() = Some(Duration::from_secs(45));
         *backend.push_pull_max_wait.lock().unwrap() = 90;
         Arc::new(backend)
+    }
+
+    fn scripted_teams(&self) -> Option<String> {
+        let teams = self.teams.lock().unwrap().clone()?;
+        let gate = self.teams_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(15));
+        }
+        Some(teams.to_string())
     }
 
     pub(crate) fn add_message(&self, id: u64) {
@@ -208,9 +223,16 @@ impl Backend {
             ("GET", "/api/v1/users/me") => {
                 ("200 OK", r#"{"id":"u7","name":"N","avatar":""}"#.into())
             }
+            ("POST", "/api/v1/me/switch-team") => match self.switch_team.lock().unwrap().take() {
+                Some(team) => ("200 OK", team.to_string()),
+                None => ("404 Not Found", "{}".into()),
+            },
             ("GET", "/api/v1/me/teams") => (
                 "200 OK",
-                r#"{"items":[{"id":"t1","name":"P","is_personal":true,"is_default":true}]}"#.into(),
+                self.scripted_teams().unwrap_or_else(|| {
+                    r#"{"items":[{"id":"t1","name":"P","is_personal":true,"is_default":true}]}"#
+                        .into()
+                }),
             ),
             ("GET", "/api/v1/me/proxy-profile") => match self.profile.lock().unwrap().clone() {
                 Some(profile) => ("200 OK", profile),

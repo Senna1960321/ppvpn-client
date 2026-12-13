@@ -749,7 +749,9 @@ impl Client {
 
     // --- account ---------------------------------------------------------
 
-    /// Teams the account can switch between; also refreshes `snapshot.team`.
+    /// Teams the account can switch between. Also refreshes `snapshot.team`.
+    /// If a switch completes during the request, returns the current cached
+    /// choices and leaves the new selection intact.
     pub async fn teams(&self) -> Result<Vec<Team>, ClientError> {
         self.list_teams().await
     }

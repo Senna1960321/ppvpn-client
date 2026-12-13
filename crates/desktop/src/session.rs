@@ -1052,7 +1052,11 @@ impl Client {
             .iter()
             .find(|entry| entry.is_default)
             .map(TeamEntry::to_team);
-        self.update_session(session, |state, snapshot| {
+        let applied = self.update_session(session, |state, snapshot| {
+            // A cached picker row can be selected while this request is in flight.
+            if state.team_epoch != epoch {
+                return false;
+            }
             state.teams = teams.clone();
             if current.is_some() {
                 snapshot.team = current;
@@ -1060,7 +1064,15 @@ impl Client {
             clear_error(snapshot, user_action);
             true
         });
-        Ok(teams)
+        if applied {
+            return Ok(teams);
+        }
+        // Keep the picker's return value consistent with the published snapshot.
+        let state = self.session_state();
+        if !state.is_session(session) {
+            return Err(ClientError::NotSignedIn);
+        }
+        Ok(state.teams.clone())
     }
 
     pub(crate) async fn list_teams(&self) -> Result<Vec<Team>, ClientError> {
@@ -1591,6 +1603,84 @@ mod tests {
             client.session_state().device == crate::device::DeviceState::Registered
         });
         (client, store, dir)
+    }
+
+    #[test]
+    fn a_late_team_picker_reply_after_logout_cannot_return_old_choices() {
+        use crate::test_backend::{wait_until, Backend};
+        let backend = Backend::new();
+        *backend.profile.lock().unwrap() = Some(FIXTURE.into());
+        *backend.teams.lock().unwrap() = Some(serde_json::json!({"items":[
+            {"id":"t1","name":"Personal","is_personal":true,"is_default":true}
+        ]}));
+        let (client, _, dir) = registered_client(&backend, "macos");
+        wait_for(&client, |s| s.profile_status == ProfileStatus::Ready);
+        let (release, gate) = std::sync::mpsc::channel();
+        *backend.teams_gate.lock().unwrap() = Some(gate);
+        let opening = client.clone();
+        let lookup = std::thread::spawn(move || block_on(opening.teams()));
+        wait_until(|| backend.teams_gate.lock().unwrap().is_none());
+        block_on(client.logout()).unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(
+            lookup.join().unwrap(),
+            Err(ClientError::NotSignedIn)
+        ));
+        assert!(client.snapshot().team.is_none());
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_late_team_picker_reply_cannot_undo_a_completed_switch() {
+        use crate::test_backend::{wait_until, Backend};
+        use serde_json::json;
+
+        let backend = Backend::new();
+        *backend.profile.lock().unwrap() = Some(FIXTURE.into());
+        let listing = |work: bool| {
+            json!({"items":[
+                {"id":"t1","name":"Personal","is_personal":true,"is_default":!work},
+                {"id":"t2","name":"Work","is_personal":false,"is_default":work}
+            ]})
+        };
+        *backend.teams.lock().unwrap() = Some(listing(false));
+        let (client, _, dir) = registered_client(&backend, "macos");
+        wait_for(&client, |s| s.profile_status == ProfileStatus::Ready);
+        let choices = block_on(client.teams()).unwrap();
+        assert_eq!(choices.len(), 2);
+        assert_eq!(client.snapshot().team.unwrap().id, "t1");
+
+        // The picker already has cached rows, so the user can select Work
+        // while a background list refresh is still outstanding.
+        let (release, gate) = std::sync::mpsc::channel();
+        *backend.teams_gate.lock().unwrap() = Some(gate);
+        let opening = client.clone();
+        let lookup = std::thread::spawn(move || block_on(opening.teams()));
+        wait_until(|| backend.teams_gate.lock().unwrap().is_none());
+        *backend.switch_team.lock().unwrap() = Some(json!({
+            "id":"t2", "name":"Work", "is_personal":false,
+            "token":crate::auth::test_support::jwt(r#"{"aud":["ppvpn"]}"#)
+        }));
+        block_on(client.switch_team("t2".into())).unwrap();
+        let switched = client.snapshot().team.unwrap();
+        assert_eq!(switched.id, "t2");
+
+        // The next refresh for Work should still apply, even before the old
+        // one returns. Distinguish its rows from the original list.
+        let mut updated = listing(true);
+        updated["items"][0]["name"] = json!("Renamed");
+        *backend.teams.lock().unwrap() = Some(updated);
+        let fresh = block_on(client.teams()).unwrap();
+        assert_eq!(fresh[0].name, "Renamed");
+        release.send(()).unwrap();
+        let late = lookup.join().unwrap().unwrap();
+        assert_eq!(client.snapshot().team, Some(switched));
+        assert_eq!(client.snapshot().profile_status, ProfileStatus::Ready);
+        assert_eq!(client.session_state().teams, fresh);
+        assert_eq!(late, fresh);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn logout_with_unusable_access(access: &str) {
