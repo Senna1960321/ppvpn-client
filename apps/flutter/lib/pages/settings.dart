@@ -260,6 +260,20 @@ class _LaunchAtLoginState extends State<_LaunchAtLogin> with WindowListener {
   }
 }
 
+/// Both phone entry points push this as a full page, outside the tab's scroll view.
+class PhoneVersionSettings extends StatelessWidget {
+  const PhoneVersionSettings({super.key});
+
+  @override
+  Widget build(BuildContext context) => MediaQuery.withClampedTextScaling(
+    maxScaleFactor: Tokens.phoneTextMax,
+    child: const SafeArea(
+      top: false,
+      child: SingleChildScrollView(padding: EdgeInsets.all(16), child: VersionSettings()),
+    ),
+  );
+}
+
 /// The version, with 「检查更新…」 where the app checks; the 「自动更新」
 /// switch where it installs updates (#548); on Linux the newer
 /// build's notice with the upgrade command, and how a check ended.
@@ -283,22 +297,33 @@ class VersionSettings extends StatelessWidget {
               label: s('checkUpdates'),
               onPress: () => unawaited(Updates.check()),
             );
-            return Column(
-              children: [
-                SettingRow(
-                  icon: AppIcons.info,
-                  title: s('versionT'),
-                  divider: true,
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _Value(Settings.version.isEmpty ? '—' : Settings.version, mono: true),
-                      if (canCheck && !narrow) ...[const SizedBox(width: 8), checkButton],
-                    ],
+            final version = _Value(Settings.version.isEmpty ? '—' : Settings.version, mono: true);
+            if (narrow) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    spacing: 12,
+                    runSpacing: 6,
+                    children: [Text(s('versionT'), style: t.rowTitle), version],
                   ),
-                ),
-                if (canCheck && narrow) _SubRow(children: [const Spacer(), checkButton]),
-              ],
+                  if (canCheck) Align(alignment: Alignment.centerRight, child: checkButton),
+                  const SizedBox(height: 12),
+                ],
+              );
+            }
+            return SettingRow(
+              icon: AppIcons.info,
+              title: s('versionT'),
+              divider: true,
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  version,
+                  if (canCheck) ...[const SizedBox(width: 8), checkButton],
+                ],
+              ),
             );
           },
         ),
@@ -321,23 +346,9 @@ class VersionSettings extends StatelessWidget {
                     _ => const SizedBox.shrink(),
                   },
                 )
-              : _SubRow(
-                  children: [
-                    Icon(AppIcons.arrowDown, size: 14, color: t.accent),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(s('updAvailT', {'v': notice.version}), style: t.note),
-                          if (notice.command != null) ...[
-                            Text(s('updAvailD'), style: t.note),
-                            Text(notice.command!, style: t.monoText(12, color: t.t2)),
-                          ],
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
+              : _AvailableUpdate(
+                  notice: notice,
+                  actions: [
                     if (notice.command != null)
                       CopyButton(text: notice.command!, label: s('copyCommand'))
                     else
@@ -390,6 +401,46 @@ class VersionSettings extends StatelessWidget {
                 ),
         ),
       ],
+    );
+  }
+}
+
+/// Keep the entire version readable when the action needs most of the row.
+class _AvailableUpdate extends StatelessWidget {
+  const _AvailableUpdate({required this.notice, required this.actions});
+
+  final UpdateNotice notice;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Tokens.of(context);
+    final s = S.current;
+    final description = Row(
+      children: [
+        Icon(AppIcons.arrowDown, size: 14, color: t.accent),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(s('updAvailT', {'v': notice.version}), style: t.note),
+              if (notice.command != null) ...[
+                Text(s('updAvailD'), style: t.note),
+                Text(notice.command!, style: t.monoText(12, color: t.t2)),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) => constraints.maxWidth < 420
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [description, const SizedBox(height: 10), ...actions, const SizedBox(height: 12)],
+            )
+          : _SubRow(children: [Expanded(child: description), const SizedBox(width: 8), ...actions]),
     );
   }
 }
