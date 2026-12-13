@@ -93,9 +93,12 @@ linux)
 	git -C "$sail" checkout --quiet "$rev"
 	(cd "$sail" && bash scripts/install_cross_toolchain.sh "$target" >/dev/null)
 	bash "$sail/scripts/cross.sh" "$target" build --release --locked -p ppvpn-cli
+	# A shared cache can contain several musl releases for one target.
+	# Match the compiler selected by the locked Sail checkout.
+	musl_tag=$(sed -n 's/^MUSL_CROSS_TAG=//p' "$sail/scripts/cross.sh")
 	rm -rf "$sail"
-	# The toolchain's binutils know the target's ELF.
-	tools=$(echo "${SAIL_CROSS_DIR:-$HOME/.sail-cross}"/musl-*/"$target"/bin)
+	[[ $musl_tag =~ ^[0-9]+$ ]] || fail "cannot determine the musl toolchain from Sail's cross.sh"
+	tools="${SAIL_CROSS_DIR:-$HOME/.sail-cross}/musl-$musl_tag/$target/bin"
 	[ -x "$tools/$target-objcopy" ] || fail "no $target-objcopy in the cross toolchain"
 	symbols=$work/ppvpn.debug
 	bin=$work/ppvpn
