@@ -430,7 +430,18 @@ class AppState with WidgetsBindingObserver {
     }
   }
 
-  Future<void> switchTeam(String id) => _run(() => rust.switchTeam(teamId: id));
+  /// The phone picker stays open on rejection. A profile refresh can
+  /// fail after the switch itself has already been published.
+  Future<bool> switchTeam(String id) async {
+    try {
+      await rust.switchTeam(teamId: id);
+      return true;
+    } catch (error) {
+      actionError.value = '$error';
+      return snapshot.value.teamId == id;
+    }
+  }
+
   Future<void> setRoutingMode(rust.UiRoutingMode mode) =>
       _run(() => rust.setRoutingMode(mode: mode));
 
