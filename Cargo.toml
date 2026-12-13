@@ -27,7 +27,7 @@ repository = "https://github.com/peakpassvpn/ppvpn-client"
 # tools/embed-patch-check.py).
 # auto-reload is not among sail's defaults and must stay on: without it the
 # runtime does not follow certificate files that change on disk.
-sail = { git = "https://github.com/peakpassvpn/sail.git", tag = "v0.22.0", features = ["auto-reload"] }
+sail = { git = "https://github.com/peakpassvpn/sail.git", tag = "v0.25.0", features = ["auto-reload"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std", "clock"] }
 idna = "1"
@@ -40,15 +40,11 @@ serde_json = "1"
 # forks, so a crate that links sail must patch the same. Keep in step with
 # the sail rev (CI compares them).
 [patch.crates-io]
-btls = { git = "https://github.com/peakpassvpn/btls.git", rev = "c0fb9dd9f610d0f76ae2b5afb30d65dce9b5e74c" }
-btls-sys = { git = "https://github.com/peakpassvpn/btls.git", rev = "c0fb9dd9f610d0f76ae2b5afb30d65dce9b5e74c" }
+btls = { git = "https://github.com/peakpassvpn/btls.git", rev = "fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5" }
+btls-sys = { git = "https://github.com/peakpassvpn/btls.git", rev = "fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5" }
 # One revision for both; FORK.md there says what each carries.
-quinn = { git = "https://github.com/peakpassvpn/quinn.git", rev = "f814623b47c3435cf71b7570780c1dcf136a9b5c" }
-quinn-proto = { git = "https://github.com/peakpassvpn/quinn.git", rev = "f814623b47c3435cf71b7570780c1dcf136a9b5c" }
-# tun-rs's netlink graph without paste (RUSTSEC-2024-0436), on one
-# netlink-sys (0.9); see sail's tools/security/policy.toml for when these go.
-netconfig-rs = { git = "https://github.com/peakpassvpn/netconfig-rs.git", rev = "c4186a6416cce1b66ca65200b7a23b5e859181d7" }
-route_manager = { git = "https://github.com/tun-rs/route_manager.git", rev = "d0a6c5e3fbea1b4fba74bd2ad9739bc670936aaf" }
+quinn = { git = "https://github.com/peakpassvpn/quinn.git", rev = "9cd83d327a3b28c3aa7926e625f98f7a7148bd4e" }
+quinn-proto = { git = "https://github.com/peakpassvpn/quinn.git", rev = "9cd83d327a3b28c3aa7926e625f98f7a7148bd4e" }
 
 # The mobile tunnel host as the iOS extension links it
 # (crates/tunnel-host/scripts/build-xcframework.sh): sail's dist-mobile, thin
