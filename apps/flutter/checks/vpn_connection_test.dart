@@ -133,6 +133,14 @@ void main() {
     expect(api.connectionCalls, 0);
   });
 
+  testWidgets('iOS preparation failure does not imply denied permission', (tester) async {
+    permission = Completer<bool>()..complete(false);
+    await app.connect();
+    expect(calls, ['prepare']);
+    expect(api.connectionCalls, 0);
+    expect(SystemVpn.permissionDenied.value, isFalse);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
   for (final (language, hint) in [
     (rust.UiLanguage.english, 'VPN permission is required. Tap Connect again and allow the system request.'),
     (rust.UiLanguage.chinese, '连接需要 VPN 权限。请再次点击连接，并在系统提示中允许。'),
