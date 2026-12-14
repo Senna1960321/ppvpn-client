@@ -75,6 +75,7 @@ class AndroidMetrics(unittest.TestCase):
         for launch, focus, expected in [("HOT", self.focus, "cold launch"),
                                          ("COLD", "mCurrentFocus=null", "foreground")]:
             with self.subTest(launch=launch):
+                self.calls.clear()
                 self.launch_state, self.focus = launch, focus
                 with self.assertRaisesRegex(ValueError, expected):
                     metrics.measure(self.apk)
