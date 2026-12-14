@@ -234,6 +234,7 @@ fn is_account_error(info: &ClientErrorInfo) -> bool {
             | ErrorCode::ProxyNodesNotReady
             | ErrorCode::ProfileFetchFailed
             | ErrorCode::ProfileInvalid
+            | ErrorCode::RequestRejected
     )
 }
 
@@ -991,7 +992,7 @@ impl Client {
 
     /// Account, current team and profile for a new (or not yet verified)
     /// session.
-    async fn load_session_data(&self, session: u64) -> Result<(), ClientError> {
+    async fn load_session_data(&self, session: u64, user_action: bool) -> Result<(), ClientError> {
         let epoch = self.session_state().team_epoch;
         let has_account = self
             .snapshot
@@ -1006,16 +1007,19 @@ impl Client {
                     ApiError::into_client_error,
                 )
                 .await
-                .map_err(|error| self.report_profile_failure(session, epoch, error, false))?;
+                .map_err(|error| self.report_profile_failure(session, epoch, error, user_action))?;
             self.update_session(session, |_, snapshot| {
                 snapshot.account = Some(account.into());
-                clear_error(snapshot, false);
+                clear_error(snapshot, user_action);
                 true
             });
         }
-        self.fetch_teams(session, false).await?;
-        self.session_state().account_loaded = true;
-        self.fetch_profile(session, false).await
+        self.fetch_teams(session, user_action).await?;
+        self.update_session(session, |state, _| {
+            state.account_loaded = true;
+            false
+        });
+        self.fetch_profile(session, user_action).await
     }
 
     async fn fetch_teams(&self, session: u64, user_action: bool) -> Result<Vec<Team>, ClientError> {
@@ -1122,6 +1126,22 @@ impl Client {
 
     pub(crate) async fn refresh_profile_now(&self) -> Result<(), ClientError> {
         let session = self.current_session()?;
+        if !self.session_state().account_loaded {
+            let result = self.load_session_data(session, true).await;
+            let should_register = {
+                let state = self.session_state();
+                state.is_session(session) && state.account_loaded
+            };
+            if should_register {
+                let weak = self.this.clone();
+                self.runtime.spawn(async move {
+                    if let Some(client) = ClientRef::upgrade(&weak) {
+                        client.ensure_device_registered(session).await;
+                    }
+                });
+            }
+            return result;
+        }
         self.fetch_profile(session, true).await
     }
 
@@ -1424,7 +1444,7 @@ impl Client {
                 let result = if loaded {
                     client.fetch_profile(session, false).await
                 } else {
-                    client.load_session_data(session).await
+                    client.load_session_data(session, false).await
                 };
                 if client.session_state().account_loaded {
                     client.ensure_device_registered(session).await;
@@ -2296,6 +2316,96 @@ mod tests {
         assert_eq!(platform.opened.lock().unwrap().as_slice(), [expected]);
 
         client.auth_cancel();
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn manual_refresh_recovers_after_initial_account_load_failure() {
+        let mut responses = vec![
+            ("200 OK", r#"{"refresh_token":"jyr_prepared"}"#.to_string()),
+            ("200 OK", token_set("jyr_active")),
+            (
+                "503 Service Unavailable",
+                r#"{"detail":"temporarily down"}"#.into(),
+            ),
+        ];
+        responses.extend(signed_in_data());
+        let (base, paths) = serve(responses);
+        let (client, data_dir) = client(&base, saved_login());
+
+        let snapshot = wait_for(&client, |s| s.last_error.is_some());
+        assert_eq!(snapshot.profile_status, ProfileStatus::Loading);
+        assert_eq!(
+            snapshot.last_error.as_ref().unwrap().code,
+            ErrorCode::ServerUnavailable
+        );
+        assert!(!client.session_state().account_loaded);
+        assert!(snapshot.account.is_none());
+        assert!(snapshot.team.is_none());
+
+        block_on(client.refresh_profile()).unwrap();
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.profile_status, ProfileStatus::Ready);
+        assert!(snapshot.last_error.is_none(), "{:?}", snapshot.last_error);
+        assert!(client.session_state().account_loaded);
+        assert_eq!(snapshot.account.as_ref().unwrap().name, "Jerry");
+        assert_eq!(snapshot.team.as_ref().unwrap().id, "t1");
+        assert_eq!(snapshot.profile.as_ref().unwrap().node_count, 3);
+        assert_eq!(
+            paths.lock().unwrap().as_slice(),
+            [
+                "POST /api/v1/auth/device/refresh",
+                "POST /api/v1/auth/device/refresh/commit",
+                "GET /api/v1/users/me",
+                "GET /api/v1/users/me",
+                "GET /api/v1/me/teams",
+                "GET /api/v1/me/proxy-profile",
+            ]
+        );
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn team_switch_profile_failure_surfaces_error_and_recovers_on_retry() {
+        let mut responses = vec![
+            ("200 OK", r#"{"refresh_token":"jyr_prepared"}"#.to_string()),
+            ("200 OK", token_set("jyr_active")),
+        ];
+        responses.extend(signed_in_data());
+        responses.extend([
+            (
+                "200 OK",
+                r#"{"id":"t2","name":"Work","is_personal":false,"token":"switched_access_token"}"#
+                    .into(),
+            ),
+            (
+                "503 Service Unavailable",
+                r#"{"detail":"backend unavailable"}"#.into(),
+            ),
+            ("200 OK", FIXTURE.into()),
+        ]);
+        let (base, _) = serve(responses);
+        let (client, data_dir) = client(&base, saved_login());
+        wait_for(&client, |s| s.profile_status == ProfileStatus::Ready);
+
+        let error = block_on(client.switch_team("t2".into())).unwrap_err();
+        assert_eq!(error.info().unwrap().code, ErrorCode::ServerUnavailable);
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.team.as_ref().unwrap().id, "t2");
+        assert_eq!(snapshot.profile_status, ProfileStatus::Loading);
+        assert_eq!(
+            snapshot.last_error.as_ref().unwrap().code,
+            ErrorCode::ServerUnavailable
+        );
+        assert!(client.nodes().is_empty());
+
+        block_on(client.refresh_profile()).unwrap();
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.profile_status, ProfileStatus::Ready);
+        assert!(snapshot.last_error.is_none(), "{:?}", snapshot.last_error);
+        assert_eq!(snapshot.profile.as_ref().unwrap().node_count, 3);
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }

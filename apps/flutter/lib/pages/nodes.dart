@@ -49,7 +49,12 @@ class _NodesPageState extends State<NodesPage> {
           if (nodes.isEmpty) {
             return snapshot.profile == rust.UiProfile.invalid
                 ? const _InvalidEmpty()
-                : const LoadingNodes();
+                : LoadingNodes(
+                    error: snapshot.profile == rust.UiProfile.loading
+                        ? snapshot.error
+                        : null,
+                    onRetry: app.refreshNodes,
+                  );
           }
           final selectedRow = _selectedRow ?? snapshot.selectedNodeId;
           return Column(
