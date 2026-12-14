@@ -377,7 +377,7 @@ class Segmented<T> extends StatelessWidget {
   }
 }
 
-/// A 58-high row of a card: the icon tile, title and a one-line
+/// A card row at least 58 high: the icon tile, title and a one-line
 /// description, the control at its end; [divider] draws the hair above.
 class SettingRow extends StatelessWidget {
   const SettingRow({
@@ -399,33 +399,37 @@ class SettingRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
     return Container(
-      height: Tokens.rowHeight,
-      padding: const EdgeInsets.symmetric(horizontal: 20),
+      constraints: const BoxConstraints(minHeight: Tokens.rowHeight),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+      alignment: Alignment.center,
       decoration: BoxDecoration(
         border: divider ? Border(top: BorderSide(color: t.hair)) : null,
       ),
-      child: Row(
+      child: OverflowBar(
+        alignment: MainAxisAlignment.spaceBetween,
+        overflowSpacing: 6,
+        spacing: 8,
         children: [
-          RowIcon(icon: icon),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: t.rowTitle),
-                if (description case final text?)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 1),
-                    child: Text(
-                      text,
-                      style: t.note,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-              ],
-            ),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              RowIcon(icon: icon),
+              const SizedBox(width: 14),
+              Flexible(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: t.rowTitle),
+                    if (description case final text?)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 1),
+                        child: Text(text, style: t.note),
+                      ),
+                  ],
+                ),
+              ),
+            ],
           ),
           trailing,
         ],
