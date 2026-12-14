@@ -178,25 +178,57 @@ class OverviewPage extends StatelessWidget {
               const SizedBox(height: Tokens.cardGap),
               _Modes(app: app, snapshot: snapshot),
               const SizedBox(height: Tokens.cardGap),
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(child: TrafficCard(app: app)),
-                    const SizedBox(width: Tokens.cardGap),
-                    Expanded(
-                      child: _LocalProxy(
-                        app: app,
-                        nodeId: snapshot.selectedNodeId,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+              DesktopSummaryCards(app: app, nodeId: snapshot.selectedNodeId),
             ],
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Desktop Overview's live traffic chart and companion card.
+class DesktopSummaryCards extends StatelessWidget {
+  const DesktopSummaryCards({
+    super.key,
+    required this.app,
+    required this.nodeId,
+  });
+
+  final AppState app;
+  final String? nodeId;
+
+  @override
+  Widget build(BuildContext context) {
+    final traffic = TrafficCard(app: app);
+    final details = _LocalProxy(app: app, nodeId: nodeId);
+    // Leave about 15 scaled note characters per card for the two rate
+    // labels, their swatches and padding. Stacking keeps the chart readable.
+    final noteSize = Tokens.of(context).note.fontSize!;
+    final minCardWidth = 15 * MediaQuery.textScalerOf(context).scale(noteSize);
+    return LayoutBuilder(
+      builder: (context, box) {
+        if (box.maxWidth < 2 * minCardWidth + Tokens.cardGap) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              traffic,
+              const SizedBox(height: Tokens.cardGap),
+              details,
+            ],
+          );
+        }
+        return IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(child: traffic),
+              const SizedBox(width: Tokens.cardGap),
+              Expanded(child: details),
+            ],
+          ),
+        );
+      },
     );
   }
 }
