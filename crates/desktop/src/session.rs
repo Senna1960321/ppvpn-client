@@ -2409,4 +2409,35 @@ mod tests {
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }
+
+    #[test]
+    fn profile_forbidden_surfaces_error_and_recovers_on_retry() {
+        let (base, _) = serve(restore_then([
+            (
+                "403 Forbidden",
+                r#"{"code":"FORBIDDEN","detail":"no IP has been assigned to this member"}"#.into(),
+            ),
+            ("200 OK", FIXTURE.into()),
+        ]));
+        let (client, data_dir) = client(&base, saved_login());
+
+        let snapshot = wait_for(&client, |s| s.last_error.is_some());
+        assert_eq!(snapshot.profile_status, ProfileStatus::Loading);
+        let error = snapshot.last_error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::ProfileFetchFailed);
+        assert!(
+            error.detail.contains("HTTP 403 FORBIDDEN"),
+            "{}",
+            error.detail
+        );
+        assert!(client.nodes().is_empty());
+
+        block_on(client.refresh_profile()).unwrap();
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.profile_status, ProfileStatus::Ready);
+        assert!(snapshot.last_error.is_none(), "{:?}", snapshot.last_error);
+        assert_eq!(snapshot.profile.as_ref().unwrap().node_count, 3);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
 }

@@ -151,18 +151,39 @@ void main() {
       Settings.language.value = language;
 
       final cases = [
-        ('ServerUnavailable', 'loadNodesErrT', 'loadNodesServerD', true),
-        ('RateLimited', 'loadNodesErrT', 'loadNodesRateLimitD', false),
-        ('ProfileFetchFailed', 'loadNodesErrT', 'loadNodesErrD', false),
+        ('ServerUnavailable', 'hidden', 'loadNodesErrT', 'loadNodesServerD', true),
+        ('RateLimited', 'hidden', 'loadNodesErrT', 'loadNodesRateLimitD', false),
+        (
+          'RequestRejected',
+          'GET /api/v1/me/teams -> HTTP 403 FORBIDDEN',
+          'loadNodesErrT',
+          'loadNodesForbiddenD',
+          false,
+        ),
+        (
+          'ProfileFetchFailed',
+          'GET /api/v1/me/proxy-profile -> HTTP 403 FORBIDDEN',
+          'loadNodesErrT',
+          'loadNodesForbiddenD',
+          false,
+        ),
+        (
+          'ProfileFetchFailed',
+          'GET /api/v1/me/proxy-profile -> HTTP 400 BAD',
+          'loadNodesErrT',
+          'loadNodesErrD',
+          false,
+        ),
       ];
-      for (final (code, titleKey, descKey, showDiagnostics) in cases) {
+      for (final (code, detail, titleKey, descKey, showDiagnostics) in cases) {
         final app = AppState.fixed(
-          _snapshot(error: rust.UiError(code: code, detail: 'hidden')),
+          _snapshot(error: rust.UiError(code: code, detail: detail)),
         );
         await tester.pumpWidget(PrototypeApp(notice: OverviewPage(app: app)));
         await tester.pumpAndSettle();
         expect(find.text(S.current(titleKey)), findsOneWidget);
         expect(find.text(S.current(descKey)), findsOneWidget);
+        expect(find.textContaining('HTTP 403'), findsNothing);
         expect(
           find.byType(DiagnosticsButton),
           showDiagnostics ? findsOneWidget : findsNothing,

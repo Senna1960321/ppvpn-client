@@ -1497,6 +1497,13 @@ class _LoadingNodesState extends State<LoadingNodes> {
     rust.UiError error,
   ) {
     final s = S.current;
+    final forbidden =
+        error.code == 'RequestRejected' ||
+        (error.code == 'ProfileFetchFailed' &&
+            error.detail.contains('HTTP 403'));
+    if (forbidden) {
+      return (s('loadNodesErrT'), s('loadNodesForbiddenD'), false);
+    }
     return switch (error.code) {
       'NetworkUnreachable' => (s('errNetT'), s('errNetD'), true),
       'ServerUnavailable' => (s('loadNodesErrT'), s('loadNodesServerD'), true),
