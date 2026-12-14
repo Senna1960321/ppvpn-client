@@ -16,7 +16,9 @@
 #         flutter job (and lint's sensitive check, which always runs). Its
 #         Rust bridge (apps/flutter/rust/) and push agent
 #         (apps/flutter/push-agent/) are workspace members, so they still
-#         set code for the workspace's clippy and tests.
+#         set code for the workspace's clippy and tests. macOS and Windows
+#         also build test/fakenode from test/go.mod for Flutter's end-to-end
+#         checks. Those inputs alone do not affect Android or packaging.
 #   deps  Cargo.toml, Cargo.lock, rust-toolchain.toml, the shared actions or
 #         the two workflows: what the build caches are keyed on or built by.
 #         ci.yml's advisories job fails on an advisory only when it is true.
@@ -56,6 +58,7 @@ set -euo pipefail
 
 all() { printf '%s=true\n' code flutter deps lock macpkg memory tunnel android; exit 0; }
 
+desktop_fixture=false
 case "${GITHUB_EVENT_NAME:-}" in
   pull_request) base=${PR_BASE_SHA:-} ;;
   push) base=${PUSH_BEFORE:-} ;;
@@ -94,6 +97,12 @@ while IFS= read -r f; do
     Cargo.toml | Cargo.lock | rust-toolchain.toml | .github/actions/* | \
     .github/workflows/ci.yml | .github/workflows/release.yml)
       deps=true flutter=true code=true ;;
+    test/fakenode/*.go | test/go.mod | test/go.sum)
+      code=true
+      case ${RUNNER_OS:-} in
+        macOS | Windows) desktop_fixture=true ;;
+      esac
+      ;;
     apps/flutter/rust/* | apps/flutter/push-agent/*) flutter=true code=true ;;
     apps/flutter/*) flutter=true ;;
     tools/desktop/ci/android-update-tests/*) android=true code=true ;;
@@ -108,7 +117,12 @@ while IFS= read -r f; do
   esac
 done <<<"$files"
 echo "code=$code"
-echo "flutter=$flutter"
+# Keep the desktop-only fixture out of the Android decision below.
+if [[ $desktop_fixture == true ]]; then
+  echo "flutter=true"
+else
+  echo "flutter=$flutter"
+fi
 echo "deps=$deps"
 echo "lock=$lock"
 echo "macpkg=$macpkg"
