@@ -1329,8 +1329,8 @@ class _LocalProxy extends StatelessWidget {
   }
 }
 
-/// HTTP and SOCKS5 with copy buttons, then the user name and the masked
-/// password: 28-high sunk rows. The copied URL carries the credentials.
+/// HTTP, SOCKS5, user name and masked password with copy buttons: 28-high
+/// sunk rows. The copied URL carries the credentials.
 class ProxyRows extends StatelessWidget {
   const ProxyRows({super.key, required this.proxy});
 
@@ -1345,7 +1345,14 @@ class ProxyRows extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    Widget row(String key, String value, Widget trailing) => Container(
+    final s = S.current;
+    final labelWidth = s.locale.languageCode == 'zh' ? 54.0 : 68.0;
+    Widget row(
+      String key,
+      String value,
+      Widget trailing, {
+      Color? valueColor,
+    }) => Container(
       height: 28,
       margin: const EdgeInsets.only(top: 9),
       padding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
@@ -1355,9 +1362,9 @@ class ProxyRows extends StatelessWidget {
       ),
       child: Row(
         children: [
-          // 54 in the design (Chinese); no wrapping for longer labels.
+          // 54 in the design (Chinese); wider in English so labels align without wrapping.
           ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 54),
+            constraints: BoxConstraints(minWidth: labelWidth),
             child: Text(key, maxLines: 1, softWrap: false, style: t.note),
           ),
           const SizedBox(width: 8),
@@ -1366,7 +1373,7 @@ class ProxyRows extends StatelessWidget {
               value,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: t.monoText(12),
+              style: t.monoText(12, color: valueColor),
             ),
           ),
           trailing,
@@ -1382,16 +1389,12 @@ class ProxyRows extends StatelessWidget {
           'socks5://$endpoint',
           CopyButton(text: url(proxy, 'socks5h')),
         ),
+        row(s('authUser'), proxy.username, CopyButton(text: proxy.username)),
         row(
-          S.current('authUser'),
-          proxy.username,
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: Text(
-              '${S.current('authPass')} ••••••',
-              style: t.monoText(12, color: t.t3),
-            ),
-          ),
+          s('authPass'),
+          '••••••',
+          CopyButton(text: proxy.password),
+          valueColor: t.t3,
         ),
       ],
     );

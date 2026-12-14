@@ -298,7 +298,11 @@ it installs, so an upgrade from the native app removes the native app's
 files, and the next upgrade this app's. Authenticode signing and the
 update feed's EdDSA signature take the native build's environment
 (`WINDOWS_SIGN_COMMAND`, `PPVPN_WINDOWS_PUBLISHER_EKU`, `SPARKLE_PRIVATE_KEY`);
-the version is `PPVPN_VERSION` and `PPVPN_BUILD_NUMBER`, as for
+when signing is enabled, `scripts/sign-staged-pe.ps1` signs our own binaries and
+every unsigned staged `.exe`/`.dll` (while preserving valid third-party
+signatures such as `wintun.dll` and the Visual C++ runtime) and verifies that
+every staged PE file has a valid Authenticode signature before building the
+installer. The version is `PPVPN_VERSION` and `PPVPN_BUILD_NUMBER`, as for
 `ci-build.sh`, and the bundle's `ppvpn.exe` must carry it.
 
 What the installer expects of the app, as of the native one:
