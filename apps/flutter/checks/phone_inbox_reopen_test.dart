@@ -153,6 +153,55 @@ void main() {
     expect(find.text('New announcement'), findsNothing);
   });
 
+  testWidgets('a stale shared page cannot hide the new unread badge', (
+    tester,
+  ) async {
+    await launch(tester);
+    await open(tester);
+    await close(tester);
+    app.snapshot.value = _snapshot(1);
+    await tester.pump();
+    await open(tester);
+    expect(api.pages, [1]);
+    api.replies.single.complete(_empty);
+    await tester.pump();
+    expect(api.pages, [1, 1]);
+    api.replies.last.complete(_inbox);
+    await tester.pumpAndSettle();
+    expect(find.text('New announcement'), findsOneWidget);
+    expect(api.pages, [1, 1]);
+  });
+
+  testWidgets('a persistently stale bell cannot cause a refresh loop', (
+    tester,
+  ) async {
+    await launch(tester, unread: 1);
+    await open(tester);
+    await close(tester);
+    await open(tester);
+    api.replies.single.complete(_empty);
+    await tester.pump();
+    expect(api.pages, [1, 1]);
+    api.replies.last.complete(_empty);
+    await tester.pump();
+    expect(api.pages, [1, 1]);
+    expect(app.messages.view.value.loading, isFalse);
+  });
+
+  testWidgets('leaving the inbox cancels any follow-up on the shared load', (
+    tester,
+  ) async {
+    await launch(tester, unread: 1);
+    await open(tester);
+    await close(tester);
+    await open(tester);
+    await close(tester);
+    api.replies.single.complete(_empty);
+    await tester.pumpAndSettle();
+    expect(api.pages, [1]);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('reopening during a first-page load shares the pending request', (
     tester,
   ) async {

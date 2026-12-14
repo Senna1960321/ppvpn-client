@@ -28,17 +28,33 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   @override
   void initState() {
     super.initState();
-    // The bell count can change while this route is closed. Refresh the
-    // cached list on entry, unless a first-page request is still running.
-    if (!messages.view.value.loading) unawaited(messages.reload());
+    if (messages.view.value.loading) {
+      messages.view.addListener(_checkSharedPage);
+    } else {
+      unawaited(messages.reload());
+    }
     messages.openRequests.addListener(_requested);
     WidgetsBinding.instance.addPostFrameCallback((_) => _requested());
   }
 
   @override
   void dispose() {
+    messages.view.removeListener(_checkSharedPage);
     messages.openRequests.removeListener(_requested);
     super.dispose();
+  }
+
+  void _checkSharedPage() {
+    final view = messages.view.value;
+    if (view.loading) return;
+    messages.view.removeListener(_checkSharedPage);
+    // A shared request can predate a new bell count. Recheck only once,
+    // and only if the entire returned list cannot account for the badge.
+    if (!view.loaded || view.failed || view.hasMore) return;
+    final unread = widget.app.snapshot.value.unread;
+    if (unread > view.items.where((message) => !message.read).length) {
+      unawaited(messages.reload());
+    }
   }
 
   void _requested() => unawaited(_openRequested());
