@@ -26,6 +26,7 @@ pub(crate) const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"
 /// State guarded by [`Client::cores`].
 #[derive(Default)]
 pub(crate) struct CoreSync {
+    foreground_suspended: bool,
     /// Team whose profile the standard core runs; a different team restarts
     /// the core instead of hot-applying.
     applied_team: Option<String>,
@@ -145,7 +146,7 @@ pub(crate) fn build_cores(
 }
 
 /// The phones' tunnel mode, with the host's socket in the data directory
-/// (Android's `filesDir`, the App Group container on iOS); `None` elsewhere.
+/// (`filesDir/data` on Android, `<App Group>/data` on iOS); `None` elsewhere.
 pub(crate) fn build_tunnel(
     config: &ClientConfig,
     routing: crate::routing::RoutingModeCell,
@@ -276,6 +277,34 @@ impl Client {
         self.sync_cores(Trigger::SessionEnded).await;
     }
 
+    /// The native mobile host supplies the real physical network; sail's
+    /// desktop monitor cannot discover it inside the iOS sandbox.
+    pub fn set_mobile_network(&self, json: String) -> Result<(), ClientError> {
+        let state = serde_json::from_str::<ppvpn_core::NetworkState>(&json).map_err(|error| {
+            ClientErrorInfo::new(
+                ErrorCode::StandardCoreFailed,
+                format!("MOBILE_NETWORK_INVALID: {error}"),
+            )
+        })?;
+        self.standard.network_changed(state).map_err(Into::into)
+    }
+
+    /// iOS suspends its UI process while the packet-tunnel extension keeps
+    /// running. Release the in-process engine's file lock before suspension;
+    /// profile refreshes must not restart it until the app returns.
+    pub async fn set_app_foreground(&self, active: bool) {
+        {
+            let mut sync = self.cores.lock().await;
+            sync.foreground_suspended = !active;
+            if !active {
+                self.standard.stop().await;
+            }
+        }
+        if active {
+            self.sync_cores(Trigger::ProfileChanged).await;
+        }
+    }
+
     /// Brings both cores in line with the current session and profile.
     async fn sync_cores(&self, trigger: Trigger) {
         let mut sync = self.cores.lock().await;
@@ -284,7 +313,7 @@ impl Client {
             self.standard.stop().await;
             sync.applied_team = None;
         }
-        if self.shut_down.load(Ordering::SeqCst) {
+        if sync.foreground_suspended || self.shut_down.load(Ordering::SeqCst) {
             return;
         }
         let Some(current) = self.current_profile() else {
@@ -511,6 +540,10 @@ pub(crate) mod test_support {
         pub(crate) system_proxy: Arc<Mutex<(bool, u16)>>,
         /// `apply-profile` fails while set (the core cannot run the profile).
         pub(crate) fail_apply: Arc<AtomicBool>,
+        /// Reject one routing mode (for transaction compensation tests).
+        pub(crate) reject_routing: Arc<Mutex<Option<crate::RoutingMode>>>,
+        /// Apply successfully, then lose the response for this mode.
+        pub(crate) lose_apply_reply: Arc<Mutex<Option<crate::RoutingMode>>>,
         /// `apply-profile` refuses this revision as the engine refuses a rule
         /// set on another host (`RULE_SET_HOST_NOT_ALLOWED`).
         pub(crate) reject_revision: Arc<Mutex<Option<String>>>,
@@ -546,6 +579,10 @@ pub(crate) mod test_support {
             let failing = fail_apply.clone();
             let reject_revision: Arc<Mutex<Option<String>>> = Arc::default();
             let rejected = reject_revision.clone();
+            let reject_routing: Arc<Mutex<Option<crate::RoutingMode>>> = Arc::default();
+            let rejected_mode = reject_routing.clone();
+            let lose_apply_reply: Arc<Mutex<Option<crate::RoutingMode>>> = Arc::default();
+            let lost_reply_mode = lose_apply_reply.clone();
             let rule_sets: Arc<Mutex<Value>> = Arc::default();
             let reported_rule_sets = rule_sets.clone();
             let pins: Arc<Mutex<std::collections::BTreeMap<String, String>>> = Arc::default();
@@ -619,15 +656,23 @@ pub(crate) mod test_support {
                         counters.1 += 4_096;
                         ok(json!({"upload_bytes": counters.0, "download_bytes": counters.1}))
                     }
-                    "/v1/apply-profile" if failing.load(Ordering::SeqCst) => (
-                        Duration::ZERO,
-                        Err(CoreCallError::Api {
-                            code: "INTERNAL".into(),
-                            field: None,
-                            message: "runtime failed to start".into(),
-                            retryable: false,
-                        }),
-                    ),
+                    "/v1/apply-profile"
+                        if failing.load(Ordering::SeqCst)
+                            || rejected_mode.lock().unwrap().is_some_and(|mode| {
+                                body["routing_mode"].as_str()
+                                    == Some(crate::routing::wire_name(mode))
+                            }) =>
+                    {
+                        (
+                            Duration::ZERO,
+                            Err(CoreCallError::Api {
+                                code: "INTERNAL".into(),
+                                field: None,
+                                message: "runtime failed to start".into(),
+                                retryable: false,
+                            }),
+                        )
+                    }
                     "/v1/apply-profile"
                         if rejected.lock().unwrap().as_deref()
                             == body["profile"]["revision"].as_str() =>
@@ -662,6 +707,14 @@ pub(crate) mod test_support {
                                 ))
                             })
                             .collect();
+                        if lost_reply_mode.lock().unwrap().is_some_and(|mode| {
+                            body["routing_mode"].as_str() == Some(crate::routing::wire_name(mode))
+                        }) {
+                            return (
+                                Duration::ZERO,
+                                Err(CoreCallError::Transport("reply lost after apply".into())),
+                            );
+                        }
                         ok(json!({"applied": true}))
                     }
                     "/v1/list-nodes" => {
@@ -692,6 +745,8 @@ pub(crate) mod test_support {
                 system_proxy,
                 fail_apply,
                 reject_revision,
+                reject_routing,
+                lose_apply_reply,
                 rule_sets,
                 pins,
                 credentials_reset: Arc::default(),
@@ -749,6 +804,7 @@ pub(crate) mod test_support {
             _: &'a SessionRef,
             _: &'a Value,
             _: bool,
+            _: Option<&'a SessionRef>,
             _: crate::RoutingMode,
             _: &'a crate::core_ipc::ApplyChoices,
         ) -> BoxFuture<'a, Result<u32, ServiceError>> {
@@ -1963,6 +2019,28 @@ mod tests {
             count,
             "stops at sign-out"
         );
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn suspension_stops_ui_engine_and_profile_refresh_cannot_restart_it() {
+        let (client, _, launcher, data_dir) = signed_in_client();
+        wait_for(&client, |s| {
+            matches!(s.standard, StandardState::Ready { .. })
+        });
+        block_on(client.set_app_foreground(false));
+        assert!(matches!(client.snapshot().standard, StandardState::Stopped));
+        assert_eq!(launcher.calls("/v1/stop"), 1);
+        block_on(client.sync_cores(super::Trigger::ProfileChanged));
+        assert_eq!(*launcher.launches.lock().unwrap(), 1);
+        assert!(matches!(client.snapshot().auth, AuthState::SignedIn));
+        block_on(client.set_app_foreground(true));
+        wait_for(&client, |s| {
+            matches!(s.standard, StandardState::Ready { .. })
+        });
+        assert_eq!(*launcher.launches.lock().unwrap(), 2);
+        assert!(matches!(client.snapshot().auth, AuthState::SignedIn));
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }

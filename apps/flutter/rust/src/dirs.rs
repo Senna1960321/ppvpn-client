@@ -2,11 +2,46 @@
 //! (apps/flutter/push-agent), which must read the `push-agent.json` the
 //! client writes here: keep it to std.
 
-/// `PPVPN_FLUTTER_HOME`, when set: the end-to-end tests' own directory for
-/// the data and logs. With it the app also keeps its sign-in and settings
-/// in plain files there (hooks.rs, settings.rs), away from the keyring and
-/// the native apps' settings.
+const fn option_eq(value: Option<&str>, expected: &[u8]) -> bool {
+    let Some(s) = value else {
+        return false;
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() != expected.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether runtime end-to-end test environment overrides (`PPVPN_FLUTTER_HOME`,
+/// `PPVPN_API_BASE` over a compiled-in backend, `PPVPN_FLUTTER_E2E`,
+/// `PPVPN_FLUTTER_SYNTHETIC_TRAFFIC`) are enabled in this build: debug and CI
+/// test builds only; never in a shipping release channel or default release build.
+pub(crate) const TEST_ENV_ALLOWED: bool = {
+    let is_release_channel = match option_env!("PPVPN_RELEASE_CHANNEL") {
+        Some(ch) => !ch.is_empty(),
+        None => false,
+    };
+    let opt_in = option_eq(option_env!("PPVPN_FLUTTER_TEST_ENV"), b"1")
+        || option_eq(option_env!("GITHUB_WORKFLOW"), b"ci");
+    !is_release_channel && (cfg!(debug_assertions) || opt_in)
+};
+
+/// `PPVPN_FLUTTER_HOME`, when set in a debug or CI test build: the end-to-end
+/// tests' own directory for the data and logs. With it the app also keeps its
+/// sign-in and settings in plain files there (hooks.rs, settings.rs), away
+/// from the keyring and the native apps' settings.
 pub(crate) fn home_override() -> Option<String> {
+    if !TEST_ENV_ALLOWED {
+        return None;
+    }
     std::env::var("PPVPN_FLUTTER_HOME")
         .ok()
         .filter(|value| !value.is_empty())

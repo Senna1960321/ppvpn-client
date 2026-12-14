@@ -26,25 +26,25 @@
 // theirs.
 
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'src/rust/api.dart' as rust;
+import 'update_feed.dart';
 
 const _channel = MethodChannel('ppvpn/update');
 
-/// A newer build in the Linux repository.
+/// A newer build in the Linux repository or Android APK feed.
 class UpdateNotice {
   const UpdateNotice({required this.version, required this.command});
 
   /// As shown: x.y.z, with the build when only the build differs ("0.6.4 (3)").
   final String version;
 
-  /// The upgrade command for this install's package format.
-  final String command;
+  /// Linux's upgrade command; null for APKs installed through Android's UI.
+  final String? command;
 }
 
 /// How a check the user asked for ended (Linux; WinSparkle and Sparkle show their own).
@@ -94,10 +94,26 @@ class Updates {
 
   /// Linux: the last check the user asked for.
   static final ValueNotifier<CheckResult?> checked = ValueNotifier(null);
+  static final ValueNotifier<bool> busy = ValueNotifier(false);
+  static final ValueNotifier<bool> installPermission = ValueNotifier(false);
+  static bool _apk = false;
 
   static String? _feed;
   static String _build = '';
   static String _command = '';
+
+  /// Identifies an actual newer-build relaunch from the existing updater.
+  static Future<bool> takeUpdateRelaunch() async {
+    if (Platform.isMacOS) {
+      try {
+        return await _channel.invokeMethod<bool>('takeUpdateRelaunch') ?? false;
+      } catch (error) {
+        debugPrint('update relaunch: $error');
+        return false;
+      }
+    }
+    return rust.takeUpdateRelaunch();
+  }
 
   /// The service is installing an update now: the app shows
   /// InstallingNotice and quits. Asked once, before the window.
@@ -118,9 +134,37 @@ class Updates {
     if (_service?.updatedTo case final version?) updatedTo.value = version;
   }
 
+  /// The existing native updater owns the foreground-window query on macOS;
+  /// Windows shares its detector with WinSparkle through the Rust bridge.
+  static Future<bool> promptDeferred() async {
+    if (Platform.isMacOS) {
+      try { return await _channel.invokeMethod<bool>('promptDeferred') ?? true; }
+      catch (error) { debugPrint('update prompt state: $error'); return true; }
+    }
+    return rust.updatePromptDeferred();
+  }
+
   /// Starts the platform's updater, once the window exists. [idle] tells
   /// whether the app is idle; [quit] quits it for an idle install.
   static Future<void> start({required Future<bool> Function() idle, required Future<void> Function() quit}) async {
+    if (Platform.isAndroid) {
+      try {
+        final state = await _channel.invokeMapMethod<String, Object?>('state');
+        _apk = state?['available'] == true;
+        installs = _apk;
+        if (_apk)
+          unawaited(() async {
+            await Future<void>.delayed(const Duration(seconds: 15));
+            while (true) {
+              await check();
+              await Future<void>.delayed(const Duration(hours: 24));
+            }
+          }());
+      } on PlatformException catch (error) {
+        debugPrint('updates: $error');
+      }
+      return;
+    }
     _idle = idle;
     _quit = quit;
     bool? checks;
@@ -281,13 +325,44 @@ class Updates {
   /// A check the user asked for: Sparkle's or WinSparkle's own windows, or
   /// (Linux) the repository's latest.json.
   static Future<void> check() async {
-    if (Platform.isMacOS) {
+    if (_apk) {
+      if (busy.value) return;
+      busy.value = true;
+      checked.value = null;
+      try {
+        final next = await _channel.invokeMapMethod<String, Object?>('check');
+        notice.value = next == null
+            ? null
+            : UpdateNotice(version: '${next['version']} (${next['versionCode']})', command: null);
+        checked.value = next == null ? CheckResult.upToDate : CheckResult.available;
+      } on PlatformException catch (error) {
+        debugPrint('APK update check: $error');
+        checked.value = CheckResult.failed;
+      } finally {
+        busy.value = false;
+      }
+    } else if (Platform.isMacOS) {
       await _channel.invokeMethod<void>('check');
     } else if (installs) {
       rust.checkForUpdates();
     } else if (notices) {
       checked.value = null;
       checked.value = await _checkFeed();
+    }
+  }
+
+  static Future<void> installApk() async {
+    if (!_apk || busy.value) return;
+    busy.value = true;
+    checked.value = null;
+    installPermission.value = false;
+    try {
+      installPermission.value = await _channel.invokeMethod<String>('install') == 'permission';
+    } on PlatformException catch (error) {
+      debugPrint('APK install: $error');
+      checked.value = CheckResult.failed;
+    } finally {
+      busy.value = false;
     }
   }
 
@@ -303,13 +378,8 @@ class Updates {
   static Future<CheckResult> _checkFeed() async {
     final feed = _feed;
     if (feed == null) return CheckResult.failed;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
-    client.userAgent = 'PPVPN/$_build (linux)';
     try {
-      final request = await client.getUrl(Uri.parse(feed));
-      final response = await request.close().timeout(const Duration(seconds: 30));
-      if (response.statusCode != HttpStatus.ok) throw HttpException('HTTP ${response.statusCode}');
-      final latest = jsonDecode(await response.transform(utf8.decoder).join());
+      final latest = await fetchUpdateFeed(Uri.parse(feed), userAgent: 'PPVPN/$_build (linux)');
       final version = latest is Map ? latest['version'] : null;
       final build = latest is Map ? _parts(latest['build']) : null;
       final installed = _parts(_build);
@@ -331,8 +401,6 @@ class Updates {
     } catch (error) {
       debugPrint('update check failed: $error');
       return CheckResult.failed;
-    } finally {
-      client.close(force: true);
     }
   }
 

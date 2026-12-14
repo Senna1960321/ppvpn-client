@@ -3,10 +3,11 @@
 // out; waiting for the browser (the device code in 40×52 boxes, the wait
 // ring with the countdown, the three steps); and the three errors.
 
+import '../icons.dart';
+
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
-import 'package:forui/forui.dart';
 
 import '../app_state.dart';
 import '../links.dart';
@@ -14,6 +15,7 @@ import '../src/rust/api.dart' as rust;
 import '../strings.dart';
 import '../theme.dart';
 import '../widgets.dart';
+import 'diagnostics.dart';
 
 class SignInPage extends StatelessWidget {
   const SignInPage({super.key, required this.app, this.inset = Tokens.signInPadding});
@@ -119,10 +121,12 @@ class _SignedOut extends StatelessWidget {
           text: text,
           icon: error == null
               ? null
-              : Icon(FLucideIcons.circleAlert, size: 32, color: error == SignInError.network ? t.warn : t.bad),
+              : Icon(AppIcons.circleAlert, size: 32, color: error == SignInError.network ? t.warn : t.bad),
         ),
         const SizedBox(height: 32),
         Button(kind: ButtonKind.primary, label: button, fontSize: 14, onPress: app.signIn),
+        const SizedBox(height: 8),
+        const DiagnosticsButton(),
       ],
     );
   }
@@ -263,7 +267,8 @@ class _WaitingState extends State<_Waiting> {
               kind: ButtonKind.primary,
               fontSize: 14,
               label: s('reopen'),
-              onPress: () => unawaited(openUrl(widget.code.verificationUrl)),
+              onPress: () =>
+                  unawaited(openAuthenticationUrl(widget.code.verificationUrl)),
             ),
           ],
         ),

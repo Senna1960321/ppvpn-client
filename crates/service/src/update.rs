@@ -10,10 +10,12 @@
 //! `GetVersion` reads it, and reopens the app when the client asked for it.
 //!
 //! The staging directory (root or SYSTEM only):
-//!   current/          the update in progress: job.json, lock (held by the
-//!                     runner while it runs), the package, the runner and,
+//!   lock              shared by Connect, cleanup and the detached runner;
+//!                     never removed with a job
+//!   current/          the update in progress: job-v2.json, the package, the runner and,
 //!                     on macOS, new/ (root-only copies of the new service
 //!                     helpers)
+//!                     lock and job.json are recognized for legacy runners only
 //!   last-update.json  the last result
 // Linux has no silent updates: most of this is unused there.
 #![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
@@ -148,6 +150,9 @@ enum Phase {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Job {
+    /// Binds a delayed runner to this job, never a later staged package.
+    #[serde(default)]
+    id: String,
     version: String,
     build: u64,
     relaunch: bool,
@@ -196,20 +201,28 @@ impl Staging {
     }
 
     fn job_path(&self) -> PathBuf {
+        // Old runners ignore job ids. Never publish new work at their path,
+        // even after an old lock inode has been unlinked during cleanup.
+        self.current().join("job-v2.json")
+    }
+
+    fn legacy_job_path(&self) -> PathBuf {
         self.current().join("job.json")
     }
 
-    fn lock_path(&self) -> PathBuf {
+    fn legacy_lock_path(&self) -> PathBuf {
         self.current().join("lock")
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.root.join("lock")
     }
 
     fn result_path(&self) -> PathBuf {
         self.root.join("last-update.json")
     }
 
-    /// An empty current/, created by this process in a directory only it
-    /// can write.
-    fn prepare(&self) -> Result<PathBuf, String> {
+    fn prepare_root(&self) -> Result<(), String> {
         if self.system {
             let parent = self
                 .root
@@ -226,6 +239,13 @@ impl Staging {
         } else {
             std::fs::create_dir_all(&self.root).map_err(|error| error.to_string())?;
         }
+        Ok(())
+    }
+
+    /// An empty current/, created by this process in a directory only it
+    /// can write. The root reservation survives replacement of this job.
+    fn prepare(&self) -> Result<PathBuf, String> {
+        self.prepare_root()?;
         let current = self.current();
         if std::fs::symlink_metadata(&current).is_ok() {
             std::fs::remove_dir_all(&current)
@@ -245,6 +265,11 @@ impl Staging {
 
 fn read_job(staging: &Staging) -> Option<Job> {
     serde_json::from_slice(&std::fs::read(staging.job_path()).ok()?).ok()
+}
+
+fn read_pending_job(staging: &Staging) -> Option<Job> {
+    read_job(staging)
+        .or_else(|| serde_json::from_slice(&std::fs::read(staging.legacy_job_path()).ok()?).ok())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -287,36 +312,143 @@ fn record(staging: &Staging, job: &Job, outcome: Result<(), String>) {
     }
 }
 
-/// Whether a runner holds current/'s lock (it does while it runs).
-fn runner_running(staging: &Staging) -> bool {
-    let Ok(lock) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(staging.lock_path())
-    else {
-        return false;
-    };
-    matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+/// Keep both generations of runner excluded until the operation ends. Unlock
+/// explicitly before closing handles so concurrent subprocess spawns that
+/// transiently duplicate the descriptor table before `exec` cannot retain a
+/// BSD `flock` past `Drop`, releasing the legacy lock before the root lock.
+#[derive(Debug)]
+struct Reservation {
+    legacy: Option<std::fs::File>,
+    root: std::fs::File,
 }
 
-/// With nothing in progress in this process (`ACTIVE` held and empty): a
-/// runner started by an earlier service process is in progress; anything
-/// else in current/ is removed, and an install cut short (the machine
-/// restarted under it) recorded as failed.
-fn settle(staging: &Staging) -> Option<UpdateProgress> {
-    let current = staging.current();
-    std::fs::symlink_metadata(&current).ok()?;
-    let job = read_job(staging);
-    if runner_running(staging) {
-        return job.and_then(|job| job.progress());
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(legacy) = &self.legacy {
+            let _ = legacy.unlock();
+        }
+        let _ = self.root.unlock();
     }
-    if let Some(job) = job.filter(|job| job.phase == Phase::Installing) {
-        record(staging, &job, Err(format!("{INSTALL_FAILED}:interrupted")));
+}
+
+fn lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let lock = match platform::create_new_private_file(path) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)?
+        }
+        Err(error) => return Err(error),
+    };
+    let metadata = lock.metadata()?;
+    if !metadata.is_file() || platform::is_reparse_point(&metadata) {
+        return Err(std::io::Error::other("update lock is not a regular file"));
     }
-    if let Err(error) = std::fs::remove_dir_all(&current) {
-        log::warn!("cannot remove {}: {error}", current.display());
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::ErrorKind::WouldBlock.into()),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
-    None
+}
+
+/// A missing root is idle; all other open/lock errors fail closed. Always take
+/// the stable root lock before the legacy current/lock. An older runner can
+/// outlive the service binary it replaces and knows only the latter path.
+fn reservation(staging: &Staging) -> std::io::Result<Option<Reservation>> {
+    match std::fs::symlink_metadata(&staging.root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    if staging.system {
+        platform::trusted_dir(&staging.root).map_err(std::io::Error::other)?;
+    }
+    let root = lock_file(&staging.lock_path())?;
+    let legacy = match std::fs::symlink_metadata(staging.current()) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+        Ok(metadata) => {
+            if !metadata.is_dir() || platform::is_reparse_point(&metadata) {
+                return Err(std::io::Error::other("update staging is not a directory"));
+            }
+            // Create the old lock if its runner has not opened it yet. Keep
+            // this handle even if cleanup unlinks current/: a runner that
+            // already opened that inode must wait until core startup ends.
+            Some(lock_file(&staging.legacy_lock_path())?)
+        }
+    };
+    Ok(Some(Reservation { legacy, root }))
+}
+
+/// Both paths take ACTIVE before the disk reservation before CORE. A service
+/// restart may race an old worker before it locks: cancel that job under the
+/// reservation before a new core starts. The worker also checks its job id.
+pub fn guard_connect<T>(connect: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    guard_connect_in(Staging::system().as_ref(), connect)
+}
+
+fn guard_connect_in<T>(
+    staging: Option<&Staging>,
+    connect: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let active = ACTIVE.lock();
+    if active.is_some() {
+        anyhow::bail!(IN_PROGRESS);
+    }
+    let _reservation = if let Some(staging) = staging {
+        let lock = reservation(staging).map_err(|_| anyhow::anyhow!(IN_PROGRESS))?;
+        settle_locked(staging).map_err(|_| anyhow::anyhow!(IN_PROGRESS))?;
+        lock
+    } else {
+        None
+    };
+    connect()
+}
+
+/// ACTIVE must be held and empty. Keep the reservation until cleanup ends,
+/// rather than merely probing it and racing a worker that has not locked yet.
+fn settle(staging: &Staging) -> std::io::Result<()> {
+    let _reservation = reservation(staging)?;
+    settle_locked(staging)
+}
+
+fn settle_locked(staging: &Staging) -> std::io::Result<()> {
+    if let Some(job) = read_pending_job(staging) {
+        if job.phase == Phase::Installing {
+            record(staging, &job, Err(format!("{INSTALL_FAILED}:interrupted")));
+        }
+    }
+    // Invalidate first, even if Windows cannot remove an old runner's exe.
+    // A worker delayed before taking the lock must never install this job.
+    for path in [staging.job_path(), staging.legacy_job_path()] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if let Err(error) = std::fs::remove_dir_all(staging.current()) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("cannot remove {}: {error}", staging.current().display());
+        }
+    }
+    Ok(())
+}
+
+/// A stale runner cannot consume a new job, even if its directory was reused.
+fn claim_runner(staging: &Staging, id: &str) -> Result<(Reservation, Job), String> {
+    if id.is_empty() {
+        return Err("missing update job id".into());
+    }
+    let lock = reservation(staging)
+        .map_err(|error| format!("update reservation: {error}"))?
+        .ok_or_else(|| "no update to install".to_string())?;
+    let job = read_job(staging)
+        .filter(|job| job.id == id && job.phase == Phase::Installing)
+        .ok_or_else(|| "no matching update to install".to_string())?;
+    Ok((lock, job))
 }
 
 /// `GetVersion`'s `update` and `last_update`.
@@ -332,7 +464,10 @@ fn status_in(staging: &Staging) -> (Option<UpdateProgress>, Option<UpdateResult>
         let active = ACTIVE.lock();
         match active.as_ref() {
             Some(job) => job.progress(),
-            None => settle(staging),
+            None => match settle(staging) {
+                Ok(()) => None,
+                Err(_) => read_pending_job(staging).and_then(|job| job.progress()),
+            },
         }
     };
     (progress, read_result(staging))
@@ -341,16 +476,20 @@ fn status_in(staging: &Staging) -> (Option<UpdateProgress>, Option<UpdateResult>
 /// Cleans up after an earlier service process (at start).
 pub fn settle_at_start() {
     if let Some(staging) = Staging::system() {
-        let _active = ACTIVE.lock();
-        if let Some(progress) = settle(&staging) {
-            log::info!(
-                "update to {} ({}) still {}",
-                progress.version,
-                progress.build,
-                progress.phase
-            );
+        if let Err(error) = settle_if_idle(&staging) {
+            log::info!("update reservation unavailable at service start: {error}");
         }
     }
+}
+
+/// Windows starts cleanup on a background thread. An IPC request may have
+/// already reserved the update by the time that thread gets scheduled.
+fn settle_if_idle(staging: &Staging) -> std::io::Result<()> {
+    let active = ACTIVE.lock();
+    if active.is_some() {
+        return Ok(());
+    }
+    settle(staging)
 }
 
 /// The client process at the other end of an `InstallUpdate` connection.
@@ -404,6 +543,7 @@ fn check_in(
     checks: &dyn PackageChecks,
 ) -> Result<Staged, &'static str> {
     let job = Job {
+        id: uuid::Uuid::new_v4().to_string(),
         version: payload.version.clone(),
         build: payload.build,
         relaunch: payload.relaunch,
@@ -413,9 +553,12 @@ fn check_in(
     };
     {
         let mut active = ACTIVE.lock();
-        if active.is_some() || settle(&staging).is_some() {
+        if active.is_some() {
             return Err(IN_PROGRESS);
         }
+        staging.prepare_root().map_err(|_| UNSUPPORTED)?;
+        let _reservation = reservation(&staging).map_err(|_| IN_PROGRESS)?;
+        settle_locked(&staging).map_err(|_| IN_PROGRESS)?;
         if busy() {
             return Err(BUSY);
         }
@@ -602,7 +745,7 @@ fn supervise(staging: Staging, mut job: Job, client: Client, busy: fn() -> bool)
         return;
     }
     *ACTIVE.lock() = Some(job.clone());
-    let mut runner = match spawn_runner(&staging) {
+    let mut runner = match spawn_runner(&staging, &job) {
         Ok(runner) => runner,
         Err(error) => {
             finish(
@@ -624,18 +767,19 @@ fn supervise(staging: Staging, mut job: Job, client: Client, busy: fn() -> bool)
     let mut active = ACTIVE.lock();
     *active = None;
     log::info!("update runner exited: {status:?}");
-    settle(&staging);
+    let _ = settle(&staging);
 }
 
 /// Starts a copy of this binary as the runner, outside this process's
 /// group (macOS) or console (Windows), so stopping the service leaves it.
-fn spawn_runner(staging: &Staging) -> std::io::Result<std::process::Child> {
+fn spawn_runner(staging: &Staging, job: &Job) -> std::io::Result<std::process::Child> {
     use std::process::{Command, Stdio};
     let runner = staging.current().join(RUNNER);
     std::fs::copy(std::env::current_exe()?, &runner)?;
     let mut command = Command::new(&runner);
     command
         .arg(RUNNER_FLAG)
+        .arg(&job.id)
         .current_dir(staging.current())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -690,26 +834,13 @@ pub fn run_runner() -> i32 {
     if let Err(error) = crate::logfile::init_logger(RUNNER_LOG) {
         eprintln!("cannot open the update log: {error}");
     }
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(staging.lock_path());
-    let lock = match lock {
-        Ok(lock) => lock,
+    let id = std::env::args().nth(2).unwrap_or_default();
+    let (_reservation, mut job) = match claim_runner(&staging, &id) {
+        Ok(claim) => claim,
         Err(error) => {
-            log::error!("cannot open the update lock: {error}");
+            log::error!("cannot claim update: {error}");
             return 2;
         }
-    };
-    if let Err(error) = lock.lock() {
-        log::error!("cannot take the update lock: {error}");
-        return 2;
-    }
-    let Some(mut job) = read_job(&staging).filter(|job| job.phase == Phase::Installing) else {
-        log::error!("no update to install");
-        return 2;
     };
     log::info!("installing {} ({})", job.version, job.build);
     let current = staging.current();
@@ -979,9 +1110,58 @@ mod platform {
         }
     }
 
-    /// The pkg, then the new service from root-only copies of the app's
-    /// helpers, checked as docs/security.md says.
+    /// Keep the new helpers bound to the verified package. postinstall gives
+    /// /Applications/PPVPN.app to its user, so copying from that bundle after
+    /// installation would allow substitution of older, still-signed helpers.
+    pub(super) fn prepare_helpers(current: &Path, deadline: Duration) -> Result<PathBuf, String> {
+        let payload = current.join("payload");
+        let status = run_until(
+            Command::new("/usr/sbin/pkgutil")
+                .arg("--expand-full")
+                .arg(current.join(PACKAGE))
+                .arg(&payload),
+            deadline,
+        )?;
+        if !status.success() {
+            return Err(format!("pkgutil exit {}", exit_code(status)));
+        }
+        let new = current.join("new");
+        std::fs::create_dir(&new).map_err(|error| format!("create {}: {error}", new.display()))?;
+        let helpers = payload.join("Payload/PPVPN.app/Contents/MacOS");
+        for directory in helpers
+            .ancestors()
+            .take_while(|path| path.starts_with(&payload))
+        {
+            if !std::fs::symlink_metadata(directory)
+                .map_err(|error| format!("stat package directory: {error}"))?
+                .is_dir()
+            {
+                return Err("helper directory is not inside the package payload".into());
+            }
+        }
+        for (name, identifier) in [
+            ("ppvpn-service-install", crate::macsign::INSTALL_IDENTIFIER),
+            ("ppvpn-service", crate::macsign::SERVICE_IDENTIFIER),
+        ] {
+            let source = helpers.join(name);
+            if !std::fs::symlink_metadata(&source)
+                .map_err(|error| format!("stat {name}: {error}"))?
+                .is_file()
+            {
+                return Err(format!("{name}: not a regular package file"));
+            }
+            let target = new.join(name);
+            std::fs::copy(&source, &target).map_err(|error| format!("copy {name}: {error}"))?;
+            let requirement = crate::macsign::requirement(identifier, crate::macsign::team_id())
+                .map_err(|error| error.to_string())?;
+            crate::macsign::check_file(&target, &requirement)
+                .map_err(|error| format!("{name}: {error}"))?;
+        }
+        Ok(new)
+    }
+
     pub(super) fn install(current: &Path, deadline: Duration) -> Result<(), String> {
+        let new = prepare_helpers(current, deadline)?;
         let status = run_until(
             Command::new("/usr/sbin/installer")
                 .arg("-pkg")
@@ -992,21 +1172,7 @@ mod platform {
         if !status.success() {
             return Err(format!("installer exit {}", exit_code(status)));
         }
-        let new = current.join("new");
-        std::fs::create_dir(&new).map_err(|error| format!("create {}: {error}", new.display()))?;
-        let helpers = Path::new(INSTALLED_APP).join("Contents/MacOS");
-        for name in ["ppvpn-service-install", "ppvpn-service"] {
-            std::fs::copy(helpers.join(name), new.join(name))
-                .map_err(|error| format!("copy {name}: {error}"))?;
-        }
         let helper = new.join("ppvpn-service-install");
-        let requirement = crate::macsign::requirement(
-            crate::macsign::INSTALL_IDENTIFIER,
-            crate::macsign::team_id(),
-        )
-        .map_err(|error| error.to_string())?;
-        crate::macsign::check_file(&helper, &requirement)
-            .map_err(|error| format!("ppvpn-service-install: {error}"))?;
         let status = run_until(&mut Command::new(&helper), deadline)?;
         if !status.success() {
             return Err(format!("ppvpn-service-install exit {}", exit_code(status)));
@@ -1344,7 +1510,7 @@ mod platform {
     pub(super) fn install(current: &Path, deadline: Duration) -> Result<(), String> {
         let status = run_until(
             Command::new(current.join(PACKAGE))
-                .arg("/S")
+                .args(["/S", "/SERVICEUPDATE"])
                 .current_dir(current),
             deadline,
         )?;
@@ -1807,6 +1973,7 @@ mod tests {
         let staging = temp_staging("runner");
         std::fs::create_dir_all(staging.current()).unwrap();
         let job = Job {
+            id: uuid::Uuid::new_v4().to_string(),
             version: "0.7.5".into(),
             build: 340,
             relaunch: false,
@@ -1870,6 +2037,7 @@ mod tests {
         let staging = temp_staging("shape");
         std::fs::create_dir_all(&staging.root).unwrap();
         let job = Job {
+            id: uuid::Uuid::new_v4().to_string(),
             version: "0.7.5".into(),
             build: 340,
             relaunch: true,
@@ -1966,4 +2134,8 @@ mod tests {
         );
         assert_eq!(bundle_of(Path::new("/usr/local/bin/ppvpn")), None);
     }
+
+    include!("update_guard_tests.rs");
+    #[cfg(target_os = "macos")]
+    include!("update_macos_package_tests.rs");
 }

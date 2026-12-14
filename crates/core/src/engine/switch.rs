@@ -282,6 +282,7 @@ impl Inner {
             self.guard_restarted();
             return Err(error);
         }
+        self.cleanup_linux_tun_best_effort();
         // The old run's timers go with it; a re-probe that was waiting is
         // armed again in the new run.
         let reprobe = self.network_stopped();
@@ -296,9 +297,11 @@ impl Inner {
                 }
                 tracing::warn!(error = %error, "full restart failed, putting the running configuration back");
                 self.set_local_proxy_left_out(!has_local_proxy(running));
+                self.prepare_linux_tun_ipv6_for(&running.json);
                 match self.runtime.start(&running.json).await {
                     Ok(()) => (running.clone(), Some(error)),
                     Err(e) => {
+                        self.cleanup_linux_tun_best_effort();
                         let back = self.runtime_error(&e);
                         tracing::error!(error = %back, "cannot put the running configuration back");
                         self.restart_failed();
@@ -341,18 +344,23 @@ impl Inner {
     /// fails with the shared local proxy listener goes on without it.
     async fn start_next(&self, build: Build<'_>) -> Result<Translation, Error> {
         self.prepare_listeners()?;
+        let _ = self.prepare_linux_tun_ipv6();
         let mut translation = build()?;
         let mut started = self.runtime.start(&translation.json).await;
         if let Err(e) = &started {
             if e.code != "panicked" && self.leave_out_local_proxy() {
                 tracing::warn!(error = %e, "start failed with the local proxy listener, starting without it");
+                let _ = self.prepare_linux_tun_ipv6();
                 translation = build()?;
                 started = self.runtime.start(&translation.json).await;
             }
         }
         match started {
             Ok(()) => Ok(translation),
-            Err(e) => Err(self.runtime_error(&e)),
+            Err(e) => {
+                self.cleanup_linux_tun_best_effort();
+                Err(self.runtime_error(&e))
+            }
         }
     }
 

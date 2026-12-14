@@ -15,11 +15,8 @@ FILES = {
     "macos-arm64": "PPVPN-0.4.0-macos-arm64.dmg",
     "macos-x64": "PPVPN-0.4.0-macos-x64.dmg",
     "windows-x64": "PPVPN-0.4.0-windows-x64-setup.exe",
-    "linux-x64-deb": "ppvpn_0.4.0-1234_amd64.deb",
-    "linux-x64-rpm": "ppvpn-0.4.0-1234.x86_64.rpm",
 }
-MIN_OS = {"macos-arm64": "13.0", "macos-x64": "13.0", "windows-x64": "10.0.17763",
-          "linux-x64-deb": "ubuntu-22.04", "linux-x64-rpm": "fedora-36"}
+MIN_OS = {"macos-arm64": "13.0", "macos-x64": "13.0", "windows-x64": "10.0.17763"}
 DOWNLOAD = "https://github.com/peakpassvpn/ppvpn-client/releases/download"
 SITE = "https://updates.example.com"
 
@@ -100,10 +97,6 @@ class Build(unittest.TestCase):
         self.assertEqual(windows["url"], f"{DOWNLOAD}/v0.4.0/{FILES['windows-x64']}")
         self.assertEqual(windows["installer_arguments"], "/S")
         self.assertEqual(windows["appcast_url"], f"{SITE}/desktop/stable/appcast-windows-x64.xml")
-        deb = pointer["platforms"]["linux-x64-deb"]
-        self.assertEqual(deb["min_os"], "ubuntu-22.04")
-        self.assertNotIn("ed_signature", deb)
-        self.assertNotIn("appcast_url", deb)
         site.check_pointer(pointer, "stable")
 
     def test_dev_release_tag_carries_the_build(self):
@@ -157,8 +150,6 @@ class Build(unittest.TestCase):
             self.assertEqual(pointer["platforms"][platform]["url"], f"{SITE}/{relative}")
             root = ET.parse(os.path.join(self.out.name, "desktop", "stable", f"appcast-{platform}.xml")).getroot()
             self.assertEqual(root.find("channel/item/enclosure").get("url"), f"{SITE}/{relative}")
-        # Linux updates from the repositories; its addresses stay the release's.
-        self.assertEqual(pointer["platforms"]["linux-x64-deb"]["url"], f"{DOWNLOAD}/v0.4.0/{FILES['linux-x64-deb']}")
         self.assertEqual(pointer["sha256sums_url"], f"{DOWNLOAD}/v0.4.0/SHA256SUMS")
         site.check_pointer(pointer, "stable")
 
@@ -233,7 +224,7 @@ class Build(unittest.TestCase):
         self.assertEqual(self.written(), [])
 
     def test_a_missing_platform_writes_nothing(self):
-        release(self.assets.name, skip=("linux-x64-rpm",))
+        release(self.assets.name, skip=("windows-x64",))
         with self.assertRaises(site.Refused):
             self.build()
         self.assertEqual(self.written(), [])
@@ -248,8 +239,8 @@ class Build(unittest.TestCase):
             "wrong hash": {"macos-x64": {"sha256": "0" * 64}},
             "wrong length": {"windows-x64": {"length": 1}},
             "no update signature": {"windows-x64": {"ed_signature": None}},
-            "another version": {"linux-x64-deb": {"version": "0.4.1"}},
-            "another build": {"linux-x64-rpm": {"build": "0.4.0.1235"}},
+            "another version": {"macos-x64": {"version": "0.4.1"}},
+            "another build": {"windows-x64": {"build": "0.4.0.1235"}},
             "another channel": {"macos-arm64": {"channel": "dev"}},
             "path in file": {"macos-arm64": {"file": "../x.dmg"}},
         }
@@ -323,6 +314,28 @@ class Downgrade(unittest.TestCase):
         with self.assertRaises(site.Refused):
             self.publish("0.4.1", "1235", {"schema": 1})
 
+    def test_newer_release_supersedes_legacy_five_platform_pointer(self):
+        current = self.published("0.7.7", "385")
+        current["platforms"]["linux-x64-deb"] = {
+            "file": "PPVPN-0.7.7-linux-x64.deb",
+            "url": f"{DOWNLOAD}/v0.7.7/PPVPN-0.7.7-linux-x64.deb",
+            "length": 50935198,
+            "sha256": "08" * 32,
+            "min_os": "ubuntu-22.04",
+        }
+        current["platforms"]["linux-x64-rpm"] = {
+            "file": "PPVPN-0.7.7-linux-x64.rpm",
+            "url": f"{DOWNLOAD}/v0.7.7/PPVPN-0.7.7-linux-x64.rpm",
+            "length": 45086781,
+            "sha256": "b8" * 32,
+            "min_os": "fedora-36",
+        }
+        with self.assertRaises(site.Refused):
+            site.check_pointer(current, "stable")
+        self.assertEqual(self.publish("0.7.8", "386", current), ["desktop"])
+        with self.assertRaises(site.Refused):
+            self.publish("0.7.7", "385", current)
+
 
 class Check(unittest.TestCase):
     def pointer(self):
@@ -357,7 +370,7 @@ class Check(unittest.TestCase):
             "build as text": lambda p: p.update(build="1234"),
             "tag": lambda p: p.update(tag="v0.4.1"),
             "local time": lambda p: p.update(published_at="2026-11-01T16:00:00+08:00"),
-            "a platform missing": lambda p: p["platforms"].pop("linux-x64-rpm"),
+            "a platform missing": lambda p: p["platforms"].pop("windows-x64"),
             "http url": lambda p: p["platforms"]["macos-x64"].update(url="http://example.com/" + FILES["macos-x64"]),
             "url of another file": lambda p: p["platforms"]["macos-x64"].update(url=DOWNLOAD + "/v0.4.0/other.dmg"),
             "zero length": lambda p: p["platforms"]["windows-x64"].update(length=0),

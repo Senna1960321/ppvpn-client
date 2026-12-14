@@ -6,14 +6,16 @@
 // among them), 退出登录 in red after a confirmation, the version last. A
 // row with a value pushes its choices.
 
+import '../icons.dart';
+
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:forui/forui.dart';
 
 import '../app_state.dart';
+import '../distribution.dart';
 import '../links.dart';
 import '../pages/diagnostics.dart';
 import '../pages/logs.dart';
@@ -22,6 +24,7 @@ import '../settings.dart';
 import '../src/rust/api.dart' as rust;
 import '../strings.dart';
 import '../theme.dart';
+import '../updates.dart';
 import '../widgets.dart';
 import 'phone.dart';
 
@@ -44,7 +47,7 @@ class PhoneMe extends StatelessWidget {
             inset: 58,
             children: [
               _Row(
-                icon: FLucideIcons.split,
+                icon: AppIcons.split,
                 title: s('routing'),
                 value: snapshot.routingMode == rust.UiRoutingMode.rules ? s('rules') : s('global'),
                 onPress: () => pushPhoneChoice<rust.UiRoutingMode>(
@@ -56,7 +59,7 @@ class PhoneMe extends StatelessWidget {
                 ),
               ),
               _Row(
-                icon: FLucideIcons.list,
+                icon: AppIcons.list,
                 title: s('logs'),
                 onPress: () => unawaited(
                   pushPhonePage<void>(context, PhoneScaffold(title: s('logs'), back: true, child: const LogsPage())),
@@ -71,7 +74,7 @@ class PhoneMe extends StatelessWidget {
                     (rust.UiAppearance.dark, s('dark')),
                   ];
                   return _Row(
-                    icon: FLucideIcons.moon,
+                    icon: AppIcons.moon,
                     title: s('appearance'),
                     value: _name(options, appearance),
                     onPress: () => pushPhoneChoice(
@@ -94,7 +97,7 @@ class PhoneMe extends StatelessWidget {
                     (rust.UiLanguage.english, 'English'),
                   ];
                   return _Row(
-                    icon: FLucideIcons.languages,
+                    icon: AppIcons.languages,
                     title: s('language'),
                     value: _name(options, language),
                     onPress: () => pushPhoneChoice(
@@ -110,7 +113,7 @@ class PhoneMe extends StatelessWidget {
               // Network diagnostics (#521): its page says the DoH resolvers
               // are asked only when the user presses Run.
               _Row(
-                icon: FLucideIcons.globe,
+                icon: AppIcons.globe,
                 title: s('diagnostics'),
                 onPress: () => unawaited(
                   pushPhonePage<void>(
@@ -132,20 +135,20 @@ class PhoneMe extends StatelessWidget {
           PhoneCard(
             inset: 58,
             children: [
-              // The website's console (ppvpn-web apps/client, under
-              // /dashboard): subscriptions, and tickets for help. It has no
-              // device page. Not on iOS: a way to buy a plan outside in-app
-              // purchase is refused by App Review (guideline 3.1.1, #473); a
-              // plan bought elsewhere still works in the app.
-              if (!Platform.isIOS)
+              // The website's console (under /dashboard): subscriptions, and
+              // tickets for help. It has no device page. Not on iOS: a way to
+              // buy a plan outside in-app purchase is refused by App Review
+              // (guideline 3.1.1, #473); a plan bought elsewhere still works
+              // in the app.
+              if (externalPurchases)
                 _Row(
-                  icon: FLucideIcons.creditCard,
+                  icon: AppIcons.creditCard,
                   title: s('planWeb'),
                   web: true,
                   onPress: () => _open('/dashboard/subscriptions'),
                 ),
               _Row(
-                icon: FLucideIcons.megaphone,
+                icon: AppIcons.megaphone,
                 title: s('helpWeb'),
                 web: true,
                 onPress: () => _open('/dashboard/tickets'),
@@ -154,12 +157,28 @@ class PhoneMe extends StatelessWidget {
               // comes back): it confirms again and deletes the account.
               // App Store and Play need it reachable from the app (#473).
               _Row(
-                icon: FLucideIcons.userX,
+                icon: AppIcons.userX,
                 title: s('deleteAccountWeb'),
                 web: true,
                 onPress: () => _open('/account/delete'),
               ),
-              _Row(icon: FLucideIcons.info, title: s('about'), web: true, onPress: () => _open('')),
+              if (!playDistribution)
+                _Row(icon: AppIcons.info, title: s('about'), web: true, onPress: () => _open('')),
+              if (Updates.installs)
+                _Row(
+                  icon: AppIcons.download,
+                  title: s('checkUpdates'),
+                  onPress: () => unawaited(
+                    pushPhonePage<void>(
+                      context,
+                      PhoneScaffold(
+                        title: s('checkUpdates'),
+                        back: true,
+                        child: const Padding(padding: EdgeInsets.all(16), child: VersionSettings()),
+                      ),
+                    ),
+                  ),
+                ),
             ],
           ),
           const SizedBox(height: 18),
@@ -304,7 +323,7 @@ class _AccountCard extends StatelessWidget {
                           ],
                         ),
                       ),
-                      const Icon(FLucideIcons.chevronRight, size: 16, color: soft),
+                      const Icon(AppIcons.chevronRight, size: 16, color: soft),
                     ],
                   ),
                   if (until != null) ...[
@@ -387,7 +406,7 @@ class _AccountCard extends StatelessWidget {
                                     ),
                                   ),
                                   if (!team.active) Text(S.current('teamDisabled'), style: t.phoneNote),
-                                  if (team.id == current) Icon(FLucideIcons.check, size: 18, color: t.accent),
+                                  if (team.id == current) Icon(AppIcons.check, size: 18, color: t.accent),
                                 ],
                               ),
                             ),
@@ -453,7 +472,7 @@ class _Row extends StatelessWidget {
               Text(text, style: t.phoneBody.copyWith(fontSize: 14, height: 20 / 14, color: t.t3)),
             ],
             const SizedBox(width: 6),
-            Icon(web ? FLucideIcons.arrowUpRight : FLucideIcons.chevronRight, size: 16, color: t.t3),
+            Icon(web ? AppIcons.arrowUpRight : AppIcons.chevronRight, size: 16, color: t.t3),
           ],
         ),
       ),

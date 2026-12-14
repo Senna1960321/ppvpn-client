@@ -2,7 +2,9 @@ name: prebuilt BoringSSL
 description: >-
   BoringSSL as btls publishes it for the btls-sys that Cargo.lock pins
   (checked against the release's SHA256SUMS and build attestation), instead
-  of compiling it; btls's script at a fixed commit. Exports the per-target
+  of compiling it; sail's script at a fixed commit, falling back to a source
+  build with a warning when the release is not published yet (404) while still
+  failing on checksum or attestation errors. Exports the per-target
   BORING_BSSL_* variables to the job's environment, so several targets can
   be set up in one job. Installs gh first where the job has none (the swift
   container); gh verifies the attestation.
@@ -34,7 +36,7 @@ runs:
         fi
         script="$RUNNER_TEMP/prebuilt-boringssl.sh"
         curl -fsSL --retry 3 -o "$script" \
-          https://raw.githubusercontent.com/peakpassvpn/btls/16f0e320995602930eb11edc2be8d56b7145713f/scripts/prebuilt-boringssl.sh
+          https://raw.githubusercontent.com/peakpassvpn/sail/d728d55bafe2ca0dc1c495fedf00c4e4c3e054d3/scripts/prebuilt-boringssl.sh
         for target in $TARGETS; do
-          bash "$script" Cargo.lock "$target" | sed -E "s/^export //; s/'//g" | tee -a "$GITHUB_ENV"
+          bash "$script" "$target"
         done

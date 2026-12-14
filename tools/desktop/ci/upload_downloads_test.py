@@ -14,8 +14,6 @@ PLATFORMS = {
     "macos-arm64": "PPVPN-0.6.0-macos-arm64.dmg",
     "macos-x64": "PPVPN-0.6.0-macos-x64.dmg",
     "windows-x64": "PPVPN-0.6.0-windows-x64-setup.exe",
-    "linux-x64-deb": "PPVPN-0.6.0-linux-x64.deb",
-    "linux-x64-rpm": "PPVPN-0.6.0-linux-x64.rpm",
 }
 RELEASES = "clients/desktop/native/releases/0.6.0/117"
 POINTERS = "clients/desktop/native/channels/stable"
@@ -107,7 +105,7 @@ class UploadDownloads(unittest.TestCase):
             "channel": "stable",
             "version": "0.6.0",
             "build": "0.6.0.117",
-            "ed_signature": None if name.startswith("linux-") else "c2lnbmF0dXJl",
+            "ed_signature": "c2lnbmF0dXJl",
             "min_os": "12.0",
             "published_at": "2026-10-12T19:11:52Z",
         }
@@ -133,9 +131,9 @@ class UploadDownloads(unittest.TestCase):
         result = self.run_script("--plan", **env)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
-        self.assertEqual(len(lines), 15)
+        self.assertEqual(len(lines), 9)
         self.assertIn(f"release  {RELEASES}/PPVPN-0.6.0-windows-x64-setup.exe", lines)
-        self.assertIn(f"release  {RELEASES}/release-meta-linux-x64-rpm.json", lines)
+        self.assertIn(f"release  {RELEASES}/release-meta-windows-x64.json", lines)
         self.assertIn(f"pointer  {POINTERS}/release-meta-macos-arm64.json", lines)
         self.assertEqual(self.calls("head-object"), [])
 
@@ -149,8 +147,8 @@ class UploadDownloads(unittest.TestCase):
         )
         self.assertEqual(self.objects(), expected)
         puts = self.calls("put-object")
-        self.assertTrue(all(key.startswith(RELEASES) for key in puts[:10]), puts)
-        self.assertTrue(all(key.startswith(POINTERS) for key in puts[10:]), puts)
+        self.assertTrue(all(key.startswith(RELEASES) for key in puts[:6]), puts)
+        self.assertTrue(all(key.startswith(POINTERS) for key in puts[6:]), puts)
         for platform, name in PLATFORMS.items():
             source = json.loads((self.release / f"release-meta-{platform}.json").read_text())
             pointer = json.loads((self.bucket / "objects" / POINTERS / f"release-meta-{platform}.json").read_text())
@@ -164,7 +162,7 @@ class UploadDownloads(unittest.TestCase):
         cache = self.bucket / "cache"
         self.assertEqual((cache / RELEASES / PLATFORMS["macos-x64"]).read_text(), "public, max-age=31536000, immutable")
         self.assertEqual((cache / POINTERS / "release-meta-macos-x64.json").read_text(), "no-cache, no-store, must-revalidate")
-        self.assertIn("uploaded 10 release objects", result.stdout)
+        self.assertIn("uploaded 6 release objects", result.stdout)
 
     def test_a_second_run_keeps_what_is_there(self):
         self.assertEqual(self.run_script().returncode, 0)
@@ -172,11 +170,11 @@ class UploadDownloads(unittest.TestCase):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls("put-object"), [f"{POINTERS}/release-meta-{p}.json" for p in PLATFORMS])
-        self.assertIn("uploaded 0 release objects to clients-bucket, kept 10 already there", result.stdout)
+        self.assertIn("uploaded 0 release objects to clients-bucket, kept 6 already there", result.stdout)
 
     def test_a_release_object_with_other_content_is_refused_before_anything_is_written(self):
         # Uploaded some other way (no sha256 metadata): the content itself is compared.
-        other = self.bucket / "objects" / RELEASES / PLATFORMS["linux-x64-rpm"]
+        other = self.bucket / "objects" / RELEASES / PLATFORMS["windows-x64"]
         other.parent.mkdir(parents=True)
         other.write_text("another build's package")
         result = self.run_script()
@@ -198,7 +196,7 @@ class UploadDownloads(unittest.TestCase):
 
         result = self.run_script("--check")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("release objects already there with the same content: 10", result.stdout)
+        self.assertIn("release objects already there with the same content: 6", result.stdout)
         self.assertIn(
             f"would move  {POINTERS}/release-meta-windows-x64.json  from 0.6.0 (build 0.6.0.117), "
             f"{RELEASES}/{PLATFORMS['windows-x64']} to 0.6.0 (build 0.6.0.117)",
@@ -229,13 +227,13 @@ class UploadDownloads(unittest.TestCase):
             "length": lambda: self.write_meta("macos-x64", length=1),
             "SHA-256": lambda: self.write_meta("windows-x64", sha256="0" * 64),
             "ed_signature is missing": lambda: self.write_meta("windows-x64", ed_signature=None),
-            "channel is dev": lambda: self.write_meta("linux-x64-deb", channel="dev"),
-            "version is 0.5.0": lambda: self.write_meta("linux-x64-rpm", version="0.5.0"),
+            "channel is dev": lambda: self.write_meta("macos-x64", channel="dev"),
+            "version is 0.5.0": lambda: self.write_meta("windows-x64", version="0.5.0"),
             "min_os is missing": lambda: self.write_meta("macos-arm64", min_os=""),
             "published_at": lambda: self.write_meta("macos-arm64", published_at="yesterday-ish"),
             "the release-meta is of macos-x64": lambda: self.write_meta("macos-arm64", platform="macos-x64"),
             "unexpected file name": lambda: self.write_meta("macos-arm64", file="../x.dmg"),
-            "release-meta-linux-x64-deb.json is missing": lambda: (self.release / "release-meta-linux-x64-deb.json").unlink(),
+            "release-meta-windows-x64.json is missing": lambda: (self.release / "release-meta-windows-x64.json").unlink(),
         }
         originals = {p.name: p.read_text() for p in self.release.glob("release-meta-*.json")}
         for message, change in cases.items():
@@ -267,7 +265,7 @@ class UploadDownloads(unittest.TestCase):
         plan = self.run_script("--plan")
         self.assertEqual(plan.returncode, 0, plan.stderr)
         self.assertIn(f"release  {RELEASES}/{names['macos-x64']}", plan.stdout.splitlines())
-        self.assertEqual(len(plan.stdout.splitlines()), 17)
+        self.assertEqual(len(plan.stdout.splitlines()), 11)
 
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -281,12 +279,11 @@ class UploadDownloads(unittest.TestCase):
                 "install_path": f"{RELEASES}/{name}",
             })
             self.assertEqual((self.bucket / "objects" / RELEASES / name).read_bytes(), (self.release / name).read_bytes())
-        for platform in ("windows-x64", "linux-x64-deb", "linux-x64-rpm"):
-            pointer = json.loads((self.bucket / "objects" / POINTERS / f"release-meta-{platform}.json").read_text())
-            self.assertFalse([key for key in pointer if key.startswith("install_")], platform)
+        pointer = json.loads((self.bucket / "objects" / POINTERS / "release-meta-windows-x64.json").read_text())
+        self.assertFalse([key for key in pointer if key.startswith("install_")], "windows-x64")
         puts = self.calls("put-object")
-        self.assertTrue(all(key.startswith(RELEASES) for key in puts[:12]), puts)
-        self.assertTrue(all(key.startswith(POINTERS) for key in puts[12:]), puts)
+        self.assertTrue(all(key.startswith(RELEASES) for key in puts[:8]), puts)
+        self.assertTrue(all(key.startswith(POINTERS) for key in puts[8:]), puts)
 
     def test_the_pointers_leave_out_the_packages_eddsa_signatures(self):
         names = self.add_packages(signed=True)
@@ -332,7 +329,6 @@ class UploadDownloads(unittest.TestCase):
             "windows-x64: install_* fields are for macOS only":
                 lambda: self.write_meta("windows-x64", install_file=names["macos-arm64"], install_length=package.stat().st_size,
                                         install_sha256=hashlib.sha256(package.read_bytes()).hexdigest()),
-            "linux-x64-deb: install_* fields are for macOS only": lambda: self.write_meta("linux-x64-deb", install_file="x.pkg"),
         }
         originals = {p.name: p.read_text() for p in self.release.glob("release-meta-*.json")}
         for message, change in cases.items():

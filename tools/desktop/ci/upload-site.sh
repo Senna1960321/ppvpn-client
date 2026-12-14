@@ -6,26 +6,24 @@
 #   upload-site.sh --plan <site dir>    print what would be uploaded, in order; touches nothing
 #   upload-site.sh --check <site dir>   with the bucket's keys, read only: the plan, the
 #                                       immutable files checked against the bucket as an upload
-#                                       would, and the files an upload would overwrite; writes
-#                                       nothing (the rehearsal runs it)
+#                                       would, the files an upload would overwrite, and the
+#                                       retired linux/ objects it would delete; writes nothing
+#                                       (the rehearsal runs it)
 #
 # The site is uploaded over what the bucket holds, while clients read it, so in an order in
 # which every file a client can fetch names only files that are already there:
 #
-#   1  immutable: linux/apt/pool/…, the apt indexes' by-hash copies, linux/rpm/…/repodata/
-#      except repomd.xml(.asc) (createrepo_c names them by their checksum), the versioned
-#      setup packages linux/setup/*.{deb,rpm}, the macOS and Windows installers the Sparkle
-#      feeds fetch, desktop/<channel>/<version>/<build>/<file>
-#   2  the key, the setup packages' signatures (made anew on every build: gpg signatures
-#      carry their time) and their stable aliases: linux/ppvpn.asc, linux/setup/*.asc,
-#      linux/ppvpn-archive-keyring.deb, linux/ppvpn-release.rpm (+ .asc)
-#   3  the apt package indexes: dists/<suite>/main/binary-amd64/Packages{,.gz,.xz}
-#   4  the signed indexes: dists/<suite>/{Release,Release.gpg,InRelease}, repomd.xml(.asc)
-#   5  the update checks: linux/<channel>/latest.json, desktop/<channel>/appcast-*.xml
-#   6  the channel pointers, desktop/channels/*.json, which the release workflow reads back
+#   1  immutable: the macOS and Windows installers the Sparkle feeds fetch,
+#      desktop/<channel>/<version>/<build>/<file>, and website Android APKs,
+#      android/<channel>/<version>/<build>/<file>
+#   5  the update feeds: desktop/<channel>/appcast-*.xml
+#   6  the channel pointers, desktop/channels/*.json and android/*/latest.json,
+#      which the release workflow and clients read
 #
-# Anything else is uploaded with tier 5. Nothing is deleted: an index a client fetched before
-# this upload names files that stay where they are (old packages, old by-hash indexes).
+# Anything else is uploaded with tier 5. Historical desktop/ and android/
+# objects already in the bucket stay where they are; any retired linux/
+# objects (legacy Linux repository indexes, packages and pointers) are
+# deleted after the upload completes.
 #
 # An immutable file is never replaced: one already in the bucket with other content (its
 # x-amz-meta-sha256, which this script sets, or else its content) is refused, before
@@ -55,26 +53,15 @@ MUTABLE_CACHE="no-cache"
 
 tier() {   # path relative to the site
   case "$1" in
-    linux/setup/*.asc) echo 2 ;;
-    linux/apt/pool/*|linux/apt/dists/*/by-hash/*|linux/setup/*) echo 1 ;;
-    linux/rpm/*/repodata/repomd.xml|linux/rpm/*/repodata/repomd.xml.asc) echo 4 ;;
-    linux/rpm/*/repodata/*) echo 1 ;;
-    desktop/*/[0-9]*.[0-9]*.[0-9]*/[0-9]*/*) echo 1 ;;
-    linux/ppvpn.asc|linux/ppvpn-archive-keyring.deb|linux/ppvpn-archive-keyring.deb.asc|\
-    linux/ppvpn-release.rpm|linux/ppvpn-release.rpm.asc) echo 2 ;;
-    linux/apt/dists/*/Packages|linux/apt/dists/*/Packages.gz|linux/apt/dists/*/Packages.xz) echo 3 ;;
-    linux/apt/dists/*/Release|linux/apt/dists/*/Release.gpg|linux/apt/dists/*/InRelease) echo 4 ;;
-    desktop/channels/*) echo 6 ;;
+    desktop/*/[0-9]*.[0-9]*.[0-9]*/[0-9]*/*|android/*/[0-9]*.[0-9]*.[0-9]*/[0-9]*/*) echo 1 ;;
+    desktop/channels/*|android/*/latest.json) echo 6 ;;
     *) echo 5 ;;
   esac
 }
 
 content_type() {
   case "$1" in
-    */InRelease|*/Release|*/Packages) echo "text/plain; charset=utf-8" ;;
-    *.deb) echo "application/vnd.debian.binary-package" ;;
-    *.rpm) echo "application/x-rpm" ;;
-    *.asc|*.gpg) echo "application/pgp-signature" ;;
+    *.apk) echo "application/vnd.android.package-archive" ;;
     *.json) echo "application/json" ;;
     *.xml) echo "application/xml" ;;
     *.gz) echo "application/gzip" ;;
@@ -88,7 +75,7 @@ content_type() {
 
 # tier <tab> path, in upload order.
 PLAN="$(mktemp)"
-trap 'rm -f "$PLAN" "$PLAN.objects"' EXIT
+trap 'rm -f "$PLAN" "$PLAN.objects" "$PLAN.skip" "$PLAN.object" "$PLAN.linux" "$PLAN.page" "$PLAN.keys"' EXIT
 (cd "$SITE" && find . -type f -print | sed 's#^\./##') | while IFS= read -r path; do
   [[ "$path" =~ ^[A-Za-z0-9._+~/-]+$ ]] || die "$path: unexpected characters in a path"
   printf '%s\t%s\n' "$(tier "$path")" "$path"
@@ -109,18 +96,44 @@ done <"$PLAN"
 : "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY (the secret PPVPN_PKG_R2_SECRET_ACCESS_KEY) is not set}"
 [[ "$R2_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || die "R2_ACCOUNT_ID is not a 32-digit hex account id"
 command -v aws >/dev/null 2>&1 || die "the AWS CLI is required"
+command -v jq >/dev/null 2>&1 || die "jq is required"
 s3api() { aws s3api --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" "$@"; }
 sha256() { sha256sum "$1" | cut -d' ' -f1; }
+
+list_linux() {
+  : >"$PLAN.linux"
+  local token=""
+  while :; do
+    local args=(list-objects-v2 --no-paginate --bucket "$R2_BUCKET" --prefix "linux/" --output json)
+    [[ -z "$token" ]] || args+=(--continuation-token "$token")
+    s3api "${args[@]}" >"$PLAN.page" || die "cannot list linux/ in bucket $R2_BUCKET"
+    jq -r '(.Contents // [])[] | .Key' "$PLAN.page" >"$PLAN.keys" \
+      || die "cannot parse linux/ listing from bucket $R2_BUCKET"
+    local key
+    while IFS= read -r key; do
+      [[ -n "$key" ]] || continue
+      [[ "$key" == linux/* ]] || die "refusing to delete non-linux key: $key"
+      printf '%s\n' "$key" >>"$PLAN.linux"
+    done <"$PLAN.keys"
+    local truncated
+    truncated="$(jq -r 'if .IsTruncated == true then "true" else "false" end' "$PLAN.page")" \
+      || die "cannot parse linux/ listing from bucket $R2_BUCKET"
+    [[ "$truncated" == "true" ]] || break
+    token="$(jq -r '.NextContinuationToken // empty' "$PLAN.page")"
+    [[ -n "$token" ]] || die "truncated listing of linux/ in bucket $R2_BUCKET has no NextContinuationToken"
+  done
+}
 
 # --- 1. the immutable files already in the bucket: the same, or refused -------------------
 # One listing of each prefix, rather than a request per file. A listing that fails (no
 # access) stops the run: nothing is uploaded blind.
-for prefix in linux/ desktop/; do
-  s3api list-objects-v2 --bucket "$R2_BUCKET" --prefix "$prefix" --query 'Contents[].Key' --output text \
-    | tr '\t' '\n' | grep -v '^None$' || true
+for prefix in desktop/ android/; do
+  listing=$(s3api list-objects-v2 --bucket "$R2_BUCKET" --prefix "$prefix" --query 'Contents[].Key' --output text) \
+    || die "cannot list $prefix in bucket $R2_BUCKET"
+  printf '%s\n' "$listing" | tr '\t' '\n' | grep -v '^None$' || true
 done >"$PLAN.objects"
 s3api head-bucket --bucket "$R2_BUCKET" >/dev/null || die "cannot read the bucket $R2_BUCKET"
-declare -A SKIP=()
+: >"$PLAN.skip"
 while IFS=$'\t' read -r t path; do
   [[ "$t" == 1 ]] || continue
   grep -qxF "$path" "$PLAN.objects" || continue
@@ -133,15 +146,17 @@ while IFS=$'\t' read -r t path; do
     rm -f "$PLAN.object"
   fi
   [[ "$have" == "$want" ]] || die "$path is in the bucket with other content (sha256 $have, not $want): an immutable file is never replaced"
-  SKIP["$path"]=1
+  printf '%s\n' "$path" >>"$PLAN.skip"
 done <"$PLAN"
 
 if [[ "$CHECK_ONLY" == 1 ]]; then
-  echo "bucket $R2_BUCKET: $(wc -l <"$PLAN.objects" | tr -d ' ') objects under linux/ and desktop/"
-  echo "immutable files already there with the same content: ${#SKIP[@]}"
+  list_linux
+  echo "bucket $R2_BUCKET: $(wc -l <"$PLAN.objects" | tr -d ' ') objects under desktop/ and android/"
+  echo "immutable files already there with the same content: $(wc -l <"$PLAN.skip" | tr -d ' ')"
   while IFS=$'\t' read -r t path; do
     [[ "$t" != 1 ]] && grep -qxF "$path" "$PLAN.objects" && echo "would overwrite  $path"
   done <"$PLAN" || true
+  echo "would delete $(wc -l <"$PLAN.linux" | tr -d ' ') retired linux/ objects"
   echo "check only: wrote nothing"
   exit 0
 fi
@@ -149,7 +164,7 @@ fi
 # --- 2. the upload, in order -----------------------------------------------------------------
 uploaded=0 kept=0
 while IFS=$'\t' read -r t path; do
-  if [[ -n "${SKIP[$path]:-}" ]]; then
+  if grep -qxF "$path" "$PLAN.skip"; then
     echo "keep    $path"
     kept=$((kept + 1))
     continue
@@ -162,4 +177,15 @@ while IFS=$'\t' read -r t path; do
   echo "upload  $path"
   uploaded=$((uploaded + 1))
 done <"$PLAN"
-echo "uploaded $uploaded files to $R2_BUCKET, kept $kept already there; deleted nothing"
+
+# --- 3. purge retired linux/ objects ---------------------------------------------------------
+list_linux
+deleted=0
+while IFS= read -r key; do
+  [[ -n "$key" ]] || continue
+  [[ "$key" == linux/* ]] || die "refusing to delete non-linux key: $key"
+  s3api delete-object --bucket "$R2_BUCKET" --key "$key" >/dev/null
+  echo "delete  $key"
+  deleted=$((deleted + 1))
+done <"$PLAN.linux"
+echo "uploaded $uploaded files to $R2_BUCKET, kept $kept already there, deleted $deleted retired linux/ objects"

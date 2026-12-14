@@ -51,7 +51,7 @@ pub struct EngineConfig {
     pub tun: Option<TunConfig>,             // 仅 Tun：local_dns_servers 覆盖（等同 --local-dns-servers）；Windows 上 wintun_dll 路径；移动端 fd（宿主打开的 TUN，第 11 节）
     pub log: LogConfig,                     // 级别（info/debug）和日志行的接收端，见第 10 节
     pub max_connections: Option<u32>,       // Sail 的并发会话上限（inbound.max_connections）；None 用 profile 的，0 不限（第 11 节）
-    pub socket_protect: Option<SocketProtect>, // 仅移动端的 Tun：出站 socket 的保护回调，不序列化（第 11 节）
+    pub socket_protect: Option<SocketProtect>, // 仅移动端：出站 socket 的保护回调，不序列化（第 11 节）
 }
 
 impl Engine {
@@ -150,7 +150,7 @@ pub fn validate(request: &ApplyRequest) -> Result<(), Error>; // 不需要实例
   - 同时，引擎在越过 `expires_at` 的那一刻进入 `Degraded{ProfileExpired}`。这由定时器触发，不必等到下一次重建才发现。这个原因只用于上报，不触发 `Fatal`，也不影响转发。apply 一份未过期的新 Profile 后清除。这是 Rust 版新增的行为，Go 0.5.21 只有日志。
   - 但之后任何需要重新构建配置的操作都会失败，报 `PROFILE_EXPIRED` 并发出 `ReloadFailed`，已生效的配置不变。这些操作包括：宿主的 apply、规则集刷新、网卡变化后的重新探测。
   - 什么时候换上新 Profile、过期后还能不能继续用，由宿主决定（第 9 节）。
-- **规则集**：apply 前会准备规则集，总共最多等 10 秒。只从 `allowed_rule_set_hosts` 列出的主机下载（宿主传拉取 Profile 的 API 主机）；为空时一个也不下载，只用本地已有的、sha256 相符的缓存，其余规则集报 `RULE_SET_HOST_NOT_PINNED`（和 Go 一致，默认拒绝）。不为空时，Profile 里的规则集 URL 必须都在这些主机上，否则 apply 被拒。下载失败的规则集按降级规则处理，不会让 apply 失败。之后的定时刷新和失败后的恢复都在引擎内部完成，每次状态变化发出 `RuleSetChanged`。宿主不需要（也没有）`reload`。
+- **规则集**：apply 前会准备规则集，总共最多等 10 秒。只从 `allowed_rule_set_hosts` 列出的主机下载（宿主传拉取 Profile 的 API 主机）；为空时一个也不下载，只用本地已有的、sha256 相符的缓存，其余规则集报 `RULE_SET_HOST_NOT_PINNED`（和 Go 一致，默认拒绝）。不为空时，Profile 里的规则集 URL 必须都在这些主机上，否则 apply 被拒。下载失败的规则集按降级规则处理，不会让 apply 失败。之后的定时刷新和失败后的恢复都在引擎内部完成，每次状态变化发出 `RuleSetChanged`。宿主不需要（也没有）`reload`。准备阶段下载的规则集是独立的不可变文件；只有配置成功激活后才更新重启缓存。翻译或切换失败时，旧配置及其规则集内容都不变。后台刷新后的重建被拒绝时，会按有上限的退避重试，直到成功激活；同一实例只保留一个正在重建或等待重建的任务。
 - **热切换**：运行中的 apply 原地换掉配置，不关监听，已有连接留在原处继续运行。Rust 版没有“旧内核排空”：Sail 在同一个实例里原地 reload，进行中的连接不迁移、也不需要等待，没有旧内核可排空，所以不发 `KernelDrained`，`status.draining_kernels` 恒为 0（与 Go 0.5.21 的差异：Go 换一个新内核，旧内核带着连接排空，最长 10 分钟）。Go 在切换时还会主动关掉三类连接，这一点和排空无关、Rust 照做：所用节点被新 Profile 删除的、经本地代理进来而其用户已不在新列表里的、新规则会拒绝的；`KernelSwitched` 的 `closed_connections` 是这样关掉的连接数，`kept_connections` 是留下的。三类都已实现：被删用户的连接由 Sail 在 reload 时关掉，计数时也算在内；新规则会拒绝的那一类由 Sail 的复查完成：每次 reload 后，Sail 按新路由把进行中的连接重新匹配一遍（不产生副作用），新规则拒绝或丢弃的就关掉，并报告它们的 id 和对应规则。UDP 会话按它的第一个目的地复查。同一个连接属于多类时只计一次。监听的变化大多也原地完成：新增的监听建起来，消失的移除，地址、端口或选项变了的就地替换；被移除或替换的那个监听断开它自己的连接，其他连接不受影响。这些仍算 `KernelSwitch`，`ApplyResult.listeners` 列出哪些监听被增、删、换。route 的网卡选项（`default_interface`、`auto_detect_interface`、`default_mark` 等）的变化也由 reload 接受，不需要重启，进行中的连接保留原来的套接字；新连接改用新值（`default_interface` 由我们的 netns CI 验证；`default_mark` 由 Sail 的 CI 覆盖：Linux 网络命名空间里以 root 运行，sail 41ea4db8；其余选项按 Sail 的说明，尚未验证）。选项指向一张不存在的网卡时，运行时拒绝这次 reload，运行中的配置不变，apply 返回 `CORE_OPERATION_FAILED`（retryable=false），并发出 `ReloadFailed`。只有 TUN 的变化、或者运行时自己表示必须重启时，才走 `FullRestart`（停止再启动，所有连接断开，`reasons` 说明原因，例如 `tun options changed`；这时 `listeners` 为空）。这是 Rust 版和 Go 0.5.21 的行为差异：Go 对任何监听变化都整体重启。重启和 `start` 一样会重新检查监听端口（被占就换，发 `LocalProxyEndpointChanged`），本地代理监听起不来时不带它启动（`Degraded{LocalProxyUnavailable}`）。重启期间状态保持 `Running`，不发 `CoreStopped`、`CoreStarted` 或 `StateChanged`；已有连接断开，监听短暂关闭，宿主从 apply 的结果 `switch = FullRestart { reasons }` 得知发生了重启。新配置启动失败时恢复原来的配置，apply 返回错误；原配置也起不来时实例停止（`CoreStopped`）。细节和 Go 版一致（`docs/core-api.md` 热更新一节，`docs/rust-parity.md` 第 1 组）。
 
 ### 4.2 start / stop
@@ -504,7 +504,7 @@ iOS 和 Android 上，引擎运行在系统要求的隧道进程里：Android �
 - **socket 保护（Android）**：用 `EngineConfig::with_socket_protect(SocketProtect::new(|fd| ...))` 设置，宿主在回调里调 `VpnService.protect(fd)`。
   - **覆盖范围**：引擎的每个出站 socket 连接前都先经过它：Sail 的出站（节点、直连、DNS 上游、规则集下载），以及入口探测的 TCP 和 ICMP。不保护的话，探测会进隧道，TUN 会自己应答 TCP 握手。
   - **失败与线程**：回调返回错误时，这次拨号或探测失败。回调在 Sail 或探测的线程上执行，里面不能再调用实例。
-  - **适用平台**：iOS 不需要，因为扩展自己的流量本来就不进隧道。只有移动端的 Tun 实例接受，其他情况 `new` 返回 `CORE_OPERATION_FAILED`（field=`socket_protect`）。
+  - **适用平台**：iOS 扩展自己的流量本来就不进隧道，但 App 内 Standard 实例的测速必须绑定物理接口，避免流量进入自身 VPN。移动端的 Tun 和 Standard 实例均接受，桌面平台 `new` 返回 `CORE_OPERATION_FAILED`（field=`socket_protect`）。
   - **不序列化**：它是 `#[serde(skip)]` 字段，由 FFI 层直接设置。
 - **网络状态**：宿主监听 `ConnectivityManager` 或 `NWPathMonitor`，在 `start` 之前和每次变化时调 `Engine::set_network_state(NetworkState)`；断网时传 `NetworkState::offline()`。
   - **格式**：`NetworkState` 的字段是 `interface`、`type`（wifi、cellular、ethernet、other）、`addresses`、`gateway`、`expensive`、`constrained`，序列化后就是 Sail 的网络状态 JSON。`interface` 为空表示断网。
@@ -515,6 +515,7 @@ iOS 和 Android 上，引擎运行在系统要求的隧道进程里：Android �
 - **内存**：
   - 移动端的实例用 Sail 的 mobile profile：单线程，小缓冲和小窗口，`inbound.max_connections` 为 512。`sail::embed` 默认是 desktop profile，所以由引擎按 `platform` 设置。
   - `EngineConfig::with_max_connections(n)` 替换 profile 的上限，0 表示不限。**iOS 网络扩展设 128**：系统在 50 MiB 时结束扩展进程，#388 在这组参数下测得各场景峰值 28.8 MiB。Android 用 profile 的 512。
+  - iOS 的 TUN 实例把 `udp.session_check_interval` 设为 `1s`：已应答的 DNS UDP 会话虽已标记过期，仍要等清理才释放并发名额；默认 `10s` 会让短时 DNS 请求占满 128 个名额。只加快过期回收，不改变会话上限或空闲超时。其他平台及 Standard 实例保持默认清理周期。
   - 没有内存告警接口，因为 Sail 没有收缩缓存的手段。内存上限靠 profile 加并发上限保证。
 - **休眠**：iOS 的 `sleep()` / `wake()` 照转 `Engine::sleep` / `Engine::wake`（第 4.7 节）。
 - **Profile**：经 `apply` 传入，只放在内存里（`docs/mobile.md`）。
@@ -601,7 +602,7 @@ iOS 和 Android 上，引擎运行在系统要求的隧道进程里：Android �
   - **退出时**：用户退出应用，`relaunch=false`（重新打开用户刚关掉的应用会让人意外）。应用先立刻隐藏窗口和托盘图标，再等回答；没有回答也照常退出。
   - **空闲时**：没有连接，也没有打开的窗口，只剩托盘图标。`relaunch=true`，应用收到 `accepted` 后退出。重新打开时不带参数，回到只有托盘图标的状态由应用自己处理。
   - **启动时**：本平台的包已经下好、核对过，服务也支持（`GetVersion` 有 `build`），就在启动连接核心之前发，`relaunch=true`，收到 `accepted` 后退出；启动时不下载。没有包、服务不支持、被拒绝或没有回答时照常启动。开机自启和服务自己那次重开也算启动，所以同一个构建最多在启动时尝试一次，之后交给另外两种时机。
-- **服务**：把安装包复制到只有它能写的目录，在副本上做全部核验，等发请求的应用进程退出后安装，按需要重新打开应用，再换上新版本自己的服务。它不访问网络，也不读更新源。
+- **服务**：把安装包复制到只有它能写的目录，在副本上做全部核验，等发请求的应用进程退出后安装应用并换上新版本自己的服务，完成后按需要重新打开应用。它不访问网络，也不读更新源。
 - **核验不依赖应用**：请求只能来自通过客户端身份核验的应用（`docs/security.md`），但服务不因此信任请求里的文件和版本：签名、长度和版本都在副本上自己核对。
 
 ### 16.2 请求
@@ -619,7 +620,7 @@ iOS 和 Android 上，引擎运行在系统要求的隧道进程里：Android �
 
 安装包和签名的来源：
 
-- **Windows**：appcast 和频道指针里现有的 `setup.exe` 及其 `ed_signature`、`length`，安装参数是 `/S`。
+- **Windows**：appcast 和频道指针里现有的 `setup.exe` 及其 `ed_signature`、`length`，服务调用的[安装程序](../apps/flutter/README.md#windows-installer)参数是 `/S /SERVICEUPDATE`（行为见 16.4）。
 - **macOS**：Sparkle 现在用的 DMG 不变（手动"检查更新…"和回退还用它）。静默更新用 `.pkg`。发布已经给 pkg 签 Developer ID Installer、公证并装订公证票据（`package-app.sh`），这里另需：给 pkg 也做 EdDSA 签名，频道指针 `desktop/channels/stable.json` 的 macOS 平台项另加 `install_file`、`install_url`、`install_length`、`install_ed_signature`（发布元数据里已有 `install_file`、`install_length`）。这项发布改动和服务一起做，在服务之前合入。
 
 ### 16.3 服务的处理
@@ -644,18 +645,21 @@ iOS 和 Android 上，引擎运行在系统要求的隧道进程里：Android �
 
 **回答之前连接断了**（应用退出、崩溃或不再等待）：丢弃这次请求，删掉副本，不安装，也不记结果。所以对应用来说，没有收到 `accepted` 就等于没装。
 
+**更新期间的新连接**：核验、等待应用退出和安装期间，新的 `Connect` 返回 `UPDATE_IN_PROGRESS`，不启动核心。更新检查与 `Connect` 按 `ACTIVE` → 暂存根目录的 `lock` → 兼容旧版的 `current/lock` → `CORE` 的顺序取锁，`Connect` 持有更新锁直到核心启动调用结束。独立安装进程从认领任务到安装、服务替换及重新打开应用结束都持有同一个磁盘锁；服务被替换后也不能绕过它。暂存根目录不存在时没有更新，否则锁的打开或取得出错都拒绝连接。根目录的磁盘锁不随 `current/` 清理而删除。兼容旧版安装进程时，在根目录锁之后取得并持有 `current/lock`，旧进程仍持锁则保留其任务与进度。新任务使用 `current/job-v2.json`；清理时同时作废旧版 `current/job.json`，使延迟启动的旧进程即使持有已删除锁文件的句柄，也不能误装后续任务。
+
 ### 16.4 安装
 
 - **独立进程**：安装由服务另起的进程执行，不在服务的 launchd 作业或 Windows 服务进程里，所以服务在安装中被停止、替换都不影响它。
 - **等应用退出**：等的是这条连接的对端进程，不用 payload 里的任何值：macOS 从连接的 audit token 取，Windows 用 `GetNamedPipeClientProcessId` 再打开一个进程句柄。等待挂在这个 audit token 或句柄上，在回答之前、连接还在时打开，所以 PID 被复用也不会认错；打不开就以 `UPDATE_INSTALL_FAILED` 回答，不接受。最多等 60 秒，还没退出就记为失败（`UPDATE_CLIENT_STILL_RUNNING`），不装。退出后再查一次没有运行中的核心，有则记为 `UPDATE_BUSY`。
 - **安装**：
-  - macOS：`installer -pkg <副本> -target /`。pkg 的 postinstall 照旧把应用包交给控制台用户。成功后按 `docs/security.md` 的规则核对新应用包里的 `ppvpn-service-install`，再运行它换上新版本的服务（它会停掉旧服务，所以也在独立进程里）。
-  - Windows：`<副本> /S`。安装程序自己停止、替换并重启服务。它以 SYSTEM 运行，不会自己重新打开应用。
+  - macOS：先用 `pkgutil --expand-full` 把已核验的副本展开到私有暂存目录 `current/payload`，从其中的 `Payload/PPVPN.app/Contents/MacOS` 把 `ppvpn-service-install` 和 `ppvpn-service` 复制到 `current/new`。helper 及其到 payload 根目录之间的目录都不能是符号链接；两个副本都按 `docs/security.md` 的规则核对 Developer ID、各自标识和 hardened runtime。通过后才执行 `installer -pkg <副本> -target /`，再运行 `current/new/ppvpn-service-install` 换上新服务。pkg 的 postinstall 照旧把应用包交给控制台用户，安装进程始终使用先前准备好的私有 helper 副本。
+  - Windows：`<副本> /S /SERVICEUPDATE`。安装程序先用 `tasklist` 检查是否还有 `ppvpn.exe`（包括其他会话）；有则以退出码 2 拒绝，枚举失败也拒绝，这时还没有停代理或服务。通过后才停止、替换并重启服务。这个模式不发应用退出事件、不终止其他应用实例，也不由安装程序重新打开应用或推送代理；重新打开由独立安装进程按下一条处理。
   - 安装上限 10 分钟，超时结束安装进程，记为失败。
 - **重新打开**：只在 `relaunch=true` 时，在应用原来所属的用户会话里打开应用，没有额外参数：macOS 用该用户的 `launchctl asuser`，Windows 用该会话的用户令牌（`WTSQueryUserToken`），以普通完整性级别运行。安装成功打开新版本，失败打开旧版本，让用户回到原来的状态。`relaunch=false` 时成功和失败都不打开。推送代理按应用启动时的规则恢复。
 - **睡眠和注销**：
   - 机器睡眠时，等待和安装的计时都暂停，唤醒后继续。
   - 用户注销时应用随之退出，安装照常进行。原来的会话已经不在时跳过重新打开，结果仍按安装本身记录。
+- **崩溃竞争**：服务清理和独立安装进程认领任务使用同一个磁盘锁。服务先取得锁时，在允许连接前使旧任务作废；安装进程先取得锁时，服务不清理任务、不允许连接。每次任务有独立标识，服务启动安装进程时传入；安装进程取得锁后还须匹配任务标识和安装阶段，延迟启动的旧进程不能认领复用目录中的新任务。
 - **清理**：结束后删掉暂存的副本。安装进程中途消失（例如机器在安装中重启）时，服务下次启动或回答 `GetVersion` 时记为 `UPDATE_INSTALL_FAILED:interrupted` 并清理；还在等应用退出时服务被停掉，这次请求作废，不记结果。
 
 ### 16.5 结果
@@ -663,7 +667,7 @@ iOS 和 Android 上，引擎运行在系统要求的隧道进程里：Android �
 - `GetVersion` 的应答加三个字段（老版本的服务没有，应用当作"不支持静默更新"）：
   - `build`：服务自己的构建号。
   - `update`：正在进行的安装，没有时为 null：`{ "version", "build", "phase": "waiting" | "installing" }`。`waiting` 是在等应用退出，`installing` 是安装程序在运行。安装最长 10 分钟，这期间用户可能手动打开旧版本的应用；应用看到这个字段就显示"正在安装更新"，不连接，然后退出。
-  - `last_update`：最近一次结果，没有时为 null：`{ "version", "build", "outcome": "installed" | "failed", "error", "finished_at_ms" }`。它只记录给出 `accepted` 之后的结果，写在暂存目录里，服务重启后仍在。`error` 是 16.4 的错误码，或 `UPDATE_INSTALL_FAILED`（附安装程序的退出码）。
+  - `last_update`：最近一次结果，没有时为 null：`{ "version", "build", "outcome": "installed" | "failed", "error", "finished_at_ms" }`。它只记录给出 `accepted` 之后的结果，写在暂存目录里，服务重启后仍在。`error` 是 16.4 的错误码，或 `UPDATE_INSTALL_FAILED`（附包展开、helper 核验或安装程序的失败原因，包括退出码）。
 - **应用怎么用**：
   - 按 `finished_at_ms` 去重，同一个结果只处理一次。
   - `outcome` 是 `installed`，并且 `build` 等于应用自己的构建号：显示一次"已更新到 PPVPN {v}"。

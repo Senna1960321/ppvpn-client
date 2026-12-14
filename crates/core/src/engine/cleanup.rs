@@ -53,6 +53,14 @@ pub(super) fn run_dir(config: &EngineConfig) -> sail::embed::RunDir {
 /// remove does not keep this instance from working, and the guard puts
 /// back what this instance needs.
 pub(super) fn sweep(config: &EngineConfig) -> Result<(), Error> {
+    if config.role == Role::Tun && config.platform == Platform::Linux {
+        let interface = translate::interface_name(config.platform);
+        // Reap an unattached persistent TUN before sail sweeps its ledger,
+        // because sail leaves a ledger waiting while its TUN device exists.
+        if let Err(e) = tunrules::reap_unattached_tun(interface) {
+            tracing::warn!(error = %e, "persistent tun leftover could not be removed");
+        }
+    }
     if config.role == Role::Tun {
         for undone in sail::embed::sweep(&run_dir(config)) {
             tracing::info!(undone = %undone, "leftover of a killed instance removed");
@@ -65,6 +73,18 @@ pub(super) fn sweep(config: &EngineConfig) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Teardown steps after the runtime stops on a Linux desktop TUN instance:
+/// reaps an unattached persistent TUN and clears the scope's routing tables.
+pub(super) fn tun_teardown_steps(config: &EngineConfig) -> Vec<Step> {
+    if config.role != Role::Tun || config.platform != Platform::Linux {
+        return Vec::new();
+    }
+    let scope = tunrules::Scope::desktop(translate::interface_name(config.platform));
+    vec![Step::new(LeftoverKind::Route, "tun-routing", move || {
+        tunrules::teardown_after_stop(&scope).map_err(|e| e.to_string())
+    })]
 }
 
 /// One synchronous piece of the teardown: restore the routing rules, remove

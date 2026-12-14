@@ -18,6 +18,8 @@ path = "uniffi-bindgen.rs"
 # Compiles the Linux enhanced-mode end-to-end test (src/e2e_linux.rs; CI job
 # linux). Test-only: no code outside #[cfg(test)].
 linux-e2e = []
+# Controlled automatic route selection policy; default-off and refused by release builds.
+controlled-auto = ["ppvpn-account/controlled-auto"]
 
 [build-dependencies]
 sha2 = "0.10"
@@ -52,7 +54,15 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     # PeekNamedPipe: the service watch polls its pipe instead of blocking.
     "Win32_System_Pipes",
+    # Cancel outstanding request writes before dropping a timed-out pipe.
+    "Win32_System_IO",
+    "Win32_System_Threading",
 ] }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+libc = "0.2"
