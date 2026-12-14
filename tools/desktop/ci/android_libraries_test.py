@@ -87,6 +87,32 @@ done""")
         for abi in ABIS:
             self.assertEqual((self.jni / abi / RUNTIME).read_text(), "both")
 
+    def test_rebuild_drops_obsolete_jni_libraries_left_by_the_old_wildcard_copy(self):
+        self.build("first", "", "")
+        self.env["PPVPN_TUNNEL_ANDROID"] = str(self.host)
+        for abi in ABIS:
+            extra = self.host / abi / "libretired.so"
+            extra.write_text("previous host")
+            # Older ci-build.sh copied every *.so from the prebuilt host.
+            shutil.copy2(extra, self.jni / abi)
+            (self.jni / abi / "keep.txt").write_text("non-library")
+        self.build("second", RUNTIME, "")
+        for abi in ABIS:
+            self.assertEqual({p.name for p in (self.jni / abi).glob("*.so")},
+                             {"libppvpn_flutter.so", "libppvpn_tunnel.so", RUNTIME})
+            self.assertEqual((self.host / abi / "libretired.so").read_text(), "previous host")
+            self.assertEqual((self.jni / abi / "keep.txt").read_text(), "non-library")
+
+    def test_prebuilt_input_cannot_be_the_staging_directory(self):
+        self.build("first", "", "original")
+        self.env["PPVPN_TUNNEL_ANDROID"] = str(self.jni)
+        result = subprocess.run(["bash", "-euc", self.stage], cwd=self.app, env=self.env,
+                                text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("prebuilt host and generated jniLibs must be separate", result.stderr)
+        for abi in ABIS:
+            self.assertEqual((self.jni / abi / "libppvpn_tunnel.so").read_text(), "original")
+
     def test_prebuilt_host_does_not_overwrite_the_bridge_or_its_runtime(self):
         self.build("first", "", "")
         self.env["PPVPN_TUNNEL_ANDROID"] = str(self.host)
