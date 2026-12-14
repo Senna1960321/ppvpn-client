@@ -28,6 +28,7 @@ published as a workflow artifact of a public repository.
 """
 
 import argparse
+from decimal import Decimal
 import json
 import os
 import re
@@ -90,9 +91,13 @@ def crosses(now, old, limit, how):
     if how == "abs":
         delta = now - old
         return delta > limit, f"{delta:+.6g}"
-    growth = now / old - 1
-    over = growth < -limit if how == "down" else growth > limit
-    return over, f"{growth:+.1%}"
+    # Compare the recorded decimal values before rounding for display.
+    # For example, 95 / 100 - 1 in binary floats falls just below -5%.
+    previous = Decimal(str(old))
+    current = Decimal(str(now))
+    change = previous * Decimal(str(limit))
+    over = current < previous - change if how == "down" else current > previous + change
+    return over, change_of(now, old)
 
 
 def collect(args):
@@ -232,6 +237,11 @@ def compare(args):
         for which, base in against:
             old = base["metrics"].get(metric)
             how = limits[4] if limits else "up"
+            limit = limits and (limits[0] if which == "main" else limits[1])
+            # A no-increase limit still applies at zero idle CPU. Show
+            # the absolute change there since the ratio is undefined.
+            if old is not None and old["median"] == 0 and limit == 0:
+                how = "abs"
             if old is None or (how != "abs" and not old["median"]):
                 cells.append("—")
                 continue
@@ -246,7 +256,6 @@ def compare(args):
             if metric.endswith("_mbit") and (capped(base) or (capped(new) and now["median"] < old["median"])):
                 cells.append(f"{change_of(now['median'], old['median'])} (load-limited, not judged)")
                 continue
-            limit = limits and (limits[0] if which == "main" else limits[1])
             over, change = crosses(now["median"], old["median"], limit if limit is not None else 0, how)
             over = over and limit is not None
             if over:
