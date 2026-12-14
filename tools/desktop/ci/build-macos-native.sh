@@ -217,6 +217,9 @@ for arch in $MACOS_ARCHS; do
   fi
   [[ "$feed" == "$expected" ]] || { echo "feed URL mismatch ($arch): $feed" >&2; exit 4; }
 
-  cp "dist/macos/"*"-$platform.zip" "dist/macos/"*"-$platform.pkg" "dist/macos/release-meta-$platform.json" "$staging_dir/"
+  # dist/macos can still contain installers from a previous build.
+  version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")"
+  base="dist/macos/PPVPN-$version-$platform"
+  cp "$base.zip" "$base.pkg" "dist/macos/release-meta-$platform.json" "$staging_dir/"
 done
 ls -l "$staging_dir"
