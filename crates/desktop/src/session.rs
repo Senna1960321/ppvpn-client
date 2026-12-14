@@ -1488,7 +1488,7 @@ mod acceptance_tests;
 #[cfg(test)]
 mod tests {
     use super::load_selection;
-    use crate::auth::test_support::{serve, serve_with, token_set, MemoryPlatform};
+    use crate::auth::test_support::{jwt, serve, serve_with, token_set, MemoryPlatform};
     use crate::{
         AuthState, Client, ClientConfig, ClientError, ClientListener, ClientSnapshot, ErrorCode,
         PlatformError, PlatformHooks, ProbeResult, ProfileStatus, TrafficSample,
@@ -2377,8 +2377,10 @@ mod tests {
         responses.extend([
             (
                 "200 OK",
-                r#"{"id":"t2","name":"Work","is_personal":false,"token":"switched_access_token"}"#
-                    .into(),
+                format!(
+                    r#"{{"id":"t2","name":"Work","is_personal":false,"token":"{}"}}"#,
+                    jwt(r#"{"aud":["ppvpn"]}"#)
+                ),
             ),
             (
                 "503 Service Unavailable",
