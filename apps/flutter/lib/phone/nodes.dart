@@ -137,6 +137,7 @@ class _PhoneNodesState extends State<PhoneNodes> {
             if ((_region == null || node.exitRegion == _region) &&
                 (query.isEmpty ||
                     nodeTitle(node).toLowerCase().contains(query) ||
+                    nodeDisplayName(node).toLowerCase().contains(query) ||
                     (nodeEntryLabel(node) ?? '').toLowerCase().contains(
                       query,
                     ) ||
