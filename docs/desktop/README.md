@@ -1,6 +1,6 @@
 # PPVPN Desktop
 
-PPVPN 的桌面客户端：三个平台都是 Flutter 版（`apps/flutter`），macOS 的推送代理是 Swift 写的，
+PPVPN 的桌面客户端：macOS 与 Windows 桌面图形客户端均为 Flutter 版（`apps/flutter`；Linux 桌面图形客户端安装包与软件源已下线，Linux 平台收敛为命令行 `ppvpn-cli`，见 #677），macOS 的推送代理是 Swift 写的，
 共用 Rust 客户端核心 `crates/desktop`（crate `ppvpn-desktop`，UniFFI 绑定）和特权服务 `crates/service`。
 网络引擎是 Rust `ppvpn-core`（仓库根的 `crates/core`），都在进程内运行：标准模式在
 应用进程里，增强模式（TUN）在特权服务进程里。
@@ -17,13 +17,21 @@ PPVPN 的桌面客户端：三个平台都是 Flutter 版（`apps/flutter`），
 ## 安装
 
 - **Windows**：运行 `PPVPN-<版本>-windows-x64-setup.exe`。
-- **Linux**：从 PPVPN 的 apt、dnf 仓库安装，之后的更新也从那里来，命令见 [apps/flutter/packaging/linux/README.md](../../apps/flutter/packaging/linux/README.md)。
 - **macOS**：打开 `PPVPN-<版本>-macos-<架构>.pkg`（Apple 芯片用 `macos-arm64`，Intel 用 `macos-x64`），安装器将应用放入「应用程序」。需要 macOS 13 或更新的系统。
+- **Linux（命令行 `ppvpn-cli`）**：从 [GitHub Releases](https://github.com/peakpassvpn/ppvpn-client/releases) 下载对应架构的 `ppvpn-cli-<版本>-linux-{x86_64,aarch64}.tar.gz` 并按 `SHA256SUMS` 校验后解压出 `ppvpn` 二进制使用。
 
 macOS 正式发布的应用和 PKG 使用 Apple Developer ID 签名并经过公证。ZIP 是 Sparkle 的更新包，
 包含已装订公证票据的应用；首次安装使用 PKG。旧版本的 DMG 仍保留在原来的下载地址。
 应用内更新会校验 EdDSA 签名。请从官网或本仓库的
 [Releases](https://github.com/peakpassvpn/ppvpn-client/releases) 下载，并可用 Release 的 `SHA256SUMS` 核对文件。
+
+## 登录前的网络诊断与恢复（#521）
+
+桌面和手机登录页都可打开「网络诊断」；已登录时，入口在桌面「设置 › 高级」和手机「我 › 支持」。打开说明不会发出探测，按「诊断并尝试恢复」后才对照系统 DNS、阿里 DNS 和 DNSPod，并检查返回地址的 TCP、TLS 连通性。
+
+备用 API 解析默认关闭。只有诊断全过程 VPN 未连接，并且系统解析没有可用地址（或其所有地址均未通过检查），同时另一个 DoH 地址通过原 API 主机的 TLS 证书校验时，才为本次客户端会话启用。启用时诊断报告会注明，日志 JSON 的 `api_dns_recovery` 记录结果；再次诊断不满足条件会关闭，重启客户端也会清除。
+
+启用后，每次需要解析 API 主机时并行查询系统 DNS 和两家 DoH，使用最先通过 TLS 校验的地址。恢复仅作用于 API 主机，不保存 IP、不修改系统 DNS，HTTP URL、Host、SNI 和原有证书校验保持不变，也不重放 HTTP 请求。连接失败后的自动诊断仍只用系统 DNS，不启用此恢复。
 
 ## 日志位置（测试排障）
 
@@ -36,6 +44,12 @@ macOS 正式发布的应用和 PKG 使用 Apple Developer ID 签名并经过公�
 | Windows | `%ProgramData%\PPVPN\logs\`：`ppvpn-service.log`、`ppvpn-core.log` | `%LOCALAPPDATA%\PPVPN\logs\` |
 
 服务日志按 info 级别记录每次增强模式连接各阶段耗时（创建引擎、apply-profile、start、停止），应用日志记录客户端侧各步骤耗时（服务检查、冲突预检、Connect、健康检查的各步），慢连接可据此定位。
+
+macOS、Linux 的单次服务 IPC 请求共用一个总期限，覆盖连接 socket、写请求和读完整响应（请求预算加 1 秒调度余量）。持续收到少量数据不会延长期限；超时或调用方取消会关闭 socket。长连接 `Watch` 使用独立的保活与取消流程。
+
+增强模式启动失败时，界面显示本地化说明；能识别的驱动、权限、资源占用及启动后健康检查错误各有对应提示。点「复制诊断信息」可取得应用版本、平台、增强模式标识、错误码，以及可识别的原因码和启动阶段，手动附到工单。复制内容不包含原始服务错误详情、路径、域名或凭据，也不会自动上传。
+
+服务启动错误保留原来的前置错误码，并附上 `[start_stage=...]`：`create` 是创建引擎，`version` 是读取版本能力，`profile` 是校验和应用配置，`start` 是启动 TUN 与路由。阶段只缩小排查范围，不能单凭 `start` 判断是驱动、路由还是 DNS 故障；仍需结合原因码与本机日志定位。
 
 ## 结构
 

@@ -37,6 +37,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ppvpn_client::silent_update::{
     failure_kind, FailureKind, InstallAnswer, Latest, ServiceUpdates, SilentUpdater, UpdatePackage,
+    UpdateResult,
 };
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +54,9 @@ const MAX_RETRIES: u32 = 20;
 const HIDDEN_FOR: Duration = Duration::from_secs(15 * 60);
 /// A channel unread this long goes back to the prompt.
 const LATER_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// The whole install at launch, from the service's version to its answer:
+/// a launch at login has no tray icon meanwhile.
+const LAUNCH_FOR: Duration = Duration::from_secs(60);
 /// The app's own code for a download that failed its checks or stalled.
 const DOWNLOAD_FAILED: &str = "UPDATE_DOWNLOAD_FAILED";
 
@@ -62,6 +66,15 @@ struct Saved {
     auto_update: Option<bool>,
     #[serde(default)]
     seen_finished_at_ms: u64,
+    /// A successful build is announced once, even if the service replays it
+    /// with a different completion timestamp.
+    #[serde(default)]
+    notified_build: u64,
+    /// Notification provenance only; does not change the user's background preference.
+    #[serde(default)]
+    update_relaunch_at_ms: u64,
+    #[serde(default)]
+    update_relaunch_from_build: u64,
     #[serde(default)]
     failures: BTreeMap<u64, u32>,
     #[serde(default)]
@@ -123,7 +136,11 @@ fn read() -> Loaded {
     let Ok(path) = path() else {
         return Loaded::Unreadable;
     };
-    match std::fs::read(&path) {
+    read_at(&path)
+}
+
+fn read_at(path: &std::path::Path) -> Loaded {
+    match std::fs::read(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Loaded::Missing,
         Err(_) => Loaded::Unreadable,
         Ok(bytes) => match serde_json::from_slice(&bytes) {
@@ -149,15 +166,19 @@ fn load() -> Saved {
 
 /// A file whole: a temporary file, then a rename. False when not saved.
 fn store(saved: &Saved) -> bool {
+    let Ok(path) = path() else { return false };
+    store_at(&path, saved)
+}
+
+fn store_at(path: &std::path::Path, saved: &Saved) -> bool {
     let result = (|| {
-        let path = path()?;
         if let Some(directory) = path.parent() {
             std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
         }
         let staging = path.with_extension("json.new");
         let bytes = serde_json::to_vec_pretty(saved).map_err(|error| error.to_string())?;
         std::fs::write(&staging, bytes).map_err(|error| error.to_string())?;
-        std::fs::rename(&staging, &path).map_err(|error| error.to_string())
+        std::fs::rename(&staging, path).map_err(|error| error.to_string())
     })();
     if let Err(error) = &result {
         tracing::warn!(%error, "silent update: state not saved");
@@ -262,6 +283,44 @@ pub(crate) fn start_hidden() -> bool {
     at > 0 && now_ms().saturating_sub(at) < HIDDEN_FOR.as_millis() as u64
 }
 
+/// The existing WinSparkle installer will reopen the app. Record its origin
+/// so only that automatic launch delays its first show during another app's
+/// fullscreen session; ordinary user launches retain their behavior.
+#[cfg(windows)]
+pub(crate) fn mark_update_relaunch() {
+    if !update(|saved| {
+        saved.update_relaunch_at_ms = now_ms();
+        saved.update_relaunch_from_build = build();
+    }) {
+        tracing::warn!(
+            "update relaunch provenance could not be saved; next-launch attribution unavailable"
+        );
+    }
+}
+
+pub(crate) fn take_update_relaunch() -> bool {
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut saved = load();
+    let at = saved.update_relaunch_at_ms;
+    if at == 0 {
+        return false;
+    }
+    let fresh = now_ms().saturating_sub(at) < HIDDEN_FOR.as_millis() as u64;
+    let pending = fresh && build() > saved.update_relaunch_from_build;
+    // An unsuccessful installer may reopen the old build. Do not classify
+    // a user's subsequent same-build launch as an automatic updated launch.
+    if pending || !fresh {
+        saved.update_relaunch_at_ms = 0;
+        saved.update_relaunch_from_build = 0;
+        if !store(&saved) {
+            tracing::warn!(
+                "update relaunch provenance could not be cleared; fresh mark may be observed again"
+            );
+        }
+    }
+    pending
+}
+
 /// See [`crate::api::mark_user_quit`].
 pub(crate) fn mark_user_quit() {
     update(|saved| saved.user_quit_at_ms = now_ms());
@@ -334,33 +393,58 @@ pub(crate) async fn state() -> UiSilentUpdate {
     else {
         return none;
     };
-    let mut updated_to = None;
-    // An unreadable file has lost which result was handled: the last one
-    // is taken as handled, not counted or shown again.
-    let unreadable = matches!(read(), Loaded::Unreadable);
-    if let Some(last) = last_update.filter(|last| last.finished_at_ms > load().seen_finished_at_ms)
-    {
-        update(|saved| {
-            saved.seen_finished_at_ms = last.finished_at_ms;
-            if unreadable {
-                return;
-            }
-            if last.outcome == "installed" {
-                if last.build == build() {
-                    updated_to = Some(last.version.clone());
-                }
-            } else {
-                let code = last.error.as_deref().unwrap_or("UPDATE_INSTALL_FAILED");
-                tracing::warn!(build = last.build, code, "silent update failed");
-                saved.fail(last.build, code);
-            }
-        });
-    }
+    let updated_to = last_update.and_then(|last| {
+        let path = path().ok()?;
+        consume_completed_at(&path, &last, build())
+    });
     UiSilentUpdate {
         available: true,
         installing: progress.is_some(),
         updated_to,
     }
+}
+
+/// Compare, acknowledge and persist under the same lock. Previously the seen
+/// comparison happened before `update` acquired it, so overlapping service
+/// reads could both announce the same result. Never announce a result whose
+/// acknowledgement could not be saved: a restart must not replay that notice.
+fn consume_completed_at(
+    path: &std::path::Path,
+    last: &UpdateResult,
+    current_build: u64,
+) -> Option<String> {
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (mut saved, unreadable) = match read_at(path) {
+        Loaded::Read(saved) => (*saved, false),
+        Loaded::Missing => (Saved::default(), false),
+        Loaded::Unreadable => (
+            Saved {
+                auto_update: Some(true),
+                ..Saved::default()
+            },
+            true,
+        ),
+    };
+    if last.finished_at_ms <= saved.seen_finished_at_ms {
+        return None;
+    }
+    saved.seen_finished_at_ms = last.finished_at_ms;
+    let announce = !unreadable
+        && last.outcome == "installed"
+        && current_build > 0
+        && last.build == current_build
+        && saved.notified_build != current_build;
+    if last.outcome == "installed" {
+        // Consume the build even with unreadable old state; do not resurrect
+        // its previous successful notice on the next poll.
+        if last.build == current_build {
+            saved.notified_build = current_build;
+        }
+    } else if !unreadable {
+        count_failure(&mut saved, last);
+    }
+    let persisted = store_at(path, &saved);
+    (announce && persisted).then(|| last.version.clone())
 }
 
 /// See [`crate::api::silent_update_prepare`].
@@ -446,22 +530,65 @@ pub(crate) fn launch_install_pending() -> bool {
     updater().is_some() && launch_package(&saved, build()).is_some()
 }
 
-/// See [`crate::api::silent_update_install_at_launch`].
+/// The service's last result, failed: counted for its build.
+fn count_failure(saved: &mut Saved, last: &UpdateResult) {
+    let code = last.error.as_deref().unwrap_or("UPDATE_INSTALL_FAILED");
+    tracing::warn!(build = last.build, code, "silent update failed");
+    saved.fail(last.build, code);
+}
+
+/// See [`crate::api::silent_update_install_at_launch`]: at most
+/// [`LAUNCH_FOR`], after which the launch carries on as with no answer.
 pub(crate) async fn install_at_launch(hidden: bool) -> bool {
+    match tokio::time::timeout(LAUNCH_FOR, launch(hidden)).await {
+        Ok(accepted) => accepted,
+        Err(_) => {
+            tracing::info!("silent update at launch: no answer in time");
+            *READY.lock().unwrap() = None;
+            if hidden {
+                clear_start_hidden();
+            }
+            false
+        }
+    }
+}
+
+async fn launch(hidden: bool) -> bool {
     let Some(updater) = updater() else {
         return false;
     };
     let Loaded::Read(saved) = read() else {
         return false;
     };
+    if launch_package(&saved, build()).is_none() {
+        return false;
+    }
+    // An install already under way is installingNow's to show.
+    let last_update = match updater.service_updates().await {
+        ServiceUpdates::Supported {
+            update: None,
+            last_update,
+            ..
+        } => last_update,
+        _ => return false,
+    };
+    // A failure not handled yet (an idle install's, the service then
+    // opening this app again) counts first: it may give the build up. A
+    // success is left to state(), for its notice.
+    if let Some(last) = last_update.filter(|last| {
+        last.outcome != "installed" && last.finished_at_ms > saved.seen_finished_at_ms
+    }) {
+        update(|saved| {
+            saved.seen_finished_at_ms = last.finished_at_ms;
+            count_failure(saved, &last);
+        });
+    }
+    let Loaded::Read(saved) = read() else {
+        return false;
+    };
     let Some(package) = launch_package(&saved, build()) else {
         return false;
     };
-    // An install already under way is installingNow's to show.
-    match updater.service_updates().await {
-        ServiceUpdates::Supported { update: None, .. } => {}
-        _ => return false,
-    }
     let Some(path) = updater.downloaded(&package).await else {
         tracing::info!(build = package.build, "silent update: saved package gone");
         update(|saved| saved.ready = None);
@@ -609,6 +736,9 @@ mod tests {
         let mut saved = Saved {
             auto_update: Some(false),
             seen_finished_at_ms: 7,
+            notified_build: 412,
+            update_relaunch_at_ms: 0,
+            update_relaunch_from_build: 0,
             start_hidden_at_ms: 9,
             ready: Some(package(420)),
             launch_tried: 419,
@@ -618,5 +748,166 @@ mod tests {
         saved.fail(420, "UPDATE_BUSY");
         let text = serde_json::to_string(&saved).unwrap();
         assert_eq!(serde_json::from_str::<Saved>(&text).unwrap(), saved);
+    }
+    fn completion(build: u64, finished_at_ms: u64) -> UpdateResult {
+        UpdateResult {
+            version: "0.7.5".into(),
+            build,
+            outcome: "installed".into(),
+            error: None,
+            finished_at_ms,
+        }
+    }
+
+    fn temporary_state() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "ppvpn-update-result-{}-{}-{}.json",
+            std::process::id(),
+            now_ms(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn completion_is_durable_once_across_polls_reopen_and_replayed_timestamp() {
+        let path = temporary_state();
+        assert_eq!(
+            consume_completed_at(&path, &completion(420, 100), 420),
+            Some("0.7.5".into())
+        );
+        // Every call reopens the actual file, as a new process would.
+        assert_eq!(
+            consume_completed_at(&path, &completion(420, 100), 420),
+            None
+        );
+        assert_eq!(
+            consume_completed_at(&path, &completion(420, 101), 420),
+            None
+        );
+        assert_eq!(
+            consume_completed_at(&path, &completion(419, 102), 420),
+            None
+        );
+        assert_eq!(consume_completed_at(&path, &completion(420, 99), 420), None);
+        assert_eq!(
+            consume_completed_at(&path, &completion(421, 103), 421),
+            Some("0.7.5".into())
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn concurrent_service_responses_announce_only_once() {
+        let path = temporary_state();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    consume_completed_at(&path, &completion(420, 100), 420).is_some()
+                })
+            })
+            .collect();
+        assert_eq!(
+            threads
+                .into_iter()
+                .map(|thread| usize::from(thread.join().unwrap()))
+                .sum::<usize>(),
+            1
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn no_success_notice_without_durable_ack_or_from_unreadable_state() {
+        let path = temporary_state();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(
+            consume_completed_at(&path, &completion(420, 100), 420),
+            None
+        );
+        std::fs::remove_file(path.with_extension("json.new")).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"invalid").unwrap();
+        assert_eq!(
+            consume_completed_at(&path, &completion(420, 101), 420),
+            None
+        );
+        assert_eq!(
+            consume_completed_at(&path, &completion(420, 102), 420),
+            None
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn old_process_cannot_announce_target_build_before_restart() {
+        let path = temporary_state();
+        assert_eq!(
+            consume_completed_at(&path, &completion(420, 100), 419),
+            None
+        );
+        // The last result was acknowledged by the older process; no repeated
+        // update-required dialog is inferred from a completion response.
+        assert_eq!(
+            consume_completed_at(&path, &completion(420, 100), 420),
+            None
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn completion_child_process() {
+        let Some(path) = std::env::var_os("PPVPN_QA_COMPLETION_PATH") else {
+            return;
+        };
+        let result = consume_completed_at(std::path::Path::new(&path), &completion(420, 100), 420);
+        assert_eq!(
+            result.is_some(),
+            std::env::var("PPVPN_QA_COMPLETION_NOTICE").unwrap() == "yes"
+        );
+        println!(
+            "completion child durable result: notice={}",
+            result.is_some()
+        );
+    }
+
+    #[test]
+    fn actual_second_process_does_not_repeat_a_durable_completion() {
+        fn child(path: &std::path::Path, expect_notice: bool) {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "silent::tests::completion_child_process",
+                    "--nocapture",
+                ])
+                .env("PPVPN_QA_COMPLETION_PATH", path)
+                .env(
+                    "PPVPN_QA_COMPLETION_NOTICE",
+                    if expect_notice { "yes" } else { "no" },
+                )
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "child failed: {} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("completion child durable result")
+            );
+            print!("{}", String::from_utf8_lossy(&result.stdout));
+        }
+        let path = temporary_state();
+        child(&path, true);
+        child(&path, false); // new OS process, not just reopening a file
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap(); // force durable save failure
+        child(&path, false);
+        child(&path, false); // failed-save notification never emitted/replayed
+        std::fs::remove_file(path.with_extension("json.new")).unwrap();
+        std::fs::remove_dir(path).unwrap();
     }
 }

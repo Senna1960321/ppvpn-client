@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Builds the Flutter app for the runner's platform (ci.yml, job flutter;
-# release.yml's installer jobs), or with FLUTTER_TARGET=android the Android
-# app on Linux (ci.yml, job android; #448), or with FLUTTER_TARGET=ios the
-# iOS app on macOS (ci.yml, job ios): the platform runner (flutter create, with
+# Builds the Flutter app for macOS or Windows (ci.yml, job flutter;
+# release.yml's installer jobs), or with FLUTTER_TARGET=checks runs bridge
+# codegen, static analysis and Dart checks without building a Linux desktop GUI
+# runner (#677), or with FLUTTER_TARGET=android builds the Android app on Linux
+# (ci.yml, job android; #448), or with FLUTTER_TARGET=ios builds the iOS app on
+# macOS (ci.yml, job ios): the platform runner (flutter create, with
 # our files from runner/<os> over it and the native app's identity), the
 # bridge glue (flutter_rust_bridge_codegen), analysis, the Rust library
 # (release), the app (release), the library put into the bundle. The
@@ -16,11 +18,15 @@
 #                        of the Windows file version, and CFBundleVersion
 #                        <version>.<build> on macOS, as for the native apps
 #   FLUTTER_TARGET       android: the APK (needs ANDROID_NDK_HOME and the
-#                        Android SDK), ios: the iOS app, unsigned, instead of
-#                        the runner's platform
+#                        Android SDK), ios: the iOS app, unsigned, checks:
+#                        bridge codegen + Dart analysis/checks only, instead of
+#                        the runner's desktop platform
 #   ANDROID_FORMAT       android: apk (the default; arm64 and x86_64, for a
 #                        phone or the emulator) or aab (the App Bundle for
 #                        Google Play: release.yml)
+#   ANDROID_DISTRIBUTION  play | apk (default: play for aab, apk for apk).
+#                        Both keep the same application ID. Only apk contains
+#                        the website updater and install permission.
 #   ANDROID_KEYSTORE_FILE, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
 #   ANDROID_KEY_PASSWORD
 #                        android: signed with this upload key (the Play
@@ -52,7 +58,7 @@
 #                        into one, or one of them (release.yml builds each
 #                        architecture's ZIP in a job of its own, #459)
 #                        (default: the runner's architecture only)
-#   PPVPN_SKIP_ANALYZE   1: no flutter analyze (ci.yml analyzes on Linux)
+#   PPVPN_SKIP_ANALYZE   1: skip analysis and Dart checks (ci.yml runs both on Linux)
 #   and what rust/src/update.rs and bridge.rs bake into the library:
 #   PPVPN_UPDATE_SITE, PPVPN_RELEASE_CHANNEL, PPVPN_SPARKLE_PUBLIC_KEY,
 #   PPVPN_API_BASE_DEFAULT (required: the backend, an https origin; ci.yml
@@ -73,7 +79,7 @@ cd "$app"
 case "${FLUTTER_TARGET:-}-$(uname -s)" in
   android-Linux) os=android ;;
   ios-Darwin) os=ios ;;
-  -Linux) os=linux ;;
+  checks-Linux | checks-Darwin) os=checks ;;
   -Darwin) os=macos ;;
   -MINGW* | -MSYS*) os=windows ;;
   *) echo "unsupported: ${FLUTTER_TARGET:-} on $(uname -s)" >&2; exit 1 ;;
@@ -103,32 +109,37 @@ replace() {
   rm "$1.orig"
 }
 
-# The runner for this platform, then without the counter sample's test.
-flutter create --platforms="$os" --org com.peakpassvpn --project-name ppvpn_flutter . >/dev/null
-rm -rf test
-# The native app's icon replaces the template's (other file names).
-if [ "$os" = macos ]; then
-  rm -rf macos/Runner/Assets.xcassets/AppIcon.appiconset
+if [ "$os" != checks ]; then
+  # The runner for this platform, then without the counter sample's test.
+  # flutter create overwrites pubspec.lock with its template's: preserve the
+  # committed lockfile across --no-pub so --enforce-lockfile below enforces it.
+  lock_backup=$(mktemp)
+  cp pubspec.lock "$lock_backup"
+  flutter create --no-pub --platforms="$os" --org com.peakpassvpn --project-name ppvpn_flutter . >/dev/null
+  mv "$lock_backup" pubspec.lock
+  rm -rf test
+  # The native app's icon replaces the template's (other file names).
+  if [ "$os" = macos ]; then
+    rm -rf macos/Runner/Assets.xcassets/AppIcon.appiconset
+  fi
+  # iOS: our launch screen's image (runner/ios, the brand mark as a vector)
+  # and app icon (scripts/app-icons.swift) replace the template's PNGs; on
+  # Android the adaptive icon (runner/android, mipmap-anydpi-v26) the
+  # template's launcher PNGs (#535).
+  if [ "$os" = ios ]; then
+    rm -rf ios/Runner/Assets.xcassets/LaunchImage.imageset ios/Runner/Assets.xcassets/AppIcon.appiconset
+  fi
+  if [ "$os" = android ]; then
+    rm -f android/app/src/main/res/mipmap-*/ic_launcher.png
+  fi
+  # Our changes to the generated runner (macOS: the activation channel; the
+  # icons, from apps/macos and apps/windows; Android: the activity in our
+  # package).
+  if [ -d "runner/$os" ]; then
+    cp -R "runner/$os/." "$os/"
+  fi
 fi
-# iOS: our launch screen's image (runner/ios, the brand mark as a vector)
-# and app icon (scripts/app-icons.swift) replace the template's PNGs; on
-# Android the adaptive icon (runner/android, mipmap-anydpi-v26) the
-# template's launcher PNGs (#535).
-if [ "$os" = ios ]; then
-  rm -rf ios/Runner/Assets.xcassets/LaunchImage.imageset ios/Runner/Assets.xcassets/AppIcon.appiconset
-fi
-if [ "$os" = android ]; then
-  rm -f android/app/src/main/res/mipmap-*/ic_launcher.png
-fi
-# Our changes to the generated runner (macOS: the activation channel; the
-# icons, from apps/macos and apps/windows; Android: the activity in our
-# package).
-if [ -d "runner/$os" ]; then
-  cp -R "runner/$os/." "$os/"
-fi
-flutter pub get
-cc=linux/runner/my_application.cc
-[ -f "$cc" ] || cc=linux/my_application.cc
+flutter pub get --enforce-lockfile
 
 # The native apps' identity (#401 step 5): what the installers, updates,
 # the service, login items and the push agent know the app by.
@@ -183,6 +194,7 @@ case $os in
     replace "$gradle" 'namespace = "[^"]*"' 'namespace = "com.peakpassvpn.ppvpn"'
     replace "$gradle" 'applicationId = "[^"]*"' 'applicationId = "com.peakpassvpn.ppvpn"'
     replace "$gradle" 'minSdk = flutter.minSdkVersion' 'minSdk = 26'
+    python3 scripts/android-distribution.py "$gradle"
     rm -r android/app/src/main/kotlin/com/peakpassvpn/ppvpn_flutter
     manifest=android/app/src/main/AndroidManifest.xml
     replace "$manifest" 'android:label="[^"]*"' 'android:label="PPVPN"'
@@ -230,7 +242,7 @@ open(path, "w").write(text)
 
 delegate = "ios/Runner/AppDelegate.swift"
 code = open(delegate).read()
-plugin = open("runner/ios/Runner/PPVPNPlugin.swift").read()
+plugin = "\n".join(open("runner/ios/Runner/" + name).read() for name in ["../Shared/NetworkState.swift", "PPVPNPlugin.swift", "NativeChrome.swift"])
 imports = [line for line in plugin.splitlines() if line.startswith("import ")]
 body = "\n".join(line for line in plugin.splitlines() if not line.startswith("import "))
 code, registered = re.subn(
@@ -242,7 +254,7 @@ if not registered:
 missing = [line for line in imports if line not in code.splitlines()]
 open(delegate, "w").write("\n".join(missing) + "\n" + code + "\n" + body + "\n")
 PY
-    rm ios/Runner/PPVPNPlugin.swift
+    rm ios/Runner/PPVPNPlugin.swift ios/Runner/NativeChrome.swift
     plist=ios/Runner/Info.plist
     # The export compliance answer (#470): only the system's and standard
     # encryption, so no question per TestFlight build.
@@ -279,39 +291,58 @@ PY
         'LegalCopyright=© PeakPass Labs LLC' 'OriginalFilename=ppvpn.exe' 'ProductName=PPVPN'; do
       replace "$rc" "VALUE \"${kv%%=*}\", \"[^\"]*\"" "VALUE \"${kv%%=*}\", \"${kv#*=}\""
     done ;;
-  linux)
-    # /usr/lib/ppvpn/ppvpn and the GApplication id, as apps/linux
-    # (PPVPNApplication.Id): the desktop entry and the window's class.
-    replace linux/CMakeLists.txt '^set(BINARY_NAME ".*")' 'set(BINARY_NAME "ppvpn")'
-    replace linux/CMakeLists.txt '^set(APPLICATION_ID ".*")' 'set(APPLICATION_ID "com.peakpassvpn.ppvpn.desktop")'
-    replace "$cc" 'gtk_header_bar_set_title(header_bar, "[^"]*");' 'gtk_header_bar_set_title(header_bar, "PPVPN");'
-    replace "$cc" 'gtk_window_set_title(window, "[^"]*");' 'gtk_window_set_title(window, "PPVPN");'
-    # The program name, so the X11 WM_CLASS, is the application id: the
-    # desktop entry's StartupWMClass (packaging/linux).
-    grep -qF 'g_set_prgname(APPLICATION_ID);' "$cc" ||
-      { echo "$cc: the program name is no longer the application id" >&2; exit 1; } ;;
+  checks) ;;
 esac
 
-# The Windows and Linux runners show the window on Flutter's first frame;
+# The Windows runner shows the window on Flutter's first frame;
 # here it stays hidden until main.dart shows it, so that a `--background`
 # start (launch at login) keeps to the tray. A template without the line
 # fails the build rather than showing the window after all.
 case $os in
-  windows) replace windows/runner/flutter_window.cpp 'this->Show();' '' ;;
-  linux)
-    if grep -qF 'first_frame_cb' "$cc"; then
-      replace "$cc" 'gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));' ''
-    else
-      replace "$cc" 'gtk_widget_show(GTK_WIDGET(window));' 'gtk_widget_realize(GTK_WIDGET(window));'
-    fi ;;
+  windows)
+    replace windows/runner/flutter_window.cpp 'this->Show();' ''
+    # The template focuses its child before Dart decides whether startup is
+    # hidden. SetFocus can activate even an invisible parent window.
+    replace windows/runner/win32_window.cpp 'SetFocus(child_content_);' 'if (IsWindowVisible(window_handle_)) { SetFocus(child_content_); }'
+    # Keep the normal plugin target; its copied native layout source adds
+    # NOACTIVATE while the parent is hidden. Never edit the package cache.
+    grep -qF 'include(flutter/generated_plugins.cmake)' windows/CMakeLists.txt ||
+      { echo 'Windows plugin template changed' >&2; exit 1; }
+    layout_hook='include("${CMAKE_CURRENT_LIST_DIR}/../../../tools/desktop/windows/window-manager-hidden-layout.cmake")'
+    grep -qF "$layout_hook" windows/CMakeLists.txt || printf '\n%s\n' "$layout_hook" >> windows/CMakeLists.txt ;;
 esac
 
 flutter_rust_bridge_codegen generate
 grep -q '^mod frb_generated;' rust/src/lib.rs || echo 'mod frb_generated;' >> rust/src/lib.rs
-# Analysis once per pull request, in ci.yml's Linux flutter job: the
+# Analysis and Dart checks once per pull request, in ci.yml's Linux flutter job: the
 # others set PPVPN_SKIP_ANALYZE=1 (#459).
 if [ "${PPVPN_SKIP_ANALYZE:-}" != 1 ]; then
+  if [ "$os" = checks ]; then
+    flutter test checks/vpn_connection_test.dart --no-pub
+    flutter test checks/team_cache_test.dart --no-pub
+    flutter test checks/probe_batch_test.dart --no-pub
+    flutter test checks/phone_region_test.dart --no-pub
+    flutter test checks/messages_read_test.dart --no-pub
+    # Loopback update-feed checks need neither native bindings nor a GUI.
+    flutter test checks/update_feed_test.dart --no-pub
+    flutter test checks/local_proxies_test.dart --no-pub
+  fi
   flutter analyze --no-fatal-infos
+  # Phone constraints and text scaling need no emulator or system VPN.
+  # Run once on Linux, after the bridge types have been generated.
+  if [ "$os" = checks ]; then
+    flutter test checks/authentication_browser_test.dart checks/native_chrome_test.dart \
+      checks/distribution_test.dart checks/update_settings_test.dart --no-pub
+    cjk_font="${PPVPN_UI_TEST_CJK_FONT:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}"
+    if [ -n "${PPVPN_UI_TEST_CJK_FONT:-}" ] || [ -f "$cjk_font" ]; then
+      PPVPN_UI_TEST_CJK_FONT="$cjk_font" \
+        flutter test checks/mobile_layout_test.dart checks/logs_layout_test.dart checks/device_feedback_test.dart --no-pub
+    fi
+  fi
+fi
+
+if [ "$os" = checks ]; then
+  exit 0
 fi
 
 lib="$root/target/release"
@@ -350,8 +381,9 @@ if [ "$os" = android ]; then
     cp "$tunnel/$abi/"*.so "android/app/src/main/jniLibs/$abi/"
   done
 elif [ "$os" = ios ]; then
+  python3 scripts/check-ios-exports.py
   # iOS takes no loose dynamic library: the bridge is a static library the
-  # Runner links whole (-force_load), its symbols exported for the Dart
+  # Runner loads (-force_load), exporting only the bridge entry points for Dart
   # side's lookup (ExternalLibrary.process), with the system libraries it
   # needs as rustc prints them (the lib is touched so that it prints).
   case ${IOS_SDK:-device} in
@@ -371,11 +403,12 @@ elif [ "$os" = ios ]; then
   echo "native-static-libs: $native"
   mkdir -p ios/rust
   cp "$root/target/$triple/release/libppvpn_flutter.a" ios/rust/
+  python3 scripts/check-ios-staticlib.py ios/rust/libppvpn_flutter.a runner/ios/Runner/Bridge.exports
   NATIVE="$native" python3 - <<'PY'
 import json, os
 path = "ios/Runner.xcodeproj/project.pbxproj"
 text = open(path).read()
-flags = ["$(inherited)", "-force_load", "$(PROJECT_DIR)/rust/libppvpn_flutter.a", "-Wl,-export_dynamic"]
+flags = ["$(inherited)", "-force_load", "$(PROJECT_DIR)/rust/libppvpn_flutter.a"]
 flags += os.environ["NATIVE"].split()
 setting = "OTHER_LDFLAGS = (" + "".join(json.dumps(flag) + ", " for flag in flags) + ");"
 # The Dart side finds the bridge's functions by name (dlsym): an archive
@@ -383,6 +416,8 @@ setting = "OTHER_LDFLAGS = (" + "".join(json.dumps(flag) + ", " for flag in flag
 # the TestFlight build of 0.7.2 stayed white. An archive strips locals
 # only.
 setting += "\n\t\t\t\tSTRIP_STYLE = \"non-global\";"
+setting += '\n\t\t\t\tEXPORTED_SYMBOLS_FILE = "$(PROJECT_DIR)/Runner/Bridge.exports";'
+setting += '\n\t\t\t\tDEAD_CODE_STRIPPING = YES;'
 bundle = "PRODUCT_BUNDLE_IDENTIFIER = com.peakpassvpn.ppvpn;"
 if text.count(bundle) != 3:
     raise SystemExit(f"{path}: not the three Runner configurations")
@@ -465,21 +500,27 @@ elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
     lipo -create "${slices[@]}" -output "$lib/libppvpn_flutter.dylib"
   fi
 else
-  # Linux and Windows ship the push agent: built in the same invocation, its
+  # Windows ships the push agent: built in the same invocation, its
   # features unify with the bridge's (tokio's signal, the windows crate's),
-  # so the dependencies they share compile once, and package-linux.sh's and
-  # package-windows.ps1's build, the same command, finds them built.
+  # so the dependencies they share compile once, and package-windows.ps1's
+  # build, the same command, finds them built.
   agent=()
-  case $os in linux | windows) agent=(-p ppvpn-push-agent) ;; esac
+  case $os in windows) agent=(-p ppvpn-push-agent) ;; esac
   (cd "$root" && cargo build --release --locked -p ppvpn-flutter ${agent[@]+"${agent[@]}"})
 fi
 if [ "$os" = android ]; then
   # versionCode must be positive.
+  distribution=${ANDROID_DISTRIBUTION:-$([ "${ANDROID_FORMAT:-apk}" = aab ] && echo play || echo apk)}
+  case $distribution in play | apk) ;; *) echo "ANDROID_DISTRIBUTION must be play or apk" >&2; exit 1 ;; esac
+  if [ "${ANDROID_FORMAT:-apk}" = aab ] && [ "$distribution" != play ]; then
+    echo "App Bundles for Play must use ANDROID_DISTRIBUTION=play" >&2; exit 1
+  fi
+  android_args=(--flavor "$distribution" --dart-define="PPVPN_ANDROID_CHANNEL=$distribution")
   case ${ANDROID_FORMAT:-apk} in
     apk) flutter build apk --release --target-platform android-arm64,android-x64 \
-      --build-name "$version" --build-number "$((build > 0 ? build : 1))" ;;
+      "${android_args[@]}" --build-name "$version" --build-number "$((build > 0 ? build : 1))" ;;
     aab) flutter build appbundle --release --target-platform android-arm64,android-x64 \
-      --build-name "$version" --build-number "$((build > 0 ? build : 1))" ;;
+      "${android_args[@]}" --build-name "$version" --build-number "$((build > 0 ? build : 1))" ;;
     *) echo "ANDROID_FORMAT must be apk or aab, got '$ANDROID_FORMAT'" >&2; exit 1 ;;
   esac
 elif [ "$os" = ios ]; then
@@ -501,10 +542,10 @@ case $os in
     # An App Bundle keeps the APK's files under base/ (lib/, and dex/ for
     # the classes).
     if [ "${ANDROID_FORMAT:-apk}" = aab ]; then
-      bundle=build/app/outputs/bundle/release/app-release.aab
+      bundle=build/app/outputs/bundle/${distribution}Release/app-${distribution}-release.aab
       inner=base/ dexes='base/dex/classes*.dex'
     else
-      bundle=build/app/outputs/flutter-apk/app-release.apk
+      bundle=build/app/outputs/flutter-apk/app-${distribution}-release.apk
       inner='' dexes='classes*.dex'
     fi
     test -f "$bundle"
@@ -515,12 +556,9 @@ case $os in
         grep -qF "${inner}lib/$abi/$so" <<<"$listing" || { echo "$bundle lacks ${inner}lib/$abi/$so" >&2; exit 1; }
       done
     done
-    # Signed with the upload key when one was given, not the debug key
-    # (Play refuses a debug-signed upload).
+    # AABs use JAR signatures; APKs on minSdk26 can be v2/v3-only.
     if [ -n "${ANDROID_KEYSTORE_FILE:-}" ]; then
-      signer=$(keytool -printcert -jarfile "$bundle")
-      grep -q 'Owner:' <<<"$signer" || { echo "$bundle is not signed" >&2; exit 1; }
-      ! grep -q 'CN=Android Debug' <<<"$signer" || { echo "$bundle is signed with the debug key" >&2; exit 1; }
+      bash "$app/scripts/check-android-signature.sh" "$bundle" "${ANDROID_FORMAT:-apk}"
     fi
     # What native code calls back by name, kept through R8
     # (runner/android/app/proguard-rules.pro).
@@ -541,15 +579,19 @@ case $os in
         { echo "$bundle: R8 renamed or dropped ${kept//\//.}" >&2; exit 1; }
     done ;;
   ios)
+    tunnel_binary=
     if [ "${IOS_SDK:-device}" = simulator ]; then
       bundle=build/ios/iphonesimulator/Runner.app
       test -x "$bundle/Runner"
+      runner=$bundle/Runner
     elif [ -n "${IOS_EXPORT_OPTIONS:-}" ]; then
       bundle=$(ls build/ios/ipa/*.ipa)
       test -f "$bundle"
       # The Runner that ships, after the export's own processing.
       runner=build/ios/Runner.shipped
       unzip -p "$bundle" Payload/Runner.app/Runner >"$runner"
+      tunnel_binary=build/ios/PacketTunnel.shipped
+      unzip -p "$bundle" Payload/Runner.app/PlugIns/PacketTunnel.appex/PacketTunnel >"$tunnel_binary"
     else
       bundle=build/ios/iphoneos/Runner.app
       test -x "$bundle/Runner"
@@ -563,16 +605,18 @@ case $os in
     if [ -n "${runner:-}" ]; then
       test -s "$runner"
       exports=$(xcrun dyld_info -exports "$runner")
-      for name in frb_pde_ffi_dispatcher_primary frb_pde_ffi_dispatcher_sync frb_get_rust_content_hash \
-          frb_dart_fn_deliver_output frb_init_frb_dart_api_dl frb_create_shutdown_callback; do
-        grep -qw "_$name" <<<"$exports" || { echo "$runner does not export the bridge's $name" >&2; exit 1; }
-      done
+      while IFS= read -r name; do
+        grep -qw "$name" <<<"$exports" || { echo "$runner does not export the bridge's $name" >&2; exit 1; }
+      done < runner/ios/Runner/Bridge.exports
+      tunnel_binary="${tunnel_binary:-$(dirname "$runner")/PlugIns/PacketTunnel.appex/PacketTunnel}"
+      test -s "$tunnel_binary"
+      tunnel_exports=$(xcrun dyld_info -exports "$tunnel_binary")
+      while IFS= read -r name; do
+        grep -qw "$name" <<<"$tunnel_exports" || { echo "$tunnel_binary does not export $name" >&2; exit 1; }
+      done < runner/ios/PacketTunnel/Tunnel.exports
+      python3 scripts/check-ios-exports.py "$runner" "$tunnel_binary"
       echo "$runner: $(grep -c '_frb_' <<<"$exports") bridge functions exported"
     fi ;;
-  linux)
-    bundle=build/linux/x64/release/bundle
-    test -x "$bundle/ppvpn"
-    cp "$lib/libppvpn_flutter.so" "$bundle/lib/" ;;
   windows)
     bundle=build/windows/x64/runner/Release
     test -f "$bundle/ppvpn.exe"

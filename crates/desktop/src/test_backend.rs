@@ -5,8 +5,10 @@
 // Shared by several test modules; not every helper is used by each.
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,13 @@ use serde_json::{json, Value};
 use crate::auth::test_support::token_set;
 
 pub(crate) const PUSH_TOKEN: &str = "ppd_test_token";
+
+/// Scripted action injected into the active `GET /api/v1/push/stream` socket.
+pub(crate) enum StreamAction {
+    Raw(Vec<u8>),
+    Revoked(&'static str),
+    Close,
+}
 
 #[derive(Default)]
 pub(crate) struct Backend {
@@ -28,10 +37,36 @@ pub(crate) struct Backend {
     pub(crate) acked: Mutex<Vec<u64>>,
     /// The push token the queue accepts (401 otherwise).
     pub(crate) push_token: Mutex<String>,
+    /// Request heads (lower-cased) of `GET /api/v1/push/stream`.
+    pub(crate) push_stream_heads: Mutex<Vec<String>>,
+    /// Optional non-200 HTTP statuses popped in order for `/api/v1/push/stream`.
+    pub(crate) push_stream_statuses: Mutex<VecDeque<&'static str>>,
+    /// Scripted SSE frames or disconnects sent on the active stream.
+    pub(crate) push_stream_actions: Mutex<VecDeque<StreamAction>>,
+    /// Optional `: ping` interval on `/api/v1/push/stream` (`None` disables pings).
+    pub(crate) push_stream_ping: Mutex<Option<Duration>>,
+    /// Format `event: push` payloads across multiple `data:` lines.
+    pub(crate) push_stream_multiline: AtomicBool,
+    /// Send `200 text/event-stream` headers and withhold `: connected` (proxy buffering).
+    pub(crate) push_stream_buffer_body: AtomicBool,
+    /// Maximum `wait` accepted by `GET /api/v1/push/pull` (`90` new, `25` legacy).
+    pub(crate) push_pull_max_wait: Mutex<u64>,
+    /// Optional cap on how long `GET /api/v1/push/pull` actually blocks in tests.
+    pub(crate) push_pull_hold_cap: Mutex<Option<Duration>>,
     /// Status for `POST /devices/register` (e.g. 403 before the scope).
     pub(crate) register_status: Mutex<Option<&'static str>>,
     /// Bodies of `POST /devices/register` and `/devices/unregister`.
     pub(crate) device_bodies: Mutex<Vec<Value>>,
+    /// Hold the next device removal response until the test releases it.
+    pub(crate) unregister_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// Refuse device removal, including a captured access token rejected at logout.
+    pub(crate) unregister_status: Mutex<Option<&'static str>>,
+    /// The refresh credential issued by a test's new login; none answers 404.
+    pub(crate) activation_refresh: Mutex<Option<String>>,
+    /// Hold the next session revoke response until the test releases it.
+    pub(crate) revoke_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// Credentials whose revoke handlers completed, including after client cancellation.
+    pub(crate) revoked_refreshes: Mutex<Vec<String>>,
     /// Request heads (lower-cased) of `GET /api/v1/health`.
     pub(crate) health_heads: Mutex<Vec<String>>,
     /// Body of `GET /api/v1/me/proxy-profile`; none answers 404
@@ -43,6 +78,8 @@ impl Backend {
     pub(crate) fn new() -> Arc<Self> {
         let backend = Self::default();
         *backend.push_token.lock().unwrap() = PUSH_TOKEN.to_string();
+        *backend.push_stream_ping.lock().unwrap() = Some(Duration::from_secs(45));
+        *backend.push_pull_max_wait.lock().unwrap() = 90;
         Arc::new(backend)
     }
 
@@ -115,6 +152,17 @@ impl Backend {
         if path.starts_with("/api/v1/messages") && *self.forbidden.lock().unwrap() {
             return ("403 Forbidden", r#"{"code":"403001"}"#.into());
         }
+        if (method == "DELETE" && path.starts_with("/api/v1/devices/"))
+            || path == "/api/v1/devices/unregister"
+        {
+            let gate = self.unregister_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }
+            if let Some(status) = *self.unregister_status.lock().unwrap() {
+                return (status, r#"{"code":"AUTH_ACCESS_TOKEN_INVALID"}"#.into());
+            }
+        }
         if path.starts_with("/api/v1/push/") {
             let token = self.push_token.lock().unwrap().to_ascii_lowercase();
             if headers.contains("x-push-token: ppd_forbidden") {
@@ -137,7 +185,26 @@ impl Backend {
                 ("200 OK", r#"{"refresh_token":"jyr_prepared"}"#.into())
             }
             ("POST", "/api/v1/auth/device/refresh/commit") => ("200 OK", token_set("jyr_a")),
-            ("POST", "/api/v1/auth/device/revoke") => ("200 OK", r#"{"revoked":true}"#.into()),
+            ("POST", "/api/v1/auth/device/activate") => {
+                match self.activation_refresh.lock().unwrap().as_deref() {
+                    Some(refresh) => ("200 OK", token_set(refresh)),
+                    None => ("404 Not Found", r#"{"code":"NOT_FOUND"}"#.into()),
+                }
+            }
+            ("POST", "/api/v1/auth/device/revoke") => {
+                let gate = self.revoke_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    let _ = gate.recv_timeout(Duration::from_secs(10));
+                }
+                let request: Value = serde_json::from_str(body).unwrap_or_default();
+                self.revoked_refreshes.lock().unwrap().push(
+                    request["refresh_token"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+                ("200 OK", r#"{"revoked":true}"#.into())
+            }
             ("GET", "/api/v1/users/me") => {
                 ("200 OK", r#"{"id":"u7","name":"N","avatar":""}"#.into())
             }
@@ -212,10 +279,17 @@ impl Backend {
             ("GET", "/api/v1/push/pull") => {
                 let after = param("after").unwrap_or(0);
                 let wait = param("wait").unwrap_or(25);
-                if wait > 25 {
+                let max_wait = *self.push_pull_max_wait.lock().unwrap();
+                if wait > max_wait {
                     return ("422 Unprocessable Entity", "{}".into());
                 }
-                let deadline = Instant::now() + Duration::from_secs(wait);
+                let requested = Duration::from_secs(wait);
+                let hold = self
+                    .push_pull_hold_cap
+                    .lock()
+                    .unwrap()
+                    .map_or(requested, |cap| requested.min(cap));
+                let deadline = Instant::now() + hold;
                 loop {
                     let items = self.pending_push(after);
                     if !items.is_empty() || Instant::now() >= deadline {
@@ -230,7 +304,7 @@ impl Backend {
                             json!({"items": items, "cursor": cursor}).to_string(),
                         );
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(15));
                 }
             }
             ("POST", "/api/v1/push/ack") => {
@@ -243,6 +317,144 @@ impl Backend {
                 ("200 OK", json!({"acked": ids.len()}).to_string())
             }
             _ => ("404 Not Found", r#"{"code":"NOT_FOUND"}"#.into()),
+        }
+    }
+
+    fn stream_push(&self, mut socket: TcpStream, query: &str, headers: &str) {
+        self.push_stream_heads
+            .lock()
+            .unwrap()
+            .push(headers.to_string());
+        let write_json = |socket: &mut TcpStream, status: &str, body: &str| {
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes());
+        };
+        let token = self.push_token.lock().unwrap().to_ascii_lowercase();
+        if headers.contains("x-push-token: ppd_forbidden") {
+            write_json(
+                &mut socket,
+                "403 Forbidden",
+                r#"{"code":"PUSH_TOKEN_REVOKED"}"#,
+            );
+            return;
+        }
+        if !headers.contains(&format!("x-push-token: {token}")) {
+            write_json(
+                &mut socket,
+                "401 Unauthorized",
+                r#"{"code":"PUSH_TOKEN_INVALID"}"#,
+            );
+            return;
+        }
+        let forced_status = self.push_stream_statuses.lock().unwrap().pop_front();
+        if let Some(status) = forced_status {
+            write_json(&mut socket, status, "{}");
+            return;
+        }
+        let after_query = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("after="))
+            .and_then(|value| value.parse::<u64>().ok());
+        let after_header = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("last-event-id:"))
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let mut sent_up_to = after_query.or(after_header).unwrap_or(0);
+
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        if socket.write_all(head.as_bytes()).is_err() || socket.flush().is_err() {
+            return;
+        }
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(15)));
+        if self.push_stream_buffer_body.load(Ordering::SeqCst) {
+            let mut probe = [0u8; 1];
+            loop {
+                match socket.read(&mut probe) {
+                    Ok(0) => return,
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => return,
+                }
+            }
+        }
+        if socket.write_all(b": connected\n\n").is_err() || socket.flush().is_err() {
+            return;
+        }
+        let mut last_ping = Instant::now();
+        loop {
+            for item in self.pending_push(sent_up_to) {
+                let id = item["id"].as_u64().unwrap();
+                let multiline = self.push_stream_multiline.load(Ordering::SeqCst);
+                let encoded = if multiline {
+                    serde_json::to_string_pretty(&item).unwrap()
+                } else {
+                    item.to_string()
+                };
+                let mut frame = format!("event: push\nid: {id}\n");
+                for line in encoded.lines() {
+                    frame.push_str("data: ");
+                    frame.push_str(line);
+                    frame.push('\n');
+                }
+                frame.push('\n');
+                if socket.write_all(frame.as_bytes()).is_err() || socket.flush().is_err() {
+                    return;
+                }
+                sent_up_to = sent_up_to.max(id);
+            }
+            loop {
+                let next_action = self.push_stream_actions.lock().unwrap().pop_front();
+                let Some(action) = next_action else {
+                    break;
+                };
+                match action {
+                    StreamAction::Raw(bytes) => {
+                        if socket.write_all(&bytes).is_err() || socket.flush().is_err() {
+                            return;
+                        }
+                    }
+                    StreamAction::Revoked(code) => {
+                        let frame = format!("event: revoked\ndata: {{\"code\":\"{code}\"}}\n\n");
+                        let _ = socket.write_all(frame.as_bytes());
+                        let _ = socket.flush();
+                        return;
+                    }
+                    StreamAction::Close => return,
+                }
+            }
+            let ping_due = self
+                .push_stream_ping
+                .lock()
+                .unwrap()
+                .is_some_and(|every| last_ping.elapsed() >= every);
+            if ping_due {
+                if socket.write_all(b": ping\n\n").is_err() || socket.flush().is_err() {
+                    return;
+                }
+                last_ping = Instant::now();
+            }
+            let mut probe = [0u8; 1];
+            match socket.read(&mut probe) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return,
+            }
         }
     }
 }
@@ -292,6 +504,10 @@ pub(crate) fn serve(backend: Arc<Backend>) -> String {
                     .unwrap()
                     .push(format!("{method} {target}"));
                 let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                if method == "GET" && path == "/api/v1/push/stream" {
+                    backend.stream_push(socket, query, &head.to_ascii_lowercase());
+                    return;
+                }
                 let (status, response_body) =
                     backend.route(&method, path, query, &head.to_ascii_lowercase(), &body);
                 let response = format!(

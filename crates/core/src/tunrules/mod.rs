@@ -31,9 +31,9 @@ mod other;
 mod tests;
 
 #[cfg(target_os = "linux")]
-pub(crate) use guard::{sweep, Guard};
+pub(crate) use guard::{prepare_tun_ipv6, reap_unattached_tun, sweep, teardown_after_stop, Guard};
 #[cfg(not(target_os = "linux"))]
-pub(crate) use other::{sweep, Guard};
+pub(crate) use other::{prepare_tun_ipv6, reap_unattached_tun, sweep, teardown_after_stop, Guard};
 
 /// The main routing table (RT_TABLE_MAIN).
 pub(crate) const TABLE_MAIN: u32 = 254;
@@ -298,27 +298,30 @@ impl fmt::Display for Route {
     }
 }
 
-/// The namespace sail's auto_route was given: the TUN interface, its table
-/// and its rule priorities `rule_start..=rule_end` (sail's cleanup claims
-/// exactly that range).
+/// The namespace sail's auto_route was given: the TUN interface, its table,
+/// the dedicated unsplit DNS table, and its rule priorities
+/// `rule_start..=rule_end` (sail's cleanup claims that priority range).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Scope {
     pub interface: String,
     pub table: u32,
+    pub dns_table: u32,
     pub rule_start: u32,
     pub rule_end: u32,
 }
 
 impl Scope {
     /// The desktop TUN's: the table and rule index the translation gives
-    /// sail (`iproute2_table_index`, `iproute2_rule_index`), and the ten
-    /// priorities after it auto_route numbers its rules in
-    /// (sail/src/platform/auto_route.rs, `RULE_SPAN`).
+    /// sail (`iproute2_table_index`, `iproute2_rule_index`), the unsplit DNS
+    /// table (`IPROUTE2_DNS_TABLE_INDEX`), and the ten priorities after it
+    /// auto_route numbers its rules in (sail/src/platform/auto_route.rs,
+    /// `RULE_SPAN`).
     pub(crate) fn desktop(interface: &str) -> Scope {
         let rule_start = crate::translate::IPROUTE2_RULE_INDEX;
         Scope {
             interface: interface.to_owned(),
             table: crate::translate::IPROUTE2_TABLE_INDEX,
+            dns_table: crate::translate::IPROUTE2_DNS_TABLE_INDEX,
             rule_start,
             rule_end: rule_start + 10,
         }
@@ -329,13 +332,13 @@ impl Scope {
     }
 
     /// Splits the rules listed in the scope's priority range into the ones
-    /// sail installs and the rest. A rule is sail's when it looks up the
-    /// scope's table, jumps within the range, names the TUN interface, or
-    /// is one of its two selector-free kinds: the nop the range's gotos land
-    /// on and the unreachable rules of strict route; plus its DNS rule ("not
-    /// dport 53 lookup main suppress_prefixlength 0"). Anything else in the
-    /// range was put there by another program after sail's start and is
-    /// not ours to restore.
+    /// sail (or our DNS setup) installs and the rest. A rule is ours when it
+    /// looks up `table` or `dns_table`, jumps within the range, names the TUN
+    /// interface, or is one of sail's selector-free kinds: the nop the
+    /// range's gotos land on and the unreachable rules of strict route; plus
+    /// its DNS rule ("not dport 53 lookup main suppress_prefixlength 0").
+    /// Anything else in the range was put there by another program after
+    /// sail's start and is not ours to restore.
     pub(crate) fn owned(&self, rules: &[Rule]) -> (Vec<Rule>, Vec<Rule>) {
         rules
             .iter()
@@ -344,12 +347,76 @@ impl Scope {
             .partition(|r| self.owns(r))
     }
 
+    /// Rules that send port 53 traffic into `dns_table` (which holds unsplit
+    /// default routes to the TUN so private/LAN resolvers excluded from
+    /// `table` still enter `hijack-dns`). Sockets bound to the physical
+    /// interface (`SO_BINDTOIFINDEX` / `SO_BINDTODEVICE`, such as `localdns`)
+    /// miss `dns_table` because its routes' `oif` is the TUN, and fall
+    /// through to `main`.
+    pub(crate) fn dns_rules(&self, owned: &[Rule]) -> Vec<Rule> {
+        let has_family = |family: Family| {
+            owned
+                .iter()
+                .any(|r| r.family == family && r.action == Action::Table(self.table))
+        };
+        let after_table = |family: Family| {
+            owned
+                .iter()
+                .filter(|r| r.family == family && r.action == Action::Table(self.table))
+                .map(|r| r.priority)
+                .max()
+                .map(|p| (p + 1).min(self.rule_end.saturating_sub(1)))
+                .unwrap_or(self.rule_start)
+        };
+        let mut out = Vec::new();
+        if has_family(Family::V4) {
+            out.push(Rule {
+                dport: Some((53, 53)),
+                ..Rule::new(
+                    Family::V4,
+                    after_table(Family::V4),
+                    Action::Table(self.dns_table),
+                )
+            });
+        }
+        if has_family(Family::V6) {
+            // Host-originated IPv6 sockets whose first lookup chose the TUN's
+            // ULA source (`fde2:...`, inside `8000::/1`) or bound a ULA/GUA
+            // source must match `dns_table` before sail's `from ::/1 iif lo
+            // goto nop` and `from 8000::/1 iif lo goto nop` rules.
+            let local_prio = owned
+                .iter()
+                .find(|r| {
+                    r.family == Family::V6
+                        && r.invert
+                        && r.dport == Some((53, 53))
+                        && r.action == Action::Table(TABLE_MAIN)
+                })
+                .map(|r| r.priority)
+                .unwrap_or(self.rule_start + 1);
+            out.push(Rule {
+                iif: Some("lo".into()),
+                dport: Some((53, 53)),
+                ..Rule::new(Family::V6, local_prio, Action::Table(self.dns_table))
+            });
+            out.push(Rule {
+                dport: Some((53, 53)),
+                ..Rule::new(
+                    Family::V6,
+                    after_table(Family::V6),
+                    Action::Table(self.dns_table),
+                )
+            });
+        }
+        out
+    }
+
     fn owns(&self, r: &Rule) -> bool {
         let names_tun = |name: &Option<String>| {
             !self.interface.is_empty() && name.as_deref() == Some(self.interface.as_str())
         };
         match r.action {
-            Action::Table(table) if table == self.table => return true,
+            Action::Table(table) if table == self.table || table == self.dns_table => return true,
             Action::Goto(to) if self.in_range(to) => return true,
             Action::Nop | Action::Unreachable if r.selectorless() => return true,
             _ => {}
@@ -368,6 +435,29 @@ impl Scope {
             && r.suppress_prefixlen == Some(0)
             && dns.selectorless()
     }
+}
+
+/// Unsplit default routes into link `oif` for [`Scope::dns_table`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn dns_routes(oif: u32, ipv4: bool, ipv6: bool) -> Vec<Route> {
+    let mut out = Vec::new();
+    if ipv4 {
+        out.push(Route {
+            dst: Prefix::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0),
+            gateway: None,
+            oif,
+            metric: 0,
+        });
+    }
+    if ipv6 {
+        out.push(Route {
+            dst: Prefix::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0),
+            gateway: None,
+            oif,
+            metric: 0,
+        });
+    }
+    out
 }
 
 /// The entries of `want` not in `have` (counting duplicates), in `want`'s
@@ -409,10 +499,18 @@ pub(crate) fn route_restore_order(routes: &[Route]) -> Vec<Route> {
 }
 
 /// The rules' and routes' strings, for logs and the status.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn names(rules: &[Rule], routes: &[Route]) -> Vec<String> {
+    names_all(rules, routes, &[])
+}
+
+/// The rules', main TUN table routes' and DNS TUN table routes' strings.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn names_all(rules: &[Rule], routes: &[Route], dns_routes: &[Route]) -> Vec<String> {
     rules
         .iter()
         .map(ToString::to_string)
         .chain(routes.iter().map(|r| format!("route {r}")))
+        .chain(dns_routes.iter().map(|r| format!("dns route {r}")))
         .collect()
 }

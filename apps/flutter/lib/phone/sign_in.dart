@@ -2,23 +2,28 @@
 // brand on top (the brand gradient under the status bar with its
 // mountains, the mark, 「PPVPN」, the title and the line), then a panel
 // rising over it with the three steps and 「登录」. The authorization page
-// opens over the app as a sheet (links.dart: SFSafariViewController as a
-// page sheet, a Custom Tab on Android) with the code in its address, so
+// opens over the app as a sheet (links.dart: a private system authentication session
+// on iOS, a Custom Tab on Android) with the code in its address, so
 // nothing is compared by hand; it closes once signed in (AppState).
+
+import '../icons.dart';
 
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:forui/forui.dart';
 
 import '../app_state.dart';
 import '../links.dart';
 import '../pages/sign_in.dart' show SignInError, signInError;
+import '../pages/diagnostics.dart';
+import '../pages/settings.dart' show VersionSettings;
 import '../src/rust/api.dart' as rust;
 import '../strings.dart';
 import '../theme.dart';
 import '../widgets.dart';
+import '../updates.dart';
+import 'phone.dart';
 
 class PhoneSignIn extends StatelessWidget {
   const PhoneSignIn({super.key, required this.app});
@@ -175,7 +180,7 @@ class _Panel extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 16),
-          _Primary(label: s('reopenAuth'), onPress: () => unawaited(openUrl(code.verificationUrl))),
+          _Primary(label: s('reopenAuth'), onPress: () => unawaited(openAuthenticationUrl(code.verificationUrl))),
           const SizedBox(height: 4),
           Pressable(
             onPress: app.cancelSignIn,
@@ -201,7 +206,7 @@ class _Panel extends StatelessWidget {
           if (title != null && text != null) ...[
             Row(
               children: [
-                Icon(FLucideIcons.circleAlert, size: 18, color: error == SignInError.network ? t.warn : t.bad),
+                Icon(AppIcons.circleAlert, size: 18, color: error == SignInError.network ? t.warn : t.bad),
                 const SizedBox(width: 8),
                 Expanded(child: Text(title, style: t.phoneBodyStrong)),
               ],
@@ -218,6 +223,8 @@ class _Panel extends StatelessWidget {
             },
             onPress: app.signIn,
           ),
+          const SizedBox(height: 8),
+          const Center(child: DiagnosticsButton()),
         ],
       );
     }
@@ -231,6 +238,27 @@ class _Panel extends StatelessWidget {
         Swap(id: (snapshot.auth, error), child: action),
         const Spacer(),
         const SizedBox(height: 24),
+        if (Updates.installs)
+          Pressable(
+            label: s('checkUpdates'),
+            radius: Tokens.phoneControlRadius,
+            onPress: () => unawaited(
+              pushPhonePage<void>(
+                context,
+                PhoneScaffold(
+                  title: s('checkUpdates'),
+                  back: true,
+                  child: const Padding(padding: EdgeInsets.all(16), child: VersionSettings()),
+                ),
+              ),
+            ),
+            builder: (context, _) => SizedBox(
+              height: Tokens.phoneControl,
+              child: Center(
+                child: Text(s('checkUpdates'), style: t.phoneNote.copyWith(color: t.accent)),
+              ),
+            ),
+          ),
         Text(
           '© PeakPass Labs LLC',
           textAlign: TextAlign.center,

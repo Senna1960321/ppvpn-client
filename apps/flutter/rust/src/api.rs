@@ -96,6 +96,9 @@ pub struct UiSnapshot {
     pub latency_ms: Option<u32>,
     /// The standard-mode core runs: local proxies and speed tests work.
     pub standard_ready: bool,
+    /// Identifies the applied standard-core configuration and session. Read
+    /// [`local_proxies`] again when this changes; `None` invalidates the cache.
+    pub local_proxy_generation: Option<u32>,
     pub selected_node_id: Option<String>,
     /// Why the connection failed, else the latest failure of any action.
     pub error: Option<UiError>,
@@ -192,7 +195,8 @@ pub fn set_app_dir(path: String) {
 /// Creates the client on the first call and returns the current state.
 #[frb(sync)]
 pub fn start() -> Result<UiSnapshot, String> {
-    Ok(bridge::ui_snapshot(&bridge::start()?.client.snapshot()))
+    let bridge = bridge::start()?;
+    Ok(bridge.events.initial_snapshot(|| bridge.client.snapshot()))
 }
 
 /// Waits for the next change and returns the latest snapshot and traffic
@@ -225,6 +229,43 @@ pub fn nodes() -> Result<Vec<UiNode>, String> {
 pub async fn refresh_nodes() -> Result<(), String> {
     bridge::get()?
         .call(|client| async move { client.refresh_profile().await })
+        .await
+}
+
+/// Native mobile path changes, including the initial path and offline state.
+pub async fn set_mobile_network(json: String) -> Result<(), String> {
+    bridge::get()?
+        .call(move |client| async move { client.set_mobile_network(json) })
+        .await
+}
+
+/// Release UI-only resources before iOS suspension, restore on foreground.
+/// The independent system VPN continues running.
+pub async fn set_app_foreground(active: bool) -> Result<(), String> {
+    bridge::get()?
+        .call(move |client| async move {
+            client.set_app_foreground(active).await;
+            Ok(())
+        })
+        .await
+}
+
+/// The persisted manual line selection; None means automatic failover.
+#[frb(sync)]
+pub fn pinned_ingress(node_id: String) -> Result<Option<String>, String> {
+    Ok(bridge::get()?
+        .client
+        .snapshot()
+        .ingress_pins
+        .into_iter()
+        .find(|pin| pin.node_id == node_id)
+        .map(|pin| pin.endpoint_key))
+}
+
+/// Selects a real ingress, or returns to automatic failover.
+pub async fn pin_ingress(node_id: String, endpoint_key: Option<String>) -> Result<(), String> {
+    bridge::get()?
+        .call(move |client| async move { client.pin_ingress(node_id, endpoint_key).await })
         .await
 }
 
@@ -274,10 +315,10 @@ pub async fn switch_team(team_id: String) -> Result<(), String> {
         .await
 }
 
-/// Each node's loopback proxy with its credentials (empty until the
-/// standard-mode core is ready).
-pub async fn local_proxies() -> Result<Vec<UiLocalProxy>, String> {
-    bridge::get()?.local_proxies().await
+/// Each node's loopback proxy with its credentials. Pass the snapshot's
+/// `local_proxy_generation`; a changed configuration/session rejects the read.
+pub async fn local_proxies(generation: u32) -> Result<Vec<UiLocalProxy>, String> {
+    bridge::get()?.local_proxies(generation).await
 }
 
 /// Starts the device login; the code arrives in the snapshot
@@ -590,6 +631,14 @@ pub fn api_override_allowed() -> bool {
     crate::settings::API_OVERRIDE_ALLOWED
 }
 
+/// Whether this build honours end-to-end test environment variables
+/// (`PPVPN_FLUTTER_E2E`, `PPVPN_FLUTTER_HOME`, `PPVPN_API_BASE` override):
+/// debug and CI test builds only; off in shipping release builds.
+#[frb(sync)]
+pub fn test_env_allowed() -> bool {
+    crate::dirs::TEST_ENV_ALLOWED
+}
+
 /// The saved settings, defaults when there are none. Works before
 /// [`start`] (the API override is for it).
 #[frb(sync)]
@@ -689,11 +738,25 @@ pub struct UiUpdater {
     pub upgrade_command: String,
 }
 
-/// Starts the updater (Windows: WinSparkle, with its scheduled check) and
+/// Loads the updater (Windows: WinSparkle; checks wait for the initial policy) and
 /// says what this build can do. Call once the window exists.
 #[frb(sync)]
 pub fn start_updater() -> UiUpdater {
     crate::update::start()
+}
+
+/// Defer Windows installation notices while another foreground app is
+/// fullscreen. Uses the same native display detector, without starting checks.
+#[frb(sync)]
+pub fn update_prompt_deferred() -> bool {
+    crate::update::prompt_deferred()
+}
+
+/// Consumes the provenance of the existing installer's automatic relaunch.
+/// It is separate from a user's request to open the app in the background.
+#[frb(sync)]
+pub fn take_update_relaunch() -> bool {
+    crate::silent::take_update_relaunch()
 }
 
 /// A check the user asked for, with WinSparkle's own progress and result
@@ -767,9 +830,14 @@ pub fn launch_install_pending() -> bool {
 /// updates and is not installing, and sends it with `relaunch`; true when
 /// the service accepted it and the app must now exit. With `hidden` (a
 /// launch into the tray) the app it opens again starts in the tray. Each
-/// build is tried at one launch only. Blocks a worker thread for up to the
-/// service's minute; on a runtime of its own, the client's is not there yet.
+/// build is tried at one launch only. Blocks a worker thread for at most a
+/// minute in all; on a runtime of its own, the client's is not there yet,
+/// and into the log file the client would otherwise open.
 pub fn silent_update_install_at_launch(hidden: bool) -> bool {
+    if let Ok((_, log_dir)) = crate::dirs::dirs() {
+        let app_version = format!("{}-flutter", crate::update::version());
+        ppvpn_client::install_logging(&log_dir, &app_version);
+    }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

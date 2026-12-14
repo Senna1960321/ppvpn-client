@@ -10,7 +10,7 @@ Sail 是钉在某个提交上的内部执行引擎，经 `sail::embed` 嵌入。
 
 ```mermaid
 flowchart LR
-  Backend["ppvpn-backend"] -->|"Profile (schema 1)"| Account["ppvpn-account / 宿主"]
+  Backend["控制面 API"] -->|"Profile (schema 1)"| Account["ppvpn-account / 宿主"]
   Account -->|"ApplyRequest（原始 JSON）"| Engine
   Client["桌面客户端（标准实例）"] -->|"engine-host"| Engine["Engine（ppvpn-core）"]
   Service["桌面特权 service（TUN 实例）"] -->|"engine-host"| Engine

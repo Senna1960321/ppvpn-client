@@ -110,9 +110,12 @@ pub(super) fn validate_rule_set_refs(
 }
 
 /// The normalised host of an https rule set URL: the lowercase authority
-/// with a default :443 removed. Userinfo, fragments, non-https schemes and
-/// relative or opaque URLs are rejected.
+/// with a default :443 removed. Userinfo, fragments, dot-traversal path
+/// segments, non-https schemes and relative or opaque URLs are rejected.
 pub fn rule_set_host(raw: &str) -> Result<String, &'static str> {
+    if raw.bytes().any(|b| b <= b' ' || b == b'\\') {
+        return Err("url contains invalid characters");
+    }
     let Some((scheme, rest)) = raw.split_once(':') else {
         return Err("url must be an absolute https URL");
     };
@@ -133,6 +136,18 @@ pub fn rule_set_host(raw: &str) -> Result<String, &'static str> {
     let authority = &rest[..end];
     if authority.contains('@') || rest.contains('#') {
         return Err("url must not contain userinfo or a fragment");
+    }
+    let tail = &rest[end..];
+    let path = tail.split_once('?').map_or(tail, |(p, _)| p);
+    if path.split('/').any(|seg| seg == "." || seg == "..")
+        || path.as_bytes().windows(3).any(|w| {
+            w[0] == b'%'
+                && (w[1..].eq_ignore_ascii_case(b"2e")
+                    || w[1..].eq_ignore_ascii_case(b"2f")
+                    || w[1..].eq_ignore_ascii_case(b"5c"))
+        })
+    {
+        return Err("url path must not contain dot traversal segments");
     }
     normalize_rule_set_host(authority)
 }
@@ -248,6 +263,13 @@ mod tests {
         assert!(rule_set_host("https://rules.example.com/x#frag").is_err());
         assert!(rule_set_host("https:rules.example.com").is_err());
         assert!(rule_set_host("https://rules.example.com:0443/x").is_err());
+        assert!(rule_set_host("/api/v1/proxy-profile/rule-sets/cn.srs").is_err());
+        assert!(rule_set_host("//rules.example.com/cn.srs").is_err());
+        assert!(rule_set_host("https://rules.example.com/api/../admin").is_err());
+        assert!(rule_set_host("https://rules.example.com/./cn.srs").is_err());
+        assert!(rule_set_host("https://rules.example.com/api/%2e%2e/admin").is_err());
+        assert!(rule_set_host("https://rules.example.com/api/%2F../admin").is_err());
+        assert!(rule_set_host(r"https://rules.example.com/\evil").is_err());
         assert!(normalize_rule_set_host("https://bad/").is_err());
     }
 
