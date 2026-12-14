@@ -361,14 +361,18 @@ if [ "$os" = android ]; then
       cargo build --release --locked -p ppvpn-flutter --target "$triple")
     so=$root/target/$triple/release/libppvpn_flutter.so
     mkdir -p "android/app/src/main/jniLibs/$abi"
-    cp "$so" "android/app/src/main/jniLibs/$abi/"
-    # jniLibs may still hold the runtime from an earlier build.
+    jni=android/app/src/main/jniLibs/$abi
+    if [[ -n ${PPVPN_TUNNEL_ANDROID:-} && $PPVPN_TUNNEL_ANDROID/$abi -ef $jni ]]; then
+      echo "prebuilt host and generated jniLibs must be separate ($abi)" >&2
+      exit 1
+    fi
+    # Older builds staged every *.so from the prebuilt host. Gradle also
+    # packages those leftovers, so rebuild the generated ABI's library set.
+    rm -f "$jni"/*.so
+    cp "$so" "$jni/"
     dynamic=$("$bin/llvm-readelf" -d "$so")
     if [[ $dynamic == *libc++_shared.so* ]]; then
-      cp "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc++_shared.so" \
-        "android/app/src/main/jniLibs/$abi/"
-    else
-      rm -f "android/app/src/main/jniLibs/$abi/libc++_shared.so"
+      cp "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc++_shared.so" "$jni/"
     fi
   done
   # The tunnel host for TunnelService (runner/android, the :tunnel
