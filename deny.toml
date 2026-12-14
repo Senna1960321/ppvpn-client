@@ -16,9 +16,6 @@ ignore = [
   # askama's derive, through uniffi_bindgen: build time only; the newest
   # askama_derive still depends on it.
   { id = "RUSTSEC-2026-0374", reason = "basic-toml, through uniffi_bindgen's askama, build time only (#423)" },
-  # Unmaintained, no known vulnerability. Sail v0.25.0 no longer needs it.
-  # Keep this only while the workspace dependency graph includes chrono.
-  { id = "RUSTSEC-2026-0543", reason = "chrono; remove once the remaining workspace paths have migrated (#644)" },
 ]
 
 [sources]
