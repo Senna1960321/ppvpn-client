@@ -79,6 +79,11 @@ else:
 '''
 
 
+def appcast(version):
+    return (f'<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">'
+            f'<channel><item><sparkle:version>{version}</sparkle:version></item></channel></rss>').encode()
+
+
 class UploadSite(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -149,10 +154,6 @@ class UploadSite(unittest.TestCase):
         self.assertEqual((self.bucket / "objects" / POINTER).read_bytes(), SITE_VERSION)
 
     def test_partial_upload_can_leave_a_newer_appcast_without_a_pointer(self):
-        def appcast(version):
-            return (f'<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">'
-                    f'<channel><item><sparkle:version>{version}</sparkle:version></item></channel></rss>').encode()
-
         feed = self.site / APPCAST
         feed.parent.mkdir(parents=True)
         feed.write_bytes(appcast("0.4.0.1234"))
@@ -166,6 +167,31 @@ class UploadSite(unittest.TestCase):
         (self.site / POINTER).write_bytes(b'{"version":"0.4.0","build":1235}')
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_retry_cannot_rewind_a_newer_retired_dev_feed(self):
+        # A partial upload can update dev before stable and the channel pointer.
+        retired = "desktop/dev/appcast-macos-arm64.xml"
+        old, new = appcast("0.4.0.1234"), appcast("0.4.0.1235")
+        for key in (APPCAST, retired):
+            path = self.site / key
+            path.parent.mkdir(parents=True)
+            path.write_bytes(old)
+        self.existing(SITE_VERSION, key=POINTER)
+        self.existing(old, key=APPCAST)
+        live = self.existing(new, key=retired)
+
+        for args in (("--check",), ()):
+            with self.subTest(args=args):
+                result = self.run_script(*args, ALLOW_DOWNGRADE="false")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(retired, result.stderr)
+                self.assertEqual(self.calls("put-object"), [])
+                self.assertEqual(self.calls("delete-object"), [])
+                self.assertEqual(live.read_bytes(), new)
+
+        result = self.run_script(ALLOW_DOWNGRADE="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(live.read_bytes(), old)
 
     def test_apk_pointer_checked_only_when_the_release_contains_one(self):
         apk = self.existing(b'{"version":"0.4.0","version_code":1235}', key=FEED)

@@ -138,7 +138,7 @@ s3api head-bucket --bucket "$R2_BUCKET" >/dev/null || die "cannot read the bucke
 # object the artifact would move, even if another pointer is still missing.
 while IFS=$'\t' read -r _ path; do
   case "$path" in
-    desktop/channels/stable.json|desktop/stable/appcast-*.xml|android/stable/latest.json) ;;
+    desktop/channels/stable.json|desktop/stable/appcast-*.xml|desktop/dev/appcast-*.xml|android/stable/latest.json) ;;
     *) continue ;;
   esac
   grep -qxF "$path" "$PLAN.objects" || continue
