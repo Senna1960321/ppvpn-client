@@ -117,16 +117,14 @@ class _PhoneNodesState extends State<PhoneNodes> {
           for (final node in nodes)
             if ((node.exitRegion ?? '').isNotEmpty) node.exitRegion!,
         }.toList();
-        // A single named region can coexist with unlabelled nodes. Only
-        // filter while the user has a way to switch back to All.
+        // When the chips disappear, reset to All so a later refresh cannot
+        // silently reapply the filter. The empty loading state returns above.
         final showRegions = regions.length > 1;
-        if (_region != null && !regions.contains(_region)) _region = null;
+        if (!showRegions || !regions.contains(_region)) _region = null;
         final query = _query.trim().toLowerCase();
         final shown = [
           for (final node in nodes)
-            if ((!showRegions ||
-                    _region == null ||
-                    node.exitRegion == _region) &&
+            if ((_region == null || node.exitRegion == _region) &&
                 (query.isEmpty ||
                     nodeTitle(node).toLowerCase().contains(query) ||
                     (nodeEntryLabel(node) ?? '').toLowerCase().contains(

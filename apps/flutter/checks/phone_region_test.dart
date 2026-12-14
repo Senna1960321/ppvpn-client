@@ -150,6 +150,32 @@ void main() {
     expect(find.text(S.current('noMatches')), findsNothing);
   });
 
+  testWidgets('a hidden filter stays cleared when a second region returns', (
+    tester,
+  ) async {
+    await selectHongKong(tester);
+    final unknown = node('unknown', 'Unknown node', null);
+    app.nodes.value = [hongKong, unknown];
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText), 'Unknown');
+    await tester.pumpAndSettle();
+    expect(find.text('Unknown node'), findsOneWidget);
+
+    app.nodes.value = [hongKong, tokyo, unknown];
+    await tester.pumpAndSettle();
+    expect(find.text(S.current('allRegions')), findsWidgets);
+    expect(find.text('Unknown node'), findsOneWidget);
+    expect(find.text(S.current('noMatches')), findsNothing);
+    expect(find.text('Hong Kong node'), findsNothing);
+    expect(find.text('Tokyo node'), findsNothing);
+
+    await tester.enterText(find.byType(EditableText), '');
+    await tester.pumpAndSettle();
+    expect(find.text('Hong Kong node'), findsOneWidget);
+    expect(find.text('Tokyo node'), findsOneWidget);
+    expect(find.text('Unknown node'), findsOneWidget);
+  });
+
   testWidgets('clearing a removed region preserves the search query', (
     tester,
   ) async {
