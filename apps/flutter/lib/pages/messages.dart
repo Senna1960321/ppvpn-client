@@ -27,6 +27,17 @@ import '../strings.dart';
 import '../theme.dart';
 import '../widgets.dart';
 
+/// The outgoing page can still be mounted during the shell's cross-fade.
+/// Leave a click queued for the next inbox instead of opening it there.
+class InboxClickScope extends InheritedWidget {
+  const InboxClickScope({super.key, required this.active, required super.child});
+
+  final bool active;
+
+  @override
+  bool updateShouldNotify(InboxClickScope oldWidget) => active != oldWidget.active;
+}
+
 class MessagesPage extends StatefulWidget {
   const MessagesPage({super.key, required this.app});
 
@@ -94,7 +105,10 @@ class _MessagesPageState extends State<MessagesPage> {
     _push = null;
   });
 
-  void _onOpenRequest() => unawaited(_openRequested());
+  void _onOpenRequest() {
+    if (context.getInheritedWidgetOfExactType<InboxClickScope>()?.active == false) return;
+    unawaited(_openRequested());
+  }
 
   /// A notification click's message: found in the list (loading pages as
   /// needed), else its push, read-only.
