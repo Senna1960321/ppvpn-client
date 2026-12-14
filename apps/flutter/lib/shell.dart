@@ -195,7 +195,10 @@ class _PageSwitch extends StatelessWidget {
       builder: (context, child) => Transform.translate(
         // Only the page coming in rises.
         offset: Offset(0, animation.status == AnimationStatus.reverse ? 0 : (1 - animation.value) * Tokens.pageRise),
-        child: Opacity(opacity: animation.value, child: child),
+        child: InboxClickScope(
+          active: animation.status != AnimationStatus.reverse,
+          child: Opacity(opacity: animation.value, child: child),
+        ),
       ),
       child: child,
     ),
