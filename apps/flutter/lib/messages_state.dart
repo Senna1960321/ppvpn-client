@@ -99,6 +99,7 @@ class MessagesState {
 
   /// The failed load was a further page (retry loads it again).
   bool _failedMore = false;
+  bool get failedMore => view.value.failed && _failedMore;
 
   /// The loads in flight, for [locate] to wait on.
   Future<void>? _reloading;
