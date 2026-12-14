@@ -86,8 +86,8 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
             CupertinoSliverRefreshControl(onRefresh: messages.reload),
             SliverPadding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-              sliver: SliverToBoxAdapter(
-                child: ValueListenableBuilder(
+              sliver: _inboxHeader(
+                ValueListenableBuilder(
                   valueListenable: widget.app.snapshot,
                   builder: (context, snapshot, _) {
                     final unread = widget.app.fixed
@@ -254,6 +254,15 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
     },
   );
 }
+
+// A pushed route sits outside the tab shell's text scaling limit. Apply
+// the same limit to the fixed-height header controls only.
+Widget _inboxHeader(Widget child) => SliverToBoxAdapter(
+  child: MediaQuery.withClampedTextScaling(
+    maxScaleFactor: Tokens.phoneTextMax,
+    child: child,
+  ),
+);
 
 class _MessageDetail extends StatelessWidget {
   const _MessageDetail({
