@@ -177,6 +177,9 @@ class _PhoneNodesState extends State<PhoneNodes> {
             ),
             Expanded(
               child: CustomScrollView(
+                // A different region starts a new list. Updates within the
+                // same region should leave the reader's position intact.
+                key: ValueKey(_region),
                 physics: const BouncingScrollPhysics(
                   parent: AlwaysScrollableScrollPhysics(),
                 ),
