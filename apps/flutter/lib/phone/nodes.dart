@@ -9,6 +9,7 @@
 import '../icons.dart';
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart' show CupertinoSliverRefreshControl;
 import 'package:flutter/services.dart';
@@ -145,6 +146,7 @@ class _PhoneNodesState extends State<PhoneNodes> {
               node,
         ];
         final padding = phoneScrollPadding(context);
+        final keyboard = MediaQuery.viewInsetsOf(context).bottom;
         // Keep every node in its original region and position.
         final groups = <String, List<rust.UiNode>>{};
         final counts = <String, int>{};
@@ -191,7 +193,13 @@ class _PhoneNodesState extends State<PhoneNodes> {
                 slivers: [
                   CupertinoSliverRefreshControl(onRefresh: app.refreshNodes),
                   SliverPadding(
-                    padding: padding.copyWith(top: 0),
+                    padding: padding.copyWith(
+                      top: 0,
+                      bottom: math.max(
+                        padding.bottom,
+                        keyboard + Tokens.phonePadding,
+                      ),
+                    ),
                     sliver: shown.isEmpty
                         ? SliverToBoxAdapter(
                             child: Padding(
