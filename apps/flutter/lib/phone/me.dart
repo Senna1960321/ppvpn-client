@@ -478,9 +478,34 @@ class _TeamChoices extends StatefulWidget {
 class _TeamChoicesState extends State<_TeamChoices> {
   String? _pending;
   String? _failedTeam;
+  String? _current;
+
+  @override
+  void initState() {
+    super.initState();
+    _current = widget.current;
+    widget.app.snapshot.addListener(_syncSelection);
+  }
+
+  @override
+  void dispose() {
+    widget.app.snapshot.removeListener(_syncSelection);
+    super.dispose();
+  }
+
+  // The switch result and the team snapshot arrive independently. A failed
+  // profile refresh can reach the picker before the new team does.
+  void _syncSelection() {
+    final team = widget.app.snapshot.value.teamId;
+    if (team == _current) return;
+    setState(() {
+      _current = team;
+      _failedTeam = null;
+    });
+  }
 
   Future<void> _select(String id) async {
-    if (_pending != null) return;
+    if (_pending != null || _current == id) return;
     setState(() {
       _pending = id;
       _failedTeam = null;
@@ -493,7 +518,7 @@ class _TeamChoicesState extends State<_TeamChoices> {
     }
     setState(() {
       _pending = null;
-      _failedTeam = switched ? null : id;
+      _failedTeam = switched || _current == id ? null : id;
     });
   }
 
@@ -501,7 +526,7 @@ class _TeamChoicesState extends State<_TeamChoices> {
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
     final teams = widget.teams;
-    final current = widget.current;
+    final current = _current;
     return Container(
       clipBehavior: Clip.antiAlias,
       decoration: t.phoneCardDecoration(),
