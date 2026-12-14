@@ -27,7 +27,7 @@
 `tools/desktop/ci/build-macos-native.sh`（经 `package-macos.sh`）和 `package-windows.ps1` 打包，
 更新源和签名沿用原生版，已装的原生版原地升级。macOS 更新归档改为 ZIP，首次安装仍用 .pkg。原生版已删除（#522），macOS 只留推送代理和打包。
 
-- 每次合入 main：`macos`（每个架构一个 ZIP 和 .pkg）、`windows`（NSIS）构建桌面安装包，不读任何密钥
+- 每次合入 main：`macos`（arm64 的 ZIP 和 .pkg）、`windows`（NSIS）构建桌面安装包，不读任何密钥
   （Windows 不签名、macOS ad-hoc 签名、没有更新签名），同时 `cli-linux`（`x86_64`/`aarch64`）与 `cli-macos` 构建 `ppvpn-cli` `tar.gz` 归档，作为 workflow artifact。什么都不发布。
 - 手动触发 `channel=stable`：在 tag `vX.Y.Z`（0.6.0 及以后；桌面端、CLI 和引擎同一个版本、同一个 Release）上，
   经 `desktop-release-approval` 审批，在 `desktop-release-stable` 里构建并签名，`release-files` 整体核对，

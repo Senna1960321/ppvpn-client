@@ -113,24 +113,6 @@ class UploadSite(unittest.TestCase):
         objects = self.bucket / "objects"
         return sorted(str(p.relative_to(objects)) for p in objects.rglob("*") if p.is_file())
 
-    def test_plan_puts_immutable_apk_before_mutable_pointers_without_credentials(self):
-        result = self.run_script("--plan", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        lines = result.stdout.splitlines()
-        self.assertTrue(lines[0].startswith("1  public, max-age=31536000, immutable"))
-        self.assertTrue(lines[0].endswith(APK))
-        self.assertTrue(all(line.startswith("6  no-cache") for line in lines[1:]))
-        self.assertEqual(self.calls("put-object"), [])
-
-    def test_upload_orders_apk_before_feed_and_sets_apk_content_type(self):
-        result = self.run_script()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        puts = self.calls("put-object")
-        self.assertEqual([p["--key"] for p in puts], [APK, FEED, POINTER])
-        self.assertEqual(puts[0]["--content-type"], "application/vnd.android.package-archive")
-        self.assertEqual(puts[0]["--cache-control"], "public, max-age=31536000, immutable")
-        self.assertTrue(all(p["--cache-control"] == "no-cache" for p in puts[1:]))
-
     def test_macos_update_archives_upload_before_pointers_with_their_content_types(self):
         names = {
             "desktop/stable/0.7.5/123/PPVPN-macos-arm64.zip": "application/zip",
@@ -152,6 +134,24 @@ class UploadSite(unittest.TestCase):
         self.assertTrue(all(p["--cache-control"] == "public, max-age=31536000, immutable"
                             for p in archives))
         self.assertEqual(old.read_bytes(), b"prior release")
+
+    def test_plan_puts_immutable_apk_before_mutable_pointers_without_credentials(self):
+        result = self.run_script("--plan", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertTrue(lines[0].startswith("1  public, max-age=31536000, immutable"))
+        self.assertTrue(lines[0].endswith(APK))
+        self.assertTrue(all(line.startswith("6  no-cache") for line in lines[1:]))
+        self.assertEqual(self.calls("put-object"), [])
+
+    def test_upload_orders_apk_before_feed_and_sets_apk_content_type(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        puts = self.calls("put-object")
+        self.assertEqual([p["--key"] for p in puts], [APK, FEED, POINTER])
+        self.assertEqual(puts[0]["--content-type"], "application/vnd.android.package-archive")
+        self.assertEqual(puts[0]["--cache-control"], "public, max-age=31536000, immutable")
+        self.assertTrue(all(p["--cache-control"] == "no-cache" for p in puts[1:]))
 
     def test_existing_apk_with_different_bytes_refuses_all_uploads(self):
         path = self.existing(b"different APK already published")
