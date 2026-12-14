@@ -30,8 +30,7 @@
 - 每次合入 main：`macos`（每个架构一个 ZIP 和 .pkg）、`windows`（NSIS）构建桌面安装包，不读任何密钥
   （Windows 不签名、macOS ad-hoc 签名、没有更新签名），同时 `cli-linux`（`x86_64`/`aarch64`）与 `cli-macos` 构建 `ppvpn-cli` `tar.gz` 归档，作为 workflow artifact。什么都不发布。
 - 手动触发 `channel=stable`：在 tag `vX.Y.Z`（0.6.0 及以后；桌面端、CLI 和引擎同一个版本、同一个 Release）上，
-  经 `desktop-release-approval` 审批，在 `desktop-release-stable` 里构建并签名（macOS 的 arm64 和 x86_64 各一份 ZIP 和 .pkg），
-  `release-files` 整体核对，
+  经 `desktop-release-approval` 审批，在 `desktop-release-stable` 里构建并签名，`release-files` 整体核对，
   `publish` 发 GitHub Release，`site` 重建更新站点，`site-deploy` 上传到 R2（`https://pkg.peakpassvpn.com`）。
   `rehearsal` 只出草稿 Release 和站点 artifact `site`，不上传。
 - 手动触发 `channel=dev`：在 main 上、`desktop-release-dev` 里构建，从不发布。

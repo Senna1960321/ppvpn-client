@@ -275,11 +275,10 @@ build, and checks the heartbeat every five minutes, with `launchctl
 kickstart` and a rate-limited re-registration.
 
 CI (job `flutter`, macOS) packages the arm64 slice ad-hoc with the client
-and the helpers in debug. It checks the bundle, the signatures, the ZIP,
-the expanded `.pkg` and release-meta. release.yml's `macos` job builds the
-app universal (`MACOS_ARCHS="arm64 x86_64"`) and packages both
-architectures through `tools/desktop/ci/build-macos-native.sh`
-(`PPVPN_FLUTTER_BUNDLE`), with the release's signing and Sparkle keys.
+and the helpers in debug. It checks the bundle, the signatures, the update
+archive, the expanded `.pkg` and release-meta. The `macos` job in `release.yml`
+packages each architecture separately through `tools/desktop/ci/build-macos-native.sh`
+(`PPVPN_FLUTTER_BUNDLE`). A merge builds arm64. Manual runs build arm64 and x86_64.
 
 ## Windows installer
 
