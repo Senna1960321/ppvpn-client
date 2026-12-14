@@ -514,6 +514,8 @@ class RouteLine extends StatelessWidget {
     final t = Tokens.of(context);
     final tone = connected ? t.ok : t.accent;
     final reached = current + 1;
+    Widget label(Widget child) => compact ? child : Flexible(child: child);
+
     Widget hop(
       String text, {
       IconData? icon,
@@ -521,7 +523,8 @@ class RouteLine extends StatelessWidget {
       bool wait = false,
       bool mono = false,
     }) => Container(
-      height: compact ? 24 : 26,
+      height: compact ? 24 : null,
+      constraints: compact ? null : const BoxConstraints(minHeight: 26),
       padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 10),
       decoration: BoxDecoration(
         color: wait ? null : t.hop,
@@ -537,47 +540,80 @@ class RouteLine extends StatelessWidget {
             Icon(icon, size: 13, color: wait ? t.t3 : t.t2),
             const SizedBox(width: 6),
           ],
-          Text(
-            text,
-            style: compact
-                ? (mono
-                          ? t.monoText(
-                              11,
-                              weight: FontWeight.w600,
-                              color: lit ? tone : (wait ? t.t3 : t.t2),
-                            )
-                          : t.label)
-                      .copyWith(color: lit ? tone : (wait ? t.t3 : t.t2))
-                : mono
-                ? t.monoText(
-                    12,
-                    weight: FontWeight.w500,
-                    color: lit ? tone : (wait ? t.t3 : t.t2),
-                  )
-                : t.note.copyWith(
-                    fontWeight: FontWeight.w500,
-                    color: wait ? t.t3 : t.t2,
-                  ),
+          label(
+            Text(
+              text,
+              style: compact
+                  ? (mono
+                            ? t.monoText(
+                                11,
+                                weight: FontWeight.w600,
+                                color: lit ? tone : (wait ? t.t3 : t.t2),
+                              )
+                            : t.label)
+                        .copyWith(color: lit ? tone : (wait ? t.t3 : t.t2))
+                  : mono
+                  ? t.monoText(
+                      12,
+                      weight: FontWeight.w500,
+                      color: lit ? tone : (wait ? t.t3 : t.t2),
+                    )
+                  : t.note.copyWith(
+                      fontWeight: FontWeight.w500,
+                      color: wait ? t.t3 : t.t2,
+                    ),
+            ),
           ),
         ],
       ),
     );
-    Widget link(bool wait) => Flexible(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: compact ? 22 : 72),
-        child: Container(
-          height: 2,
-          margin: EdgeInsets.symmetric(horizontal: compact ? 3 : 4),
-          child: CustomPaint(
-            painter: _Dashes(
-              wait ? t.t3.withValues(alpha: 0.4) : tone.withValues(alpha: 0.55),
-              wait,
-            ),
+    // Keep a connector with its destination when desktop labels wrap.
+    List<Widget> via(bool wait, Widget destination) {
+      final dash = Container(
+        height: 2,
+        margin: EdgeInsets.symmetric(horizontal: compact ? 3 : 4),
+        child: CustomPaint(
+          painter: _Dashes(
+            wait ? t.t3.withValues(alpha: 0.4) : tone.withValues(alpha: 0.55),
+            wait,
           ),
         ),
-      ),
-    );
+      );
+      if (compact) {
+        return [
+          Flexible(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 22),
+              child: dash,
+            ),
+          ),
+          destination,
+        ];
+      }
+      return [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(width: 24, child: dash),
+            Flexible(child: destination),
+          ],
+        ),
+      ];
+    }
+
     final shown = lines.take(3).toList();
+    final path = [
+      hop(S.current('thisDevice'), icon: AppIcons.monitor),
+      for (var i = 0; i < shown.length; i++)
+        ...via(
+          i >= reached,
+          hop(shown[i], lit: i < reached, wait: i >= reached, mono: true),
+        ),
+      ...via(
+        !connected,
+        hop(S.current('internet'), icon: AppIcons.globe, wait: !connected),
+      ),
+    ];
     return Semantics(
       label: [
         S.current('thisDevice'),
@@ -585,20 +621,13 @@ class RouteLine extends StatelessWidget {
         S.current('internet'),
       ].join(' → '),
       child: ExcludeSemantics(
-        child: Row(
-          mainAxisAlignment: compact
-              ? MainAxisAlignment.center
-              : MainAxisAlignment.start,
-          children: [
-            hop(S.current('thisDevice'), icon: AppIcons.monitor),
-            for (var i = 0; i < shown.length; i++) ...[
-              link(i >= reached),
-              hop(shown[i], lit: i < reached, wait: i >= reached, mono: true),
-            ],
-            link(!connected),
-            hop(S.current('internet'), icon: AppIcons.globe, wait: !connected),
-          ],
-        ),
+        child: compact
+            ? Row(mainAxisAlignment: MainAxisAlignment.center, children: path)
+            : Wrap(
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: path,
+              ),
       ),
     );
   }
