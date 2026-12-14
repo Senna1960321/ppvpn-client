@@ -136,8 +136,11 @@ fn completion(shell: &str, out: &mut Printer) -> std::io::Result<()> {
         "zsh" => clap_complete::Shell::Zsh,
         _ => clap_complete::Shell::Fish,
     };
-    clap_complete::generate(shell, &mut Cli::command(), "ppvpn", out.stdout);
-    Ok(())
+    // The shell generators can panic on a write error. Only the final
+    // write goes to the caller's fallible output stream.
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), "ppvpn", &mut script);
+    out.stdout.write_all(&script)
 }
 
 fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer) -> Result<()> {
