@@ -185,6 +185,31 @@ fn completion_scripts_for_each_shell() {
 }
 
 #[test]
+fn completion_reports_a_closed_output_stream() {
+    struct ClosedPipe;
+    impl std::io::Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "output closed",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for shell in ["bash", "zsh", "fish"] {
+        let args = ["ppvpn", "completion", shell].map(std::ffi::OsString::from);
+        let mut stderr = Vec::new();
+        let code = ppvpn_cli::run(&args, &Home::new().env(), &mut ClosedPipe, &mut stderr);
+        assert_eq!(code, 1, "{shell}");
+        assert_eq!(stderr, b"Error: output closed\n", "{shell}");
+    }
+}
+
+#[test]
 fn mode_defaults_to_rules_and_persists() {
     let home = Home::new();
     let out = home.run(&["mode"]);
