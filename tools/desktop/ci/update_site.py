@@ -337,6 +337,7 @@ def build(assets, tag, channel, download_base, site_base, out, current=None, all
         if not url.startswith("https://"):
             raise Refused(f"--{name} is not an https URL")
     metas = load_release(assets)
+    pointer = build_pointer(metas, tag, channel, download_base, site_base, installers_on_site)
     copies = {}
     if installers_on_site:
         for platform in SPARKLE:
@@ -344,15 +345,13 @@ def build(assets, tag, channel, download_base, site_base, out, current=None, all
             source = os.path.join(assets, meta["file"])
             if not os.path.isfile(source):
                 raise Refused(f"{platform}: {meta['file']} is missing: --installers-on-site puts it in the site")
-            build_number = meta["build"][len(meta["version"]) + 1:]
-            copies[installer_path(channel, meta["version"], build_number, meta["file"])] = source
+            copies[installer_path(channel, pointer["version"], pointer["build"], meta["file"])] = source
             package = signed_package(meta)
             if package:
                 source = os.path.join(assets, package)
                 if not os.path.isfile(source):
                     raise Refused(f"{platform}: {package} is missing: --installers-on-site puts it in the site")
-                copies[installer_path(channel, meta["version"], build_number, package)] = source
-    pointer = build_pointer(metas, tag, channel, download_base, site_base, installers_on_site)
+                copies[installer_path(channel, pointer["version"], pointer["build"], package)] = source
     if current is not None and not allow_downgrade:
         refuse_downgrade(pointer, current, channel)
     files = {f"desktop/channels/{channel}.json": json.dumps(pointer, indent=2, ensure_ascii=False) + "\n"}
