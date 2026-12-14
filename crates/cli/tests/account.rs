@@ -709,3 +709,37 @@ fn team_lists_and_switches() {
         "{after_login:?}"
     );
 }
+
+#[test]
+fn login_accepts_relative_verification_uri_and_prints_configured_origin() {
+    let backend = Backend::serve(|_| {
+        vec![
+            (
+                200,
+                json!({
+                    "device_code": fake("device"),
+                    "user_code": "ABCD-EFGH",
+                    "verification_uri": "/dashboard/device/authorize",
+                    "verification_uri_complete": "/dashboard/device/authorize?user_code=ABCD-EFGH",
+                    "expires_in": 600,
+                    "interval": 1,
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                json!({"status": "authorized", "refresh_token": fake("pending")}).to_string(),
+            ),
+            token_set(),
+            user(),
+        ]
+    });
+    let cli = Cli::new(&backend.base);
+    let out = cli.run(&["--json", "login", "--no-browser"]);
+    assert_eq!(out.code, 0, "login failed: {}", out.stderr);
+    let expected = format!(
+        "{}/dashboard/device/authorize?user_code=ABCD-EFGH",
+        backend.base
+    );
+    assert!(out.stderr.contains(&expected), "stderr was: {}", out.stderr);
+}

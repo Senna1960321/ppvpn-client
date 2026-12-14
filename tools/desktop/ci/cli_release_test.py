@@ -25,28 +25,32 @@ class CliStages(unittest.TestCase):
         self.log = self.root / "calls"
         self.command("cargo", '''
 if [ "$1" = metadata ]; then
-  echo '{"packages":[{"name":"ppvpn-cli","version":"0.7.4"}]}'
+  printf '{"packages":[{"name":"ppvpn-cli","version":"0.7.4"}],"target_directory":"%s"}' "${CARGO_TARGET_DIR:-$PWD/target}"
   exit 0
 fi
 echo "cargo-build $PPVPN_BUILD_PROFILE $PPVPN_VERSION" >> "$CALLS"
 [ "$NO_BUILD" != 1 ] || exit 77
 while [ "$1" != --target ]; do shift; done
-mkdir -p "target/$2/release"
-printf '#!/bin/sh\\necho "ppvpn 0.7.4"\\n' > "target/$2/release/ppvpn"
-chmod 755 "target/$2/release/ppvpn"
+mkdir -p "${CARGO_TARGET_DIR:-$PWD/target}/$2/release"
+printf '#!/bin/sh\\necho "ppvpn 0.7.4"\\n' > "${CARGO_TARGET_DIR:-$PWD/target}/$2/release/ppvpn"
+chmod 755 "${CARGO_TARGET_DIR:-$PWD/target}/$2/release/ppvpn"
 ''')
         # All calls beyond the unsigned build are tripwires. A package run
         # must reach lipo using the hand-off, without invoking cargo build.
-        self.command("lipo", 'echo lipo >> "$CALLS"; exit 73')
+        self.command("lipo", '''
+for arg in "$@"; do
+  case "$arg" in */release/ppvpn) test -x "$arg" || exit 72 ;; esac
+done
+echo lipo >> "$CALLS"
+exit 73
+''')
         for cmd in ("security", "codesign", "xcrun"):
             self.command(cmd, 'echo forbidden-signing >> "$CALLS"; exit 74')
-        # Avoid a new Python dependency in the existing unittest job.
-        self.command("jq", "cat >/dev/null; echo 0.7.4")
         self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
                     "CALLS": str(self.log), "CHANNEL": "stable", "VERSION": "0.7.4",
                     "PPVPN_API_BASE_DEFAULT": "https://api.example.test",
                     "NO_BUILD": "0"}
-        for key in ("MACOS_SIGNING_P12_BASE64", "MACOS_SIGNING_P12_PASSWORD",
+        for key in ("CARGO_TARGET_DIR", "MACOS_SIGNING_P12_BASE64", "MACOS_SIGNING_P12_PASSWORD",
                     "ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_KEY_P8"):
             self.env.pop(key, None)
 
@@ -77,6 +81,16 @@ chmod 755 "target/$2/release/ppvpn"
         self.assertNotIn("lipo", self.calls())
         self.assertNotIn("forbidden-signing", self.calls())
         self.assertFalse((self.root / "dist").exists())
+
+    def test_stages_use_the_target_directory_reported_by_cargo(self):
+        output = self.root / "CLI builds"
+        result = self.invoke("build", CARGO_TARGET_DIR=str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "target").exists())
+        self.log.write_text("")
+        result = self.invoke("package", CARGO_TARGET_DIR=str(output), NO_BUILD="1")
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(self.calls(), "lipo\n")
 
     def test_package_consumes_built_slices_without_compiling(self):
         self.assertEqual(self.invoke("build").returncode, 0)

@@ -8,6 +8,8 @@
 // enhanced mode is step 2). Appearance, language and the override are the
 // app's own (settings.dart); the routing mode is the client's.
 
+import '../icons.dart';
+
 import 'dart:async';
 import 'dart:io';
 
@@ -113,7 +115,7 @@ class _General extends StatelessWidget {
         ValueListenableBuilder(
           valueListenable: Settings.appearance,
           builder: (context, appearance, _) => SettingRow(
-            icon: FLucideIcons.sunMoon,
+            icon: AppIcons.sunMoon,
             title: s('appearance'),
             trailing: Segmented(
               label: s('appearance'),
@@ -130,7 +132,7 @@ class _General extends StatelessWidget {
         ValueListenableBuilder(
           valueListenable: Settings.language,
           builder: (context, language, _) => SettingRow(
-            icon: FLucideIcons.languages,
+            icon: AppIcons.languages,
             title: s('language'),
             divider: true,
             trailing: Segmented(
@@ -147,7 +149,7 @@ class _General extends StatelessWidget {
           ),
         ),
         SettingRow(
-          icon: FLucideIcons.split,
+          icon: AppIcons.split,
           title: s('routing'),
           divider: true,
           trailing: Segmented(
@@ -158,7 +160,7 @@ class _General extends StatelessWidget {
           ),
         ),
         const _LaunchAtLogin(),
-        const _Version(),
+        const VersionSettings(),
       ],
     );
   }
@@ -214,7 +216,7 @@ class _LaunchAtLoginState extends State<_LaunchAtLogin> with WindowListener {
       builder: (context, state, _) => Column(
         children: [
           SettingRow(
-            icon: FLucideIcons.power,
+            icon: AppIcons.power,
             title: s('launchAtLogin'),
             divider: true,
             trailing: TriSwitch(
@@ -226,7 +228,7 @@ class _LaunchAtLoginState extends State<_LaunchAtLogin> with WindowListener {
           if (state.needsApproval)
             _SubRow(
               children: [
-                Icon(FLucideIcons.circleAlert, size: 14, color: t.warn),
+                Icon(AppIcons.circleAlert, size: 14, color: t.warn),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(s(Platform.isWindows ? 'winLaunchApprove' : 'launchApprove'), style: t.note),
@@ -258,11 +260,11 @@ class _LaunchAtLoginState extends State<_LaunchAtLogin> with WindowListener {
   }
 }
 
-/// The version, with 「检查更新…」 where the app checks; the
-/// automatic-check switch where it installs updates; on Linux the newer
+/// The version, with 「检查更新…」 where the app checks; the 「自动更新」
+/// switch where it installs updates (#548); on Linux the newer
 /// build's notice with the upgrade command, and how a check ended.
-class _Version extends StatelessWidget {
-  const _Version();
+class VersionSettings extends StatelessWidget {
+  const VersionSettings({super.key});
 
   @override
   Widget build(BuildContext context) {
@@ -270,26 +272,35 @@ class _Version extends StatelessWidget {
     final s = S.current;
     return Column(
       children: [
-        SettingRow(
-          icon: FLucideIcons.info,
-          title: s('versionT'),
-          divider: true,
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _Value(Settings.version.isEmpty ? '—' : Settings.version, mono: true),
-              if (Updates.installs || Updates.notices) ...[
-                const SizedBox(width: 8),
-                Button(
-                  kind: ButtonKind.text,
-                  height: Tokens.smallButtonHeight,
-                  fontSize: 12,
-                  label: s('checkUpdates'),
-                  onPress: () => unawaited(Updates.check()),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final narrow = constraints.maxWidth < 420;
+            final canCheck = Updates.installs || Updates.notices;
+            final checkButton = Button(
+              kind: ButtonKind.text,
+              height: Tokens.smallButtonHeight,
+              fontSize: 12,
+              label: s('checkUpdates'),
+              onPress: () => unawaited(Updates.check()),
+            );
+            return Column(
+              children: [
+                SettingRow(
+                  icon: AppIcons.info,
+                  title: s('versionT'),
+                  divider: true,
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _Value(Settings.version.isEmpty ? '—' : Settings.version, mono: true),
+                      if (canCheck && !narrow) ...[const SizedBox(width: 8), checkButton],
+                    ],
+                  ),
                 ),
+                if (canCheck && narrow) _SubRow(children: [const Spacer(), checkButton]),
               ],
-            ],
-          ),
+            );
+          },
         ),
         ValueListenableBuilder(
           valueListenable: Updates.notice,
@@ -297,44 +308,84 @@ class _Version extends StatelessWidget {
               ? ValueListenableBuilder(
                   valueListenable: Updates.checked,
                   builder: (context, checked, _) => switch (checked) {
-                    CheckResult.upToDate => _SubRow(children: [Text(s('upToDate'), style: t.note)]),
+                    CheckResult.upToDate => _SubRow(
+                      children: [Expanded(child: Text(s('upToDate'), style: t.note))],
+                    ),
                     CheckResult.failed => _SubRow(
-                      children: [Text(s('updCheckFailT'), style: t.note.copyWith(color: t.bad))],
+                      children: [
+                        Expanded(
+                          child: Text(s('updCheckFailT'), style: t.note.copyWith(color: t.bad)),
+                        ),
+                      ],
                     ),
                     _ => const SizedBox.shrink(),
                   },
                 )
               : _SubRow(
                   children: [
-                    Icon(FLucideIcons.arrowDown, size: 14, color: t.accent),
+                    Icon(AppIcons.arrowDown, size: 14, color: t.accent),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(s('updAvailT', {'v': notice.version}), style: t.note),
-                          Text(s('updAvailD'), style: t.note),
-                          Text(notice.command, style: t.monoText(12, color: t.t2)),
+                          if (notice.command != null) ...[
+                            Text(s('updAvailD'), style: t.note),
+                            Text(notice.command!, style: t.monoText(12, color: t.t2)),
+                          ],
                         ],
                       ),
                     ),
                     const SizedBox(width: 8),
-                    CopyButton(text: notice.command, label: s('copyCommand')),
+                    if (notice.command != null)
+                      CopyButton(text: notice.command!, label: s('copyCommand'))
+                    else
+                      ValueListenableBuilder(
+                        valueListenable: Updates.busy,
+                        builder: (context, busy, _) => Button(
+                          kind: ButtonKind.primary,
+                          label: s(busy ? 'apkDownloading' : 'apkInstall'),
+                          onPress: busy ? null : () => unawaited(Updates.installApk()),
+                        ),
+                      ),
                   ],
                 ),
         ),
         ValueListenableBuilder(
-          valueListenable: Updates.autoCheck,
-          builder: (context, autoCheck, _) => autoCheck == null
+          valueListenable: Updates.installPermission,
+          builder: (context, needed, _) => needed
+              ? _SubRow(
+                  children: [Expanded(child: Text(s('apkPermission'), style: t.note))],
+                )
+              : const SizedBox.shrink(),
+        ),
+        ValueListenableBuilder(
+          valueListenable: Updates.checked,
+          builder: (context, checked, _) =>
+              checked == CheckResult.failed && Updates.notice.value?.command == null && Updates.notice.value != null
+              ? _SubRow(
+                  children: [
+                    Expanded(
+                      child: Text(s('apkInstallFailed'), style: t.note.copyWith(color: t.bad)),
+                    ),
+                  ],
+                )
+              : const SizedBox.shrink(),
+        ),
+        ValueListenableBuilder(
+          valueListenable: Updates.autoUpdate,
+          builder: (context, autoUpdate, _) => autoUpdate == null
               ? const SizedBox.shrink()
               : SettingRow(
-                  icon: FLucideIcons.calendarClock,
+                  icon: AppIcons.calendarClock,
                   title: s('autoUpdate'),
+                  description: s('autoUpdateD'),
                   divider: true,
                   trailing: TriSwitch(
                     label: s('autoUpdate'),
-                    state: autoCheck ? SwitchState.on : SwitchState.off,
-                    onChanged: (enabled) => unawaited(Updates.setAutoCheck(enabled)),
+                    state: autoUpdate ? SwitchState.on : SwitchState.off,
+                    onChanged: (enabled) => unawaited(Updates.setAutoUpdate(enabled)),
                   ),
                 ),
         ),
@@ -376,21 +427,21 @@ class _Account extends StatelessWidget {
     return _Group(
       title: s('account'),
       children: [
-        SettingRow(icon: FLucideIcons.user, title: s('user'), trailing: _Value(snapshot.accountName ?? '—')),
+        SettingRow(icon: AppIcons.user, title: s('user'), trailing: _Value(snapshot.accountName ?? '—')),
         SettingRow(
-          icon: FLucideIcons.users,
+          icon: AppIcons.users,
           title: s('team'),
           divider: true,
           trailing: _Value(snapshot.teamName ?? '—'),
         ),
         SettingRow(
-          icon: FLucideIcons.calendar,
+          icon: AppIcons.calendar,
           title: s('expires'),
           divider: true,
           trailing: _Value(_date(snapshot.expiresAt), mono: true),
         ),
         SettingRow(
-          icon: FLucideIcons.logOut,
+          icon: AppIcons.logOut,
           title: s('signOut'),
           divider: true,
           trailing: Button(
@@ -478,7 +529,7 @@ class _Advanced extends StatelessWidget {
         // Development only (#519): release builds neither show nor honour it.
         if (Settings.apiOverrideAllowed) const _ApiOverride(),
         SettingRow(
-          icon: FLucideIcons.server,
+          icon: AppIcons.server,
           title: s('service'),
           description: s('laterStep'),
           divider: true,
@@ -511,7 +562,7 @@ class _Advanced extends StatelessWidget {
         ),
         // Network diagnostics (#521): the DoH comparison only on the press.
         SettingRow(
-          icon: FLucideIcons.globe,
+          icon: AppIcons.globe,
           title: s('diagnostics'),
           description: s('diagnosticsSub'),
           divider: true,
@@ -599,7 +650,7 @@ class _ApiOverrideState extends State<_ApiOverride> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const RowIcon(icon: FLucideIcons.link),
+          const RowIcon(icon: AppIcons.link),
           const SizedBox(width: 14),
           Expanded(
             child: Column(

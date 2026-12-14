@@ -101,6 +101,9 @@ pub(crate) struct Launched {
 /// engine ([`crate::engine::EngineLauncher`]); tests substitute a fake.
 pub(crate) trait CoreLauncher: Send + Sync {
     fn launch(&self) -> BoxFuture<'_, Result<Launched, ClientErrorInfo>>;
+    fn network_changed(&self, _state: ppvpn_core::NetworkState) -> Result<(), ClientErrorInfo> {
+        Ok(())
+    }
 }
 
 /// Shared with the client.
@@ -298,6 +301,13 @@ impl StandardCore {
         }
     }
 
+    pub(crate) fn network_changed(
+        &self,
+        state: ppvpn_core::NetworkState,
+    ) -> Result<(), ClientErrorInfo> {
+        self.inner.launcher.network_changed(state)
+    }
+
     /// Speed test through this core; see [`core_ipc::run_probe`]. Exactly one
     /// result per requested node reaches `on_result` before this returns.
     pub(crate) async fn probe(
@@ -407,6 +417,15 @@ impl Inner {
         )
         .await
         {
+            // A lost response can follow a successful remote apply. Do not
+            // let the old cached mode turn compensation into a no-op.
+            if matches!(&error, core_ipc::CoreCallError::Transport(_)) {
+                if let Ok(mut slot) = self.slot.lock() {
+                    if let Some(running) = slot.running.as_mut() {
+                        running.applied_mode = None;
+                    }
+                }
+            }
             let info = error.info(ErrorCode::StandardCoreFailed);
             return Err(match (started, applied) {
                 // The previous revision keeps serving; report without

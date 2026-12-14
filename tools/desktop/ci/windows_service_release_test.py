@@ -22,6 +22,10 @@ $ErrorActionPreference = "Stop"
 # the handoff, reads it back, and performs all configuration/version checks.
 function cargo {
   Add-Content -LiteralPath $env:PPVPN_TEST_CALLS -Value "cargo $args"
+  if ($args[0] -eq "metadata") {
+    $global:LASTEXITCODE = 0
+    return (@{target_directory = (Join-Path $env:PPVPN_TEST_ROOT "target")} | ConvertTo-Json)
+  }
   $out = Join-Path $env:PPVPN_TEST_ROOT "target/x86_64-pc-windows-msvc/service"
   New-Item -ItemType Directory -Force -Path $out | Out-Null
   foreach ($name in @("ppvpn-service", "ppvpn-service-install", "ppvpn-service-uninstall")) {

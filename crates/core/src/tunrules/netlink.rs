@@ -55,20 +55,20 @@ impl Netlink {
     /// The routes of `table` through link `oif`, both families.
     pub(super) fn routes(&mut self, table: u32, oif: u32) -> io::Result<Vec<Route>> {
         Ok(self
-            .table_routes(table)?
+            .tables_routes(&[table])?
             .iter()
             .filter_map(parse_route)
             .filter(|r| r.oif == oif)
             .collect())
     }
 
-    /// Every route of `table`, as listed (to delete them).
-    fn table_routes(&mut self, table: u32) -> io::Result<Vec<RouteMessage>> {
+    /// Every route of `tables`, as listed (to delete them).
+    fn tables_routes(&mut self, tables: &[u32]) -> io::Result<Vec<RouteMessage>> {
         let request = RouteNetlinkMessage::GetRoute(RouteMessage::default());
         let mut routes = Vec::new();
         for message in self.dump(request)? {
             if let RouteNetlinkMessage::NewRoute(m) = message {
-                if route_table(&m) == table {
+                if tables.contains(&route_table(&m)) {
                     routes.push(m);
                 }
             }
@@ -89,40 +89,52 @@ impl Netlink {
         )
     }
 
-    /// Deletes every rule of either family at a priority in `priorities`,
-    /// and every route of `table`, whatever made them; returns how many.
-    pub(super) fn delete_scope(
-        &mut self,
-        priorities: std::ops::RangeInclusive<u32>,
-        table: u32,
-    ) -> io::Result<usize> {
+    /// Deletes every route of `tables`, whatever made them; returns how many.
+    pub(super) fn delete_tables(&mut self, tables: &[u32]) -> io::Result<usize> {
         let mut deleted = 0;
-        for family in [AddressFamily::Inet, AddressFamily::Inet6] {
-            for priority in priorities.clone() {
-                // A delete with only a priority takes the first rule there.
-                loop {
-                    let mut m = RuleMessage::default();
-                    m.header.family = family;
-                    m.attributes.push(RuleAttribute::Priority(priority));
-                    match self.ack(RouteNetlinkMessage::DelRule(m), NLM_F_REQUEST | NLM_F_ACK) {
-                        Ok(()) => deleted += 1,
-                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-        }
-        for route in self.table_routes(table)? {
+        for route in self.tables_routes(tables)? {
             match self.ack(
                 RouteNetlinkMessage::DelRoute(route),
                 NLM_F_REQUEST | NLM_F_ACK,
             ) {
                 Ok(()) => deleted += 1,
                 // Gone with another (a device's routes go with it).
-                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH | libc::ENODEV)) => {}
                 Err(e) => return Err(e),
             }
         }
+        Ok(deleted)
+    }
+
+    /// Deletes every rule of either family at a priority in `priorities`,
+    /// and every route of `tables`, whatever made them; returns how many.
+    pub(super) fn delete_scope(
+        &mut self,
+        priorities: std::ops::RangeInclusive<u32>,
+        tables: &[u32],
+    ) -> io::Result<usize> {
+        let mut present = std::collections::HashSet::new();
+        for rule in self.rules()? {
+            if priorities.contains(&rule.priority) {
+                present.insert((rule.family, rule.priority));
+            }
+        }
+        let mut deleted = 0;
+        for (family, priority) in present {
+            let family = address_family(family);
+            // A delete with only a priority takes the first rule there.
+            loop {
+                let mut m = RuleMessage::default();
+                m.header.family = family;
+                m.attributes.push(RuleAttribute::Priority(priority));
+                match self.ack(RouteNetlinkMessage::DelRule(m), NLM_F_REQUEST | NLM_F_ACK) {
+                    Ok(()) => deleted += 1,
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        deleted += self.delete_tables(tables)?;
         Ok(deleted)
     }
 

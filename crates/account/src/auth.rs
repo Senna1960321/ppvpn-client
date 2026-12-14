@@ -21,26 +21,54 @@ use serde_json::{json, Value};
 use crate::api::{self, Api, ApiError, UserInfo};
 
 /// Where the backend's browser authorization page may live: on the
-/// configured API base (its scheme, host and port), the host the backend
-/// returns `verification_uri` on (#517). No other host is trusted, and
-/// none is built in.
+/// configured API base's origin (its scheme, host and port), resolved from
+/// either a same-origin URL or a `/`-relative path (#517, #667). No other
+/// host is trusted, and none is built in.
 #[derive(Clone, Debug)]
 pub struct AuthConfig {
     /// The page's accepted paths; the URL must carry exactly one
     /// `user_code` query.
     pub verification_paths: Vec<String>,
+    /// Default compiled-in backend origin (`PPVPN_API_BASE_DEFAULT`), if any.
+    /// Legacy credentials saved without an `api_base` field are accepted only
+    /// when the active API origin matches this origin (unless a CI E2E build
+    /// explicitly enables `allow_loopback_legacy`).
+    pub default_api_base: Option<String>,
+    /// CI end-to-end test builds only: allow legacy `api_base: None` seeds
+    /// when talking to a loopback test server (`127.0.0.1`, `::1`, `localhost`).
+    pub allow_loopback_legacy: bool,
 }
 
 /// The backend's browser authorization page, for every client. Only the
 /// device page: the old `/dashboard/cli/authorize` is refused.
 pub const VERIFICATION_PATHS: &[&str] = &["/dashboard/device/authorize"];
 
+const COMPILED_DEFAULT_API_BASE: Option<&str> = match option_env!("PPVPN_API_BASE_DEFAULT") {
+    Some(base) if !base.is_empty() => Some(base),
+    _ => None,
+};
+
 impl AuthConfig {
     /// The device page ([`VERIFICATION_PATHS`]) on the configured API base.
     pub fn production() -> Self {
         Self {
             verification_paths: VERIFICATION_PATHS.iter().map(|p| p.to_string()).collect(),
+            default_api_base: COMPILED_DEFAULT_API_BASE.map(str::to_string),
+            allow_loopback_legacy: false,
         }
+    }
+
+    /// Overrides the expected default origin for legacy credentials without an
+    /// `api_base` field.
+    pub fn with_default_api_base(mut self, default_api_base: Option<String>) -> Self {
+        self.default_api_base = default_api_base;
+        self
+    }
+
+    /// Allows legacy `api_base: None` seeds against loopback test backends.
+    pub fn with_loopback_legacy(mut self, allow: bool) -> Self {
+        self.allow_loopback_legacy = allow;
+        self
     }
 }
 
@@ -75,6 +103,24 @@ const MIN_REFRESH_TOKEN_LEN: usize = 40;
 /// Real refresh tokens are ~52 bytes. The cap keeps the three-slot blob well
 /// under the smallest platform store limit (Windows Credential Manager, 2560).
 const MAX_REFRESH_TOKEN_LEN: usize = 512;
+const MAX_API_ORIGIN_LEN: usize = 256;
+
+/// Canonical `scheme://host[:non_default_port]` origin for credential binding.
+pub fn normalize_api_origin(raw: &str) -> Option<String> {
+    let url = Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "https" | "http")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str().filter(|h| !h.is_empty())?;
+    let origin = match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    };
+    (origin.len() <= MAX_API_ORIGIN_LEN).then_some(origin)
+}
 
 // ---------------------------------------------------------------------------
 // Credential blob
@@ -82,10 +128,13 @@ const MAX_REFRESH_TOKEN_LEN: usize = 512;
 
 /// Everything persisted through [`CredentialStore::save`], as JSON. An
 /// all-empty blob is never saved; the store entry is deleted instead.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct CredentialBlob {
     #[serde(default = "CredentialBlob::current_version")]
     pub version: u32,
+    /// Canonical origin (`scheme://host[:port]`) these refresh tokens belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
     /// Refresh credential of the active device session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_refresh: Option<String>,
@@ -99,12 +148,26 @@ pub struct CredentialBlob {
     pub pending_refresh: Option<String>,
 }
 
+impl std::fmt::Debug for CredentialBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |slot: &Option<String>| slot.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("CredentialBlob")
+            .field("version", &self.version)
+            .field("api_base", &self.api_base)
+            .field("active_refresh", &redact(&self.active_refresh))
+            .field("pending_activation", &redact(&self.pending_activation))
+            .field("pending_refresh", &redact(&self.pending_refresh))
+            .finish()
+    }
+}
+
 // Manual so a fresh blob carries the current version: the serde default only
 // applies when deserialising.
 impl Default for CredentialBlob {
     fn default() -> Self {
         Self {
             version: Self::current_version(),
+            api_base: None,
             active_refresh: None,
             pending_activation: None,
             pending_refresh: None,
@@ -139,17 +202,66 @@ pub enum Slot {
     PendingRefresh,
 }
 
+#[derive(Clone, Debug, Default)]
+struct OriginPolicy {
+    /// Raw configured API base (`""` only when `Credentials::new` is used
+    /// standalone in unit tests without an `Api` client).
+    raw_current: String,
+    current: Option<String>,
+    default: Option<String>,
+    allow_loopback_legacy: bool,
+}
+
+impl OriginPolicy {
+    fn from_config(api_base: &str, config: &AuthConfig) -> Self {
+        Self {
+            raw_current: api_base.trim().to_string(),
+            current: normalize_api_origin(api_base),
+            default: config
+                .default_api_base
+                .as_deref()
+                .and_then(normalize_api_origin),
+            allow_loopback_legacy: config.allow_loopback_legacy,
+        }
+    }
+
+    fn accepts(&self, blob: &CredentialBlob) -> bool {
+        if self.raw_current.is_empty() {
+            return true;
+        }
+        let Some(current) = self.current.as_deref() else {
+            return false;
+        };
+        match blob.api_base.as_deref() {
+            Some(saved) => normalize_api_origin(saved).as_deref() == Some(current),
+            None => match self.default.as_deref() {
+                Some(default) => {
+                    current == default
+                        || (self.allow_loopback_legacy && api::is_loopback_base(current))
+                }
+                None => true,
+            },
+        }
+    }
+}
+
 /// Write-through cache over the credential store. The blob is read once per
 /// process, so the OS prompts at most once.
 pub struct Credentials {
     platform: Arc<dyn CredentialStore>,
+    policy: OriginPolicy,
     cache: Mutex<Option<CredentialBlob>>,
 }
 
 impl Credentials {
     pub fn new(platform: Arc<dyn CredentialStore>) -> Self {
+        Self::with_policy(platform, OriginPolicy::default())
+    }
+
+    fn with_policy(platform: Arc<dyn CredentialStore>, policy: OriginPolicy) -> Self {
         Self {
             platform,
+            policy,
             cache: Mutex::new(None),
         }
     }
@@ -217,15 +329,32 @@ impl Credentials {
     }
 
     pub fn get(&self, slot: Slot) -> Result<Option<String>, AuthError> {
-        self.with(|blob, _| Ok(blob.slot(slot).clone()))
+        let policy = &self.policy;
+        self.with(|blob, _| {
+            if !blob.is_empty() && !policy.accepts(blob) {
+                tracing::warn!(
+                    "saved credential belongs to another API origin; refusing to use it for the current backend"
+                );
+                return Ok(None);
+            }
+            Ok(blob.slot(slot).clone())
+        })
     }
 
     pub fn set(&self, slot: Slot, value: &str) -> Result<(), AuthError> {
         if value.len() > MAX_REFRESH_TOKEN_LEN {
             return Err(AuthError::Untrusted("credential exceeds the storable size"));
         }
+        let policy = &self.policy;
         self.with(|blob, platform| {
-            let mut next = blob.clone();
+            let mut next = if policy.accepts(blob) {
+                blob.clone()
+            } else {
+                CredentialBlob::default()
+            };
+            if let Some(current) = &policy.current {
+                next.api_base = Some(current.clone());
+            }
             *next.slot(slot) = Some(value.to_string());
             Self::persist(platform, &next)?;
             *blob = next;
@@ -234,8 +363,9 @@ impl Credentials {
     }
 
     pub fn delete(&self, slot: Slot) -> Result<(), AuthError> {
+        let policy = &self.policy;
         self.with(|blob, platform| {
-            if blob.slot(slot).is_none() {
+            if !policy.accepts(blob) || blob.slot(slot).is_none() {
                 return Ok(());
             }
             let mut next = blob.clone();
@@ -366,6 +496,9 @@ pub struct Started {
 struct DeviceCodeResponse {
     device_code: String,
     user_code: String,
+    #[serde(default)]
+    verification_uri: String,
+    #[serde(default)]
     verification_uri_complete: String,
     expires_in: u64,
     interval: u64,
@@ -418,12 +551,40 @@ pub struct Auth {
     credential_lock: tokio::sync::Mutex<()>,
 }
 
+/// Remote cleanup after [`Auth::begin_logout`] attempts to remove credentials.
+/// Owns only the old session's token; it never writes to the credential store.
+pub struct PendingLogout {
+    api: Arc<Api>,
+    refresh: Option<String>,
+    cleared: Result<(), AuthError>,
+}
+
+impl PendingLogout {
+    /// Revoke the old token best effort, then return the saved local-clear result.
+    pub async fn revoke(self) -> Result<(), AuthError> {
+        if let Some(refresh) = self.refresh {
+            if let Err(error) = self
+                .api
+                .post_public::<Value>(
+                    api::PATH_DEVICE_REVOKE,
+                    &json!({ "refresh_token": refresh }),
+                )
+                .await
+            {
+                tracing::warn!("device session revoke failed: {error:?}");
+            }
+        }
+        self.cleared
+    }
+}
+
 impl Auth {
     pub fn new(api: Arc<Api>, store: Arc<dyn CredentialStore>, config: AuthConfig) -> Self {
+        let policy = OriginPolicy::from_config(api.base(), &config);
         Self {
             api,
             config,
-            credentials: Credentials::new(store),
+            credentials: Credentials::with_policy(store, policy),
             flow: Mutex::new(FlowState::default()),
             credential_lock: tokio::sync::Mutex::new(()),
         }
@@ -514,8 +675,9 @@ impl Auth {
         {
             return Err(AuthError::Untrusted("invalid device transaction"));
         }
-        let verification_url = validate_verification_url(
+        let verification_url = validate_device_verification_urls(
             &self.config,
+            &created.verification_uri,
             &created.verification_uri_complete,
             &created.user_code,
             self.api.base(),
@@ -786,24 +948,148 @@ impl Auth {
         }))
     }
 
-    /// Cancel any login, revoke the active session (best effort) and clear
-    /// the saved credentials. Local logout is authoritative: the revoke
-    /// result is only logged.
-    pub async fn logout(&self) -> Result<(), AuthError> {
+    /// Cancel login and clear saved credentials before any network cleanup.
+    /// Like rotation, the caller must hold [`Self::lock`] across this step.
+    pub fn begin_logout(&self) -> PendingLogout {
         self.cancel();
         let active = self.credentials.get(Slot::Active);
-        if let Ok(Some(refresh)) = &active {
-            if let Err(error) = self.revoke(refresh).await {
-                tracing::warn!("device session revoke failed: {error:?}");
-            }
+        let cleared = self.credentials.clear();
+        PendingLogout {
+            api: self.api.clone(),
+            refresh: active.ok().flatten(),
+            cleared,
         }
-        self.credentials.clear()
+    }
+
+    /// Local logout is authoritative; remote revocation is best effort.
+    pub async fn logout(&self) -> Result<(), AuthError> {
+        self.begin_logout().revoke().await
     }
 }
 
 // ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
+
+fn trusted_api_origin(configured_api_base: &str, trust_local: bool) -> Result<Url, AuthError> {
+    let untrusted = AuthError::Untrusted("untrusted verification URL");
+    let Ok(mut base) = Url::parse(configured_api_base.trim()) else {
+        return Err(untrusted);
+    };
+    let scheme_ok = base.scheme() == "https"
+        || (base.scheme() == "http" && (cfg!(debug_assertions) || trust_local));
+    if !scheme_ok
+        || base.host_str().is_none_or(str::is_empty)
+        || !base.username().is_empty()
+        || base.password().is_some()
+    {
+        return Err(untrusted);
+    }
+    base.set_path("/");
+    base.set_query(None);
+    base.set_fragment(None);
+    Ok(base)
+}
+
+fn raw_verification_path_is_clean(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains("//")
+        && !path.bytes().any(|b| b <= b' ' || b == b'\\' || b == b'%')
+        && !path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+/// Resolves `raw` (either a `/`-relative path or an absolute URL) onto
+/// `origin`, checking raw path segments before `Url` normalises dot segments.
+fn parse_same_origin_verification_url(raw: &str, origin: &Url) -> Result<Url, AuthError> {
+    let untrusted = AuthError::Untrusted("untrusted verification URL");
+    if raw.is_empty() || raw.bytes().any(|b| b <= b' ' || b == b'\\' || b == b'#') {
+        return Err(untrusted);
+    }
+    if raw.starts_with('/') {
+        let (raw_path, raw_query) = match raw.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (raw, None),
+        };
+        if !raw_verification_path_is_clean(raw_path) {
+            return Err(untrusted);
+        }
+        let mut url = origin.clone();
+        url.set_path(raw_path);
+        url.set_query(raw_query);
+        return Ok(url);
+    }
+    let before_query = raw.split_once('?').map_or(raw, |(prefix, _)| prefix);
+    let Some((_, after_scheme)) = before_query.split_once("://") else {
+        return Err(untrusted);
+    };
+    let Some(slash) = after_scheme.find('/') else {
+        return Err(untrusted);
+    };
+    if !raw_verification_path_is_clean(&after_scheme[slash..]) {
+        return Err(untrusted);
+    }
+    let Ok(url) = Url::parse(raw) else {
+        return Err(untrusted);
+    };
+    if url.scheme() != origin.scheme()
+        || url.host_str() != origin.host_str()
+        || url.port_or_known_default() != origin.port_or_known_default()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(untrusted);
+    }
+    Ok(url)
+}
+
+fn validate_device_verification_urls(
+    config: &AuthConfig,
+    verification_uri: &str,
+    verification_uri_complete: &str,
+    expected_user_code: &str,
+    configured_api_base: &str,
+    trust_local: bool,
+) -> Result<Url, AuthError> {
+    let untrusted = AuthError::Untrusted("untrusted verification URL");
+    if expected_user_code.trim().is_empty() {
+        return Err(untrusted);
+    }
+    if !verification_uri_complete.is_empty() {
+        let complete = validate_verification_url(
+            config,
+            verification_uri_complete,
+            expected_user_code,
+            configured_api_base,
+            trust_local,
+        )?;
+        if !verification_uri.is_empty() {
+            let origin = trusted_api_origin(configured_api_base, trust_local)?;
+            let page = parse_same_origin_verification_url(verification_uri, &origin)?;
+            if page.query().is_some() || page.path() != complete.path() {
+                return Err(untrusted);
+            }
+        }
+        return Ok(complete);
+    }
+    if verification_uri.is_empty() {
+        return Err(untrusted);
+    }
+    let origin = trusted_api_origin(configured_api_base, trust_local)?;
+    let mut page = parse_same_origin_verification_url(verification_uri, &origin)?;
+    if page.query().is_some()
+        || !config
+            .verification_paths
+            .iter()
+            .any(|path| page.path() == path)
+    {
+        return Err(untrusted);
+    }
+    page.query_pairs_mut()
+        .append_pair("user_code", expected_user_code);
+    Ok(page)
+}
 
 /// `trust_local`: the test switch applies to the (loopback) configured base,
 /// so its own `http` authorization page is trusted.
@@ -815,26 +1101,19 @@ fn validate_verification_url(
     trust_local: bool,
 ) -> Result<Url, AuthError> {
     let untrusted = AuthError::Untrusted("untrusted verification URL");
-    let Ok(url) = Url::parse(raw) else {
+    if expected_user_code.trim().is_empty() {
         return Err(untrusted);
-    };
+    }
     // The configured backend is trusted for everything else already, so its
     // own authorization page is too, and only it. Outside debug builds it
     // must be HTTPS.
-    let configured = Url::parse(configured_api_base.trim())
-        .ok()
-        .is_some_and(|base| {
-            (url.scheme() == "https" || cfg!(debug_assertions) || trust_local)
-                && url.scheme() == base.scheme()
-                && url.host_str() == base.host_str()
-                && url.port_or_known_default() == base.port_or_known_default()
-        });
+    let origin = trusted_api_origin(configured_api_base, trust_local)?;
+    let url = parse_same_origin_verification_url(raw, &origin)?;
     let query = url.query_pairs().collect::<Vec<_>>();
-    if !configured
-        || !config
-            .verification_paths
-            .iter()
-            .any(|path| url.path() == path)
+    if !config
+        .verification_paths
+        .iter()
+        .any(|path| url.path() == path)
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
@@ -1076,6 +1355,8 @@ mod tests {
     fn config() -> AuthConfig {
         AuthConfig {
             verification_paths: vec!["/device/authorize".into(), "/old/authorize".into()],
+            default_api_base: None,
+            allow_loopback_legacy: false,
         }
     }
 
@@ -1162,6 +1443,7 @@ mod tests {
     fn blob_round_trips_and_omits_empty_slots() {
         let blob = CredentialBlob {
             version: 1,
+            api_base: None,
             active_refresh: Some("a".into()),
             pending_activation: None,
             pending_refresh: Some("p".into()),
@@ -1172,6 +1454,8 @@ mod tests {
             r#"{"version":1,"active_refresh":"a","pending_refresh":"p"}"#
         );
         assert_eq!(serde_json::from_str::<CredentialBlob>(&json).unwrap(), blob);
+        let debug_text = format!("{blob:?}");
+        assert!(!debug_text.contains("\"a\"") && debug_text.contains("[REDACTED]"));
     }
 
     #[test]
@@ -1192,7 +1476,13 @@ mod tests {
     #[test]
     fn full_blob_fits_the_smallest_platform_store() {
         let platform = Arc::new(MemoryStore::default());
-        let credentials = Credentials::new(platform.clone());
+        let policy = OriginPolicy {
+            raw_current: format!("https://{}.example.com", "a".repeat(230)),
+            current: Some(format!("https://{}.example.com", "a".repeat(230))),
+            default: None,
+            allow_loopback_legacy: false,
+        };
+        let credentials = Credentials::with_policy(platform.clone(), policy);
         let longest = "x".repeat(MAX_REFRESH_TOKEN_LEN);
         for slot in [Slot::Active, Slot::PendingActivation, Slot::PendingRefresh] {
             credentials.set(slot, &longest).unwrap();
@@ -1265,6 +1555,8 @@ mod tests {
     fn only_the_device_page_is_accepted() {
         let config = AuthConfig {
             verification_paths: VERIFICATION_PATHS.iter().map(|p| p.to_string()).collect(),
+            default_api_base: None,
+            allow_loopback_legacy: false,
         };
         let base = "https://www.example.com";
         let device = "https://www.example.com/dashboard/device/authorize?user_code=ABCD-EFGH";
@@ -1476,7 +1768,7 @@ mod tests {
         assert!(access.is_fresh(Duration::from_secs(60)));
         assert_eq!(
             platform.stored().unwrap(),
-            serde_json::json!({"version": 1, "active_refresh": "rt_active"})
+            serde_json::json!({"version": 1, "api_base": base, "active_refresh": "rt_active"})
         );
         assert_eq!(
             paths.lock().unwrap().as_slice(),
@@ -1529,6 +1821,83 @@ mod tests {
         let error = auth.restore().await.unwrap_err();
         assert!(!error.is_terminal());
         assert_eq!(platform.stored().unwrap()["active_refresh"], "rt_keep");
+    }
+
+    #[tokio::test]
+    async fn interrupted_logout_does_not_restore_credentials_while_revoke_is_pending() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (requested, request_seen) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 4096];
+            let read = socket.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..read])
+                .starts_with("POST /api/v1/auth/device/revoke "));
+            let _ = requested.send(());
+            let _ = released.recv_timeout(Duration::from_secs(5));
+        });
+        let platform = MemoryStore::with_blob(
+            r#"{"version":1,"active_refresh":"rt_a","pending_refresh":"rt_p"}"#,
+        );
+        let account = auth(&base, platform.clone());
+        let logout = tokio::spawn(async move { account.logout().await });
+        tokio::time::timeout(Duration::from_secs(5), request_seen)
+            .await
+            .unwrap()
+            .unwrap();
+        let cleared_before_response = platform.stored().is_none();
+        logout.abort();
+        let _ = logout.await;
+        let _ = release.send(());
+        server.join().unwrap();
+        assert!(
+            cleared_before_response,
+            "logout must clear credentials before awaiting revocation"
+        );
+        assert!(auth(&base, platform).restore().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn logout_reports_local_clear_failure() {
+        struct CannotDelete(Arc<MemoryStore>);
+        impl CredentialStore for CannotDelete {
+            fn load(&self) -> Result<Option<Vec<u8>>, StoreFailure> {
+                self.0.load()
+            }
+            fn save(&self, blob: Vec<u8>) -> Result<(), StoreFailure> {
+                self.0.save(blob)
+            }
+            fn delete(&self) -> Result<(), StoreFailure> {
+                Err(StoreFailure {
+                    locked: true,
+                    message: "locked test store".into(),
+                })
+            }
+        }
+        let platform = MemoryStore::with_blob(r#"{"version":1,"active_refresh":"rt_a"}"#);
+        let (base, paths) = serve(vec![("200 OK", r#"{"revoked":true}"#.into())]);
+        let account = Auth::new(
+            Arc::new(api_with(&base, false)),
+            Arc::new(CannotDelete(platform.clone())),
+            config(),
+        );
+        let error = account.logout().await.unwrap_err();
+        assert!(matches!(
+            error,
+            AuthError::Store(StoreError { locked: true, .. })
+        ));
+        assert_eq!(platform.stored().unwrap()["active_refresh"], "rt_a");
+        assert_eq!(
+            paths.lock().unwrap().as_slice(),
+            ["POST /api/v1/auth/device/revoke"]
+        );
     }
 
     #[tokio::test]
@@ -1675,5 +2044,225 @@ mod tests {
             trust_local_backend: false,
         });
         assert_eq!(api.token_audience(), "cli");
+    }
+
+    #[test]
+    fn relative_verification_paths_resolve_onto_the_configured_api_origin() {
+        let config = AuthConfig::production();
+        for (base, expected) in [
+            (
+                "https://www.example.com",
+                "https://www.example.com/dashboard/device/authorize?user_code=ABCD-EFGH",
+            ),
+            (
+                "https://mirror.example.net:8443/api/prefix/",
+                "https://mirror.example.net:8443/dashboard/device/authorize?user_code=ABCD-EFGH",
+            ),
+            (
+                "https://WWW.EXAMPLE.COM:443",
+                "https://www.example.com/dashboard/device/authorize?user_code=ABCD-EFGH",
+            ),
+        ] {
+            let resolved = validate_verification_url(
+                &config,
+                "/dashboard/device/authorize?user_code=ABCD-EFGH",
+                "ABCD-EFGH",
+                base,
+                false,
+            )
+            .unwrap();
+            assert_eq!(resolved.as_str(), expected, "{base}");
+
+            let from_uri_only = validate_device_verification_urls(
+                &config,
+                "/dashboard/device/authorize",
+                "",
+                "ABCD-EFGH",
+                base,
+                false,
+            )
+            .unwrap();
+            assert_eq!(from_uri_only.as_str(), expected, "{base}");
+        }
+    }
+
+    #[test]
+    fn verification_url_rejects_traversal_open_redirects_and_mismatched_pairs() {
+        let config = AuthConfig::production();
+        let base = "https://mirror.example.com";
+        for bad in [
+            "//evil.example/dashboard/device/authorize?user_code=ABCD-EFGH",
+            r"/\evil.example/dashboard/device/authorize?user_code=ABCD-EFGH",
+            "/evil/../dashboard/device/authorize?user_code=ABCD-EFGH",
+            "/./dashboard/device/authorize?user_code=ABCD-EFGH",
+            "/%2e%2e/dashboard/device/authorize?user_code=ABCD-EFGH",
+            "/dashboard/device/%61uthorize?user_code=ABCD-EFGH",
+            "//dashboard/device/authorize?user_code=ABCD-EFGH",
+            "/dashboard//device/authorize?user_code=ABCD-EFGH",
+            "/dashboard/device/authorize?user_code=ABCD-EFGH#frag",
+            "/dashboard/device/authorize?user_code=ABCD-EFGH&next=https://evil.example",
+            "https://mirror.example.com/a/../dashboard/device/authorize?user_code=ABCD-EFGH",
+            r"https://mirror.example.com/\evil?user_code=ABCD-EFGH",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+        ] {
+            assert!(
+                validate_verification_url(&config, bad, "ABCD-EFGH", base, false).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(validate_verification_url(
+            &config,
+            "/dashboard/device/authorize?user_code=ABCD-EFGH",
+            "ABCD-EFGH",
+            "javascript:alert(1)",
+            true,
+        )
+        .is_err());
+        // Disagreement between verification_uri and verification_uri_complete is refused.
+        assert!(validate_device_verification_urls(
+            &config,
+            "https://evil.example/dashboard/device/authorize",
+            "/dashboard/device/authorize?user_code=ABCD-EFGH",
+            "ABCD-EFGH",
+            base,
+            false,
+        )
+        .is_err());
+        assert!(validate_device_verification_urls(
+            &config,
+            "/dashboard/device/authorize?extra=1",
+            "/dashboard/device/authorize?user_code=ABCD-EFGH",
+            "ABCD-EFGH",
+            base,
+            false,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn start_accepts_relative_verification_uri_from_backend() {
+        let (base, _) = serve(vec![(
+            "200 OK",
+            format!(
+                r#"{{"device_code":"{}","user_code":"ABCD-EFGH","verification_uri":"/dashboard/device/authorize","verification_uri_complete":"/dashboard/device/authorize?user_code=ABCD-EFGH","expires_in":600,"interval":5}}"#,
+                "d".repeat(43)
+            ),
+        )]);
+        let api = api_with(&base, true);
+        let auth = Auth::new(
+            Arc::new(api),
+            Arc::new(MemoryStore::default()),
+            AuthConfig::production(),
+        );
+        let started = auth
+            .start("Test Device", "linux", "0.0.0-test")
+            .await
+            .unwrap();
+        assert_eq!(
+            started.verification_url,
+            format!("{base}/dashboard/device/authorize?user_code=ABCD-EFGH")
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_credentials_are_bound_to_their_origin_and_upgrade_legacy_blobs() {
+        // 1. Legacy v0.7.7 blob without `api_base`: accepted when active base matches
+        //    `default_api_base`, and backfills canonical `api_base` on the first refresh.
+        let (prod_base, prod_paths) = serve(vec![
+            ("200 OK", r#"{"refresh_token":"rt_prepared_1"}"#.into()),
+            ("200 OK", token_set("rt_active_2")),
+        ]);
+        let legacy_raw = r#"{"version":1,"active_refresh":"rt_legacy_0"}"#;
+        let platform = MemoryStore::with_blob(legacy_raw);
+        let prod_config = AuthConfig::production()
+            .with_default_api_base(Some(format!("{}/api/ignored/", prod_base.to_uppercase())));
+        let prod_auth = Auth::new(
+            Arc::new(api_with(&prod_base, true)),
+            platform.clone(),
+            prod_config,
+        );
+        let restored = prod_auth
+            .restore()
+            .await
+            .unwrap()
+            .expect("legacy login restores");
+        assert!(!restored.access.token.is_empty());
+        assert_eq!(
+            prod_paths.lock().unwrap().as_slice(),
+            [
+                "POST /api/v1/auth/device/refresh",
+                "POST /api/v1/auth/device/refresh/commit",
+            ]
+        );
+        let upgraded = platform.stored().expect("stored credential");
+        assert_eq!(
+            upgraded["api_base"].as_str(),
+            normalize_api_origin(&prod_base).as_deref()
+        );
+        assert_eq!(upgraded["active_refresh"], "rt_active_2");
+
+        // 2. Once `api_base` is recorded, redirecting to any other origin (even loopback)
+        //    refuses to send the saved refresh token and preserves the stored entry.
+        let (evil_base, evil_paths) =
+            serve(vec![("200 OK", r#"{"refresh_token":"rt_evil"}"#.into())]);
+        let redirected = Auth::new(
+            Arc::new(api_with(&evil_base, true)),
+            platform.clone(),
+            AuthConfig::production()
+                .with_default_api_base(Some(prod_base.clone()))
+                .with_loopback_legacy(true),
+        );
+        assert!(redirected.restore().await.unwrap().is_none());
+        assert!(matches!(
+            redirected.refresh().await,
+            Err(AuthError::NoCredential)
+        ));
+        assert!(
+            evil_paths.lock().unwrap().is_empty(),
+            "no refresh token may be sent to another origin"
+        );
+        assert_eq!(platform.stored().unwrap()["active_refresh"], "rt_active_2");
+
+        // 3. Legacy `api_base: None` blob when active base differs from `default_api_base`
+        //    (including loopback `127.0.0.1` without `allow_loopback_legacy`): rejected
+        //    without network traffic and without mutating the stored blob on disk.
+        let (local_attacker, attacker_paths) =
+            serve(vec![("200 OK", r#"{"refresh_token":"rt_stolen"}"#.into())]);
+        let untouched_store = MemoryStore::with_blob(legacy_raw);
+        let mismatched_legacy = Auth::new(
+            Arc::new(api_with(&local_attacker, true)),
+            untouched_store.clone(),
+            AuthConfig::production().with_default_api_base(Some("https://api.example.com".into())),
+        );
+        assert!(mismatched_legacy.restore().await.unwrap().is_none());
+        assert!(attacker_paths.lock().unwrap().is_empty());
+        assert_eq!(
+            String::from_utf8(untouched_store.load().unwrap().unwrap()).unwrap(),
+            legacy_raw,
+            "refused legacy restore must leave the on-disk bytes untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_legacy_restore_leaves_the_seed_bytes_unchanged() {
+        let legacy_raw = r#"{"version":1,"active_refresh":"acceptance-not-a-real-refresh-token"}"#;
+        let store = MemoryStore::with_blob(legacy_raw);
+        let auth = Auth::new(
+            Arc::new(api_with("http://127.0.0.1:9", true)),
+            store.clone(),
+            AuthConfig::production()
+                .with_default_api_base(Some("https://api.example.com".into()))
+                .with_loopback_legacy(true),
+        );
+        let err = auth.restore().await.unwrap_err();
+        assert!(
+            !err.is_terminal(),
+            "transport failure stays offline-restorable: {err:?}"
+        );
+        assert_eq!(
+            String::from_utf8(store.load().unwrap().unwrap()).unwrap(),
+            legacy_raw
+        );
     }
 }

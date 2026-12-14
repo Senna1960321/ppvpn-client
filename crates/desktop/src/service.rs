@@ -24,6 +24,13 @@ use crate::core_ipc::{ApplyChoices, BoxFuture, CoreCallError, CoreTransport};
 use crate::errors::{ClientErrorInfo, ErrorCode};
 use crate::RoutingMode;
 
+#[cfg(any(windows, test))]
+mod async_pipe;
+#[cfg(unix)]
+mod unix_request;
+#[cfg(all(unix, test))]
+mod unix_request_tests;
+
 /// Named pipe served by the Windows service.
 #[cfg(windows)]
 pub(crate) const SERVICE_ENDPOINT: &str = r"\\.\pipe\ppvpn-service";
@@ -67,6 +74,8 @@ pub(crate) enum Command {
     Disconnect,
     CoreApi,
     Watch,
+    /// Silent desktop update (#548, docs/host-integration.md section 16).
+    InstallUpdate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +119,10 @@ struct ProfilePayload<'a> {
     session: &'a SessionRef,
     profile: &'a Value,
     take_over: bool,
+    /// Previous session of this client instance when automatic recovery
+    /// proceeds after an unconfirmed release; older services ignore the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replace_session: Option<&'a SessionRef>,
     /// Authority of the API the profile came from. The service passes it to
     /// the core's `apply-profile` when the core accepts it (0.5.0+); older
     /// services ignore the field.
@@ -155,6 +168,51 @@ pub(crate) struct VersionInfo {
     /// The service's build id; `None` from older services.
     #[serde(default)]
     pub build_id: Option<String>,
+    /// The release's build number baked into the service (0 in a build
+    /// without one). This and the next two are absent from services that
+    /// predate `InstallUpdate`: `None`, no silent updates.
+    #[serde(default)]
+    pub build: Option<u64>,
+    /// The silent update being installed, if any.
+    #[serde(default)]
+    pub update: Option<UpdateProgress>,
+    /// The last silent update's result, if any.
+    #[serde(default)]
+    pub last_update: Option<UpdateResult>,
+}
+
+/// `InstallUpdate`'s payload (section 16.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InstallUpdatePayload {
+    pub path: String,
+    pub version: String,
+    pub build: u64,
+    pub length: u64,
+    pub ed_signature: String,
+    pub relaunch: bool,
+}
+
+/// A silent update the service is installing (`GetVersion`'s `update`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProgress {
+    pub version: String,
+    pub build: u64,
+    /// `waiting` (for the app to exit) or `installing`.
+    pub phase: String,
+}
+
+/// The last silent update's result (`GetVersion`'s `last_update`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateResult {
+    pub version: String,
+    pub build: u64,
+    /// `installed` or `failed`.
+    pub outcome: String,
+    /// The `UPDATE_*` code of a failure (`UPDATE_INSTALL_FAILED:<detail>`
+    /// for the installer's); `None` when installed.
+    #[serde(default)]
+    pub error: Option<String>,
+    pub finished_at_ms: u64,
 }
 
 /// Build id of the service shipped with this client (build.rs: SHA-256 of
@@ -602,7 +660,8 @@ fn blocking_watch(
 ) -> WatchEnd {
     match open_pipe(endpoint) {
         Ok(pipe) => run_watch(&mut PolledPipe(pipe), body, request_id, key, cancel),
-        Err(error) => WatchEnd::Lost(error),
+        Err(error @ ServiceError::Rejected(_)) => WatchEnd::Refused(error),
+        Err(error) => WatchEnd::Lost(error.detail()),
     }
 }
 
@@ -631,12 +690,15 @@ pub(crate) trait ServiceApi: Send + Sync {
     fn get_status(&self) -> BoxFuture<'_, Result<ServiceStatus, ServiceError>>;
     /// Start the TUN core for `session` with `profile` (applied with
     /// `choices`); returns its pid. `take_over` replaces a core owned by
-    /// another session of the same OS user (service capability `take_over`).
+    /// another session of the same OS user (service capability `take_over`);
+    /// `replace_session` replaces a core still owned by that exact previous
+    /// session of the same OS user.
     fn connect<'a>(
         &'a self,
         session: &'a SessionRef,
         profile: &'a Value,
         take_over: bool,
+        replace_session: Option<&'a SessionRef>,
         routing_mode: RoutingMode,
         choices: &'a ApplyChoices,
     ) -> BoxFuture<'a, Result<u32, ServiceError>>;
@@ -669,6 +731,19 @@ pub(crate) trait ServiceApi: Send + Sync {
     /// the future ends the watch.
     fn watch<'a>(&'a self, _session: &'a SessionRef) -> BoxFuture<'a, WatchEnd> {
         Box::pin(async { WatchEnd::Unsupported })
+    }
+    /// Hands a downloaded update to the service (section 16.3): `Ok` once
+    /// it answered `accepted`. A service that predates the command closes
+    /// the connection without an answer.
+    fn install_update<'a>(
+        &'a self,
+        _payload: &'a InstallUpdatePayload,
+    ) -> BoxFuture<'a, Result<(), ServiceError>> {
+        Box::pin(async {
+            Err(ServiceError::Unavailable(
+                "InstallUpdate unsupported".to_string(),
+            ))
+        })
     }
     /// Drop cached handshake credentials (after a reinstall).
     fn reset_auth(&self) {}
@@ -776,6 +851,7 @@ impl ServiceClient {
     /// One framed request/response. `handshake`: the first exchange of a
     /// session, where a close before any answer means the service refused
     /// this app's identity.
+    #[cfg(not(unix))]
     async fn transact(
         &self,
         request: Request,
@@ -784,19 +860,44 @@ impl ServiceClient {
     ) -> Result<Response, ServiceError> {
         let body = serde_json::to_vec(&request)
             .map_err(|error| ServiceError::Protocol(format!("encode request: {error}")))?;
-        let endpoint = self.endpoint.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            blocking_transact(&endpoint, &body, timeout, handshake)
-        });
-        let bytes = match tokio::time::timeout(timeout + Duration::from_secs(1), task).await {
-            Err(_) => {
-                return Err(ServiceError::Unavailable(
-                    "service call timed out".to_string(),
-                ))
+        // A Windows pipe must be owned by the timed future: timing out a
+        // spawn_blocking task cannot cancel its synchronous reads or writes.
+        #[cfg(windows)]
+        let bytes = async_pipe::transact(&self.endpoint, &body, timeout, handshake).await?;
+        #[cfg(not(windows))]
+        let bytes = {
+            let endpoint = self.endpoint.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                blocking_transact(&endpoint, &body, timeout, handshake)
+            });
+            match tokio::time::timeout(timeout + Duration::from_secs(1), task).await {
+                Err(_) => {
+                    return Err(ServiceError::Unavailable(
+                        "service call timed out".to_string(),
+                    ))
+                }
+                Ok(Err(error)) => {
+                    return Err(ServiceError::Protocol(format!("service task: {error}")))
+                }
+                Ok(Ok(result)) => result?,
             }
-            Ok(Err(error)) => return Err(ServiceError::Protocol(format!("service task: {error}"))),
-            Ok(Ok(result)) => result?,
         };
+        serde_json::from_slice(&bytes)
+            .map_err(|error| ServiceError::Protocol(format!("parse response: {error}")))
+    }
+
+    /// The Unix socket belongs to the request future: cancellation and the
+    /// whole-transaction deadline both close it, without a detached worker.
+    #[cfg(unix)]
+    async fn transact(
+        &self,
+        request: Request,
+        timeout: Duration,
+        handshake: bool,
+    ) -> Result<Response, ServiceError> {
+        let body = serde_json::to_vec(&request)
+            .map_err(|error| ServiceError::Protocol(format!("encode request: {error}")))?;
+        let bytes = unix_request::transact(&self.endpoint, &body, timeout, handshake).await?;
         serde_json::from_slice(&bytes)
             .map_err(|error| ServiceError::Protocol(format!("parse response: {error}")))
     }
@@ -874,6 +975,7 @@ fn verify_response(
 
 /// Writes `[u32 BE length]` and the body as two writes (what the service
 /// expects), then reads the framed response.
+#[cfg(test)]
 fn exchange<S: std::io::Read + std::io::Write>(
     stream: &mut S,
     body: &[u8],
@@ -894,6 +996,7 @@ fn exchange<S: std::io::Read + std::io::Write>(
 /// A close before any byte of the handshake answer is how the service
 /// rejects an app it does not trust ([`ServiceError::Rejected`]); any other
 /// short read is a protocol failure.
+#[cfg(test)]
 fn read_frame<R: std::io::Read>(reader: &mut R, handshake: bool) -> Result<Vec<u8>, ServiceError> {
     let mut length = [0u8; 4];
     let mut filled = 0;
@@ -939,33 +1042,6 @@ fn read_frame<R: std::io::Read>(reader: &mut R, handshake: bool) -> Result<Vec<u
     Ok(body)
 }
 
-#[cfg(unix)]
-fn blocking_transact(
-    endpoint: &str,
-    body: &[u8],
-    timeout: Duration,
-    handshake: bool,
-) -> Result<Vec<u8>, ServiceError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(endpoint)
-        .map_err(|error| ServiceError::Unavailable(format!("connect {endpoint}: {error}")))?;
-    stream.set_read_timeout(Some(timeout)).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-    exchange(&mut stream, body, handshake)
-}
-
-#[cfg(windows)]
-fn blocking_transact(
-    endpoint: &str,
-    body: &[u8],
-    _timeout: Duration,
-    handshake: bool,
-) -> Result<Vec<u8>, ServiceError> {
-    let mut pipe = open_pipe(endpoint).map_err(ServiceError::Unavailable)?;
-    exchange(&mut pipe, body, handshake)
-}
-
 #[cfg(not(any(unix, windows)))]
 fn blocking_transact(_: &str, _: &[u8], _: Duration, _: bool) -> Result<Vec<u8>, ServiceError> {
     Err(ServiceError::Unavailable(
@@ -985,6 +1061,8 @@ fn encode(value: impl Serialize) -> Result<Value, ServiceError> {
 const SHORT_CALL: Duration = Duration::from_secs(15);
 /// Connect waits for the core to start (up to 8 s) plus apply + start.
 const LONG_CALL: Duration = Duration::from_secs(45);
+/// InstallUpdate copies and checks the package first (section 16.3).
+const INSTALL_CALL: Duration = Duration::from_secs(60);
 
 impl ServiceApi for ServiceClient {
     fn get_version(&self) -> BoxFuture<'_, Result<VersionInfo, ServiceError>> {
@@ -1010,6 +1088,7 @@ impl ServiceApi for ServiceClient {
         session: &'a SessionRef,
         profile: &'a Value,
         take_over: bool,
+        replace_session: Option<&'a SessionRef>,
         routing_mode: RoutingMode,
         choices: &'a ApplyChoices,
     ) -> BoxFuture<'a, Result<u32, ServiceError>> {
@@ -1018,6 +1097,7 @@ impl ServiceApi for ServiceClient {
                 session,
                 profile,
                 take_over,
+                replace_session,
                 allowed_rule_set_hosts: &self.rule_set_hosts,
                 routing_mode: crate::routing::wire_name(routing_mode),
                 choices,
@@ -1042,6 +1122,7 @@ impl ServiceApi for ServiceClient {
                 session,
                 profile,
                 take_over: false,
+                replace_session: None,
                 allowed_rule_set_hosts: &self.rule_set_hosts,
                 routing_mode: crate::routing::wire_name(routing_mode),
                 choices,
@@ -1090,6 +1171,23 @@ impl ServiceApi for ServiceClient {
                 body,
             })?;
             self.call(Command::CoreApi, payload, timeout).await
+        })
+    }
+
+    fn install_update<'a>(
+        &'a self,
+        payload: &'a InstallUpdatePayload,
+    ) -> BoxFuture<'a, Result<(), ServiceError>> {
+        Box::pin(async move {
+            let data = self
+                .call(Command::InstallUpdate, encode(payload)?, INSTALL_CALL)
+                .await?;
+            match data.get("accepted").and_then(Value::as_bool) {
+                Some(true) => Ok(()),
+                _ => Err(ServiceError::Protocol(
+                    "InstallUpdate: no accepted".to_string(),
+                )),
+            }
         })
     }
 
@@ -1194,27 +1292,131 @@ pub(crate) fn forwarded_core_error(error: ServiceError) -> CoreCallError {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Opens a named pipe, retrying while every server instance is busy.
+/// Explicit access mask requested when opening `\\.\pipe\ppvpn-service`.
+/// Never request `GENERIC_READ | GENERIC_WRITE`: Windows maps `GENERIC_WRITE`
+/// to `FILE_GENERIC_WRITE`, which includes `FILE_CREATE_PIPE_INSTANCE` (`0x0004`)
+/// and triggers `ERROR_ACCESS_DENIED` under a non-elevated UAC token against
+/// the service's least-privilege DACL.
 #[cfg(windows)]
-fn open_pipe(name: &str) -> Result<std::fs::File, String> {
+pub(super) const PIPE_CLIENT_DESIRED_ACCESS: u32 = {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, READ_CONTROL, SYNCHRONIZE,
+    };
+    FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE
+};
+
+#[cfg(windows)]
+const _: () = {
+    // Excludes FILE_CREATE_PIPE_INSTANCE (0x0004), WRITE_DAC (0x0004_0000), WRITE_OWNER (0x0008_0000).
+    assert!(PIPE_CLIENT_DESIRED_ACCESS & 0x0004 == 0);
+    assert!(PIPE_CLIENT_DESIRED_ACCESS & 0x0004_0000 == 0);
+    assert!(PIPE_CLIENT_DESIRED_ACCESS & 0x0008_0000 == 0);
+};
+
+/// Opens a named pipe, retrying while every server instance is busy, and
+/// verifies that the kernel pipe object is owned by `SYSTEM` or `Administrators`.
+#[cfg(windows)]
+fn open_pipe(name: &str) -> Result<std::fs::File, ServiceError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
     const ERROR_PIPE_BUSY: i32 = 231;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
+            .access_mode(PIPE_CLIENT_DESIRED_ACCESS)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
             .open(name)
         {
-            Ok(pipe) => return Ok(pipe),
+            Ok(pipe) => {
+                verify_pipe_owner(pipe.as_raw_handle(), name)?;
+                return Ok(pipe);
+            }
             Err(error)
                 if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
                     && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(error) => return Err(format!("open pipe {name}: {error}")),
+            Err(error) => {
+                return Err(ServiceError::Unavailable(format!(
+                    "open pipe {name}: {error}"
+                )))
+            }
         }
     }
+}
+
+/// Defense-in-depth check against unprivileged named-pipe squatting / additional
+/// instance hijacking: the kernel pipe object must be owned by `LocalSystem` or
+/// `Administrators`. Unit tests using synthetic per-test pipe names under a
+/// non-elevated runner skip this only when `endpoint != SERVICE_ENDPOINT`.
+#[cfg(windows)]
+pub(super) fn verify_pipe_owner(
+    handle: std::os::windows::io::RawHandle,
+    endpoint: &str,
+) -> Result<(), ServiceError> {
+    use windows_sys::Win32::Security::{WinBuiltinAdministratorsSid, WinLocalSystemSid};
+    if cfg!(test) && endpoint != SERVICE_ENDPOINT {
+        return Ok(());
+    }
+    verify_pipe_owner_sids(handle, &[WinLocalSystemSid, WinBuiltinAdministratorsSid])
+}
+
+#[cfg(windows)]
+pub(super) fn verify_pipe_owner_sids(
+    handle: std::os::windows::io::RawHandle,
+    allowed: &[windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE],
+) -> Result<(), ServiceError> {
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `handle` is an open named-pipe handle owned by the caller;
+    // `descriptor` is freed unconditionally by `SdGuard`.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle as _,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    let _guard = SdGuard(descriptor);
+    if status != ERROR_SUCCESS || owner.is_null() {
+        return Err(ServiceError::Rejected(format!(
+            "SERVICE_PIPE_UNTRUSTED_OWNER: could not read named-pipe owner (win32 error {status})"
+        )));
+    }
+    let trusted = allowed
+        .iter()
+        .any(|&well_known| unsafe { IsWellKnownSid(owner, well_known) != 0 });
+    if !trusted {
+        return Err(ServiceError::Rejected(
+            "SERVICE_PIPE_UNTRUSTED_OWNER: named pipe is not owned by SYSTEM or Administrators"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1267,6 +1469,27 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(current.build_id.as_deref(), Some("ab"));
+        assert_eq!(current.build, None);
+        assert_eq!(current.last_update, None);
+    }
+
+    #[test]
+    fn version_carries_the_silent_update_fields() {
+        let version: VersionInfo = serde_json::from_value(serde_json::json!({
+            "service": "PPVPN Service", "version": "0.7.5", "build_id": "ab",
+            "build": 412,
+            "update": {"version": "0.7.6", "build": 420, "phase": "installing"},
+            "last_update": {
+                "version": "0.7.5", "build": 412, "outcome": "failed",
+                "error": "UPDATE_INSTALL_FAILED:exit 1", "finished_at_ms": 1700000000000u64
+            }
+        }))
+        .unwrap();
+        assert_eq!(version.build, Some(412));
+        assert_eq!(version.update.unwrap().phase, "installing");
+        let last = version.last_update.unwrap();
+        assert_eq!(last.error.as_deref(), Some("UPDATE_INSTALL_FAILED:exit 1"));
+        assert_eq!(last.finished_at_ms, 1_700_000_000_000);
     }
 
     fn sign_response(mut response: Response, key: &[u8]) -> Response {
@@ -1314,6 +1537,7 @@ mod tests {
             session: &session,
             profile: &profile,
             take_over: false,
+            replace_session: None,
             allowed_rule_set_hosts: &[],
             routing_mode: "rules",
             choices: &none,
@@ -1327,17 +1551,37 @@ mod tests {
             session: &session,
             profile: &profile,
             take_over: true,
+            replace_session: None,
             allowed_rule_set_hosts: &[],
             routing_mode: "rules",
             choices: &none,
         })
         .unwrap();
         assert_eq!(value["take_over"], true);
+        let previous = SessionRef {
+            session_id: "prev".into(),
+            generation: 2,
+        };
+        let value = encode(ProfilePayload {
+            session: &session,
+            profile: &profile,
+            take_over: false,
+            replace_session: Some(&previous),
+            allowed_rule_set_hosts: &[],
+            routing_mode: "rules",
+            choices: &none,
+        })
+        .unwrap();
+        assert_eq!(
+            value["replace_session"],
+            serde_json::json!({"session_id":"prev","generation":2})
+        );
         let hosts = crate::core_ipc::rule_set_hosts("https://api.example.com:8443/api");
         let value = encode(ProfilePayload {
             session: &session,
             profile: &profile,
             take_over: false,
+            replace_session: None,
             allowed_rule_set_hosts: &hosts,
             routing_mode: "global",
             choices: &none,
@@ -1358,6 +1602,7 @@ mod tests {
             session: &session,
             profile: &profile,
             take_over: false,
+            replace_session: None,
             allowed_rule_set_hosts: &[],
             routing_mode: "rules",
             choices: &choices,
@@ -1466,6 +1711,22 @@ mod tests {
             ErrorCode::ConnectFailed
         );
         assert_eq!(failed("failed to spawn ppvpn-core").reason_code(), None);
+        for (detail, expected) in [
+            (
+                "PROFILE_SCHEMA_UNSUPPORTED: startup failed [start_stage=profile]",
+                ErrorCode::ServiceIncompatible,
+            ),
+            (
+                "PROFILE_EXPIRED: expired [start_stage=profile]",
+                ErrorCode::ProfileExpired,
+            ),
+            (
+                "PERMISSION_DENIED: denied [start_stage=start]",
+                ErrorCode::ConnectFailed,
+            ),
+        ] {
+            assert_eq!(failed(detail).info().code, expected, "{detail}");
+        }
         assert_eq!(
             ServiceError::Unavailable("connect: No such file".into())
                 .info()

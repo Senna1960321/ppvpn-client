@@ -70,8 +70,8 @@ impl TunState {
 }
 
 /// What `Engine::new` refuses in a configuration: a TUN instance's bad
-/// dns-local servers, and what only a mobile TUN host gives (its TUN, its
-/// socket protection) anywhere else.
+/// dns-local servers, a mobile TUN descriptor elsewhere, and mobile socket
+/// protection on a desktop platform. Standard mobile probes need protection too.
 pub(super) fn check(config: &EngineConfig) -> Result<(), Error> {
     let fd = config.tun.as_ref().and_then(|tun| tun.fd);
     let mobile_tun = config.role == Role::Tun && crate::mobile::mobile(config.platform);
@@ -89,11 +89,11 @@ pub(super) fn check(config: &EngineConfig) -> Result<(), Error> {
             "not a file descriptor",
         ));
     }
-    if config.socket_protect.is_some() && !mobile_tun {
+    if config.socket_protect.is_some() && !crate::mobile::mobile(config.platform) {
         return Err(Error::invalid(
             codes::CORE_OPERATION_FAILED,
             "socket_protect",
-            "only a TUN instance on iOS or Android protects its sockets",
+            "only iOS or Android instances protect their sockets",
         ));
     }
     if config.role == Role::Tun {
@@ -305,6 +305,67 @@ impl Inner {
         *self.tun.host.lock().expect("host ipv6") = state;
     }
 
+    /// Pre-enables per-interface IPv6 on the Linux desktop TUN before sail
+    /// opens it when `net.ipv6.conf.default.disable_ipv6 != 0`. Returns `false`
+    /// if pre-enabling failed and `tun.host` was downgraded to IPv4-only (the
+    /// caller re-translates so sail's `strict_route` installs `9091/v6
+    /// unreachable` instead of failing start or leaking IPv6).
+    pub(super) fn prepare_linux_tun_ipv6(&self) -> bool {
+        if !self.guards_routing() {
+            return true;
+        }
+        let host = *self.tun.host.lock().expect("host ipv6");
+        if !host.ipv6 || !hostipv6::linux::default_disabled() {
+            return true;
+        }
+        let interface = translate::interface_name(self.config.platform);
+        if let Err(e) = crate::tunrules::prepare_tun_ipv6(interface) {
+            tracing::warn!(
+                interface,
+                error = %e,
+                "cannot enable ipv6 on persistent tun before start; falling back to ipv4-only tun with strict ipv6 block"
+            );
+            *self.tun.host.lock().expect("host ipv6") = Ipv6State {
+                ipv6: false,
+                no_host_ipv6_route: false,
+            };
+            return false;
+        }
+        true
+    }
+
+    /// Best-effort preparation when putting a previously built configuration
+    /// back after a failed full restart.
+    pub(super) fn prepare_linux_tun_ipv6_for(&self, config_json: &str) {
+        if !self.guards_routing()
+            || !config_json.contains(translate::TUN_INET6_ADDRESS)
+            || !hostipv6::linux::default_disabled()
+        {
+            return;
+        }
+        let interface = translate::interface_name(self.config.platform);
+        if let Err(e) = crate::tunrules::prepare_tun_ipv6(interface) {
+            tracing::warn!(
+                interface,
+                error = %e,
+                "cannot prepare persistent tun ipv6 for rollback"
+            );
+        }
+    }
+
+    /// Best-effort cleanup of an unattached persistent TUN and the scope's
+    /// routing tables after the runtime stops or fails to start.
+    pub(super) fn cleanup_linux_tun_best_effort(&self) {
+        if !self.guards_routing() {
+            return;
+        }
+        let scope =
+            crate::tunrules::Scope::desktop(translate::interface_name(self.config.platform));
+        if let Err(e) = crate::tunrules::teardown_after_stop(&scope) {
+            tracing::warn!(error = %e, "tun routing teardown after stop");
+        }
+    }
+
     /// The host's IPv6 now, logged. A route that cannot be read keeps IPv6
     /// as before (no hand-off). Mobile: the tunnel's IPv6 is always on, and
     /// the path is the pushed network's; none pushed yet, or offline, is
@@ -369,8 +430,9 @@ impl Inner {
                 a.translation.direct_ipv6_hand_off,
             )
         };
+        let previous = *self.tun.host.lock().expect("host ipv6");
         let state = self.read_host_ipv6();
-        if !state.ipv6 || state.no_host_ipv6_route == handed_off {
+        if !state.ipv6 || (previous.ipv6 && state.no_host_ipv6_route == handed_off) {
             // Unchanged; a host that disabled IPv6 changes the TUN itself and
             // is left to the next apply or start.
             return;
@@ -381,10 +443,6 @@ impl Inner {
             return;
         }
         *self.tun.host.lock().expect("host ipv6") = state;
-        let previous = Ipv6State {
-            ipv6: true,
-            no_host_ipv6_route: handed_off,
-        };
         let build = || translate::translate(&profile, &self.options(mode, &selected, &pins));
         let translation = match build() {
             Ok(translation) => translation,
@@ -579,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_mobile_tun_takes_the_hosts_tun_and_protection() {
+    fn mobile_instances_take_protection_but_only_tun_takes_the_hosts_tun() {
         let protect = || crate::SocketProtect::new(|_| Ok(()));
         let field = |config: EngineConfig| check(&config).unwrap_err().field;
         for platform in [Platform::Ios, Platform::Android] {
@@ -601,10 +659,7 @@ mod tests {
                 field(standard.clone().with_tun(TunConfig::new().with_fd(3))).as_deref(),
                 Some("tun.fd")
             );
-            assert_eq!(
-                field(standard.with_socket_protect(protect())).as_deref(),
-                Some("socket_protect")
-            );
+            check(&standard.with_socket_protect(protect())).unwrap();
         }
         let desktop = EngineConfig::new(Role::Tun, Platform::Linux, "/x");
         assert_eq!(
@@ -637,6 +692,29 @@ mod tests {
         host.set(true, Err("cannot read".into()));
         running(&engine).await;
         assert!(!hands_off(&fake));
+
+        // Started IPv4-only (e.g. default.disable_ipv6=1 with no IPv6 link),
+        // then a newly connected interface brings IPv6 up: re-probe restarts
+        // the TUN with IPv6 enabled so IPv6 cannot bypass it.
+        let (engine, fake, host) = instance(Role::Tun, Platform::Linux);
+        host.set(false, Ok(false));
+        running(&engine).await;
+        assert_eq!(
+            tun_inbounds(&fake.config().unwrap())[0]["address"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        host.set(true, Ok(true));
+        engine.reprobe_host_ipv6().await;
+        assert_eq!(
+            tun_inbounds(&fake.config().unwrap())[0]["address"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]

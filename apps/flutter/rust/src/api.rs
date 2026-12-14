@@ -96,6 +96,9 @@ pub struct UiSnapshot {
     pub latency_ms: Option<u32>,
     /// The standard-mode core runs: local proxies and speed tests work.
     pub standard_ready: bool,
+    /// Identifies the applied standard-core configuration and session. Read
+    /// [`local_proxies`] again when this changes; `None` invalidates the cache.
+    pub local_proxy_generation: Option<u32>,
     pub selected_node_id: Option<String>,
     /// Why the connection failed, else the latest failure of any action.
     pub error: Option<UiError>,
@@ -192,7 +195,8 @@ pub fn set_app_dir(path: String) {
 /// Creates the client on the first call and returns the current state.
 #[frb(sync)]
 pub fn start() -> Result<UiSnapshot, String> {
-    Ok(bridge::ui_snapshot(&bridge::start()?.client.snapshot()))
+    let bridge = bridge::start()?;
+    Ok(bridge.events.initial_snapshot(|| bridge.client.snapshot()))
 }
 
 /// Waits for the next change and returns the latest snapshot and traffic
@@ -225,6 +229,43 @@ pub fn nodes() -> Result<Vec<UiNode>, String> {
 pub async fn refresh_nodes() -> Result<(), String> {
     bridge::get()?
         .call(|client| async move { client.refresh_profile().await })
+        .await
+}
+
+/// Native mobile path changes, including the initial path and offline state.
+pub async fn set_mobile_network(json: String) -> Result<(), String> {
+    bridge::get()?
+        .call(move |client| async move { client.set_mobile_network(json) })
+        .await
+}
+
+/// Release UI-only resources before iOS suspension, restore on foreground.
+/// The independent system VPN continues running.
+pub async fn set_app_foreground(active: bool) -> Result<(), String> {
+    bridge::get()?
+        .call(move |client| async move {
+            client.set_app_foreground(active).await;
+            Ok(())
+        })
+        .await
+}
+
+/// The persisted manual line selection; None means automatic failover.
+#[frb(sync)]
+pub fn pinned_ingress(node_id: String) -> Result<Option<String>, String> {
+    Ok(bridge::get()?
+        .client
+        .snapshot()
+        .ingress_pins
+        .into_iter()
+        .find(|pin| pin.node_id == node_id)
+        .map(|pin| pin.endpoint_key))
+}
+
+/// Selects a real ingress, or returns to automatic failover.
+pub async fn pin_ingress(node_id: String, endpoint_key: Option<String>) -> Result<(), String> {
+    bridge::get()?
+        .call(move |client| async move { client.pin_ingress(node_id, endpoint_key).await })
         .await
 }
 
@@ -274,10 +315,10 @@ pub async fn switch_team(team_id: String) -> Result<(), String> {
         .await
 }
 
-/// Each node's loopback proxy with its credentials (empty until the
-/// standard-mode core is ready).
-pub async fn local_proxies() -> Result<Vec<UiLocalProxy>, String> {
-    bridge::get()?.local_proxies().await
+/// Each node's loopback proxy with its credentials. Pass the snapshot's
+/// `local_proxy_generation`; a changed configuration/session rejects the read.
+pub async fn local_proxies(generation: u32) -> Result<Vec<UiLocalProxy>, String> {
+    bridge::get()?.local_proxies(generation).await
 }
 
 /// Starts the device login; the code arrives in the snapshot
@@ -590,6 +631,14 @@ pub fn api_override_allowed() -> bool {
     crate::settings::API_OVERRIDE_ALLOWED
 }
 
+/// Whether this build honours end-to-end test environment variables
+/// (`PPVPN_FLUTTER_E2E`, `PPVPN_FLUTTER_HOME`, `PPVPN_API_BASE` override):
+/// debug and CI test builds only; off in shipping release builds.
+#[frb(sync)]
+pub fn test_env_allowed() -> bool {
+    crate::dirs::TEST_ENV_ALLOWED
+}
+
 /// The saved settings, defaults when there are none. Works before
 /// [`start`] (the API override is for it).
 #[frb(sync)]
@@ -689,11 +738,25 @@ pub struct UiUpdater {
     pub upgrade_command: String,
 }
 
-/// Starts the updater (Windows: WinSparkle, with its scheduled check) and
+/// Loads the updater (Windows: WinSparkle; checks wait for the initial policy) and
 /// says what this build can do. Call once the window exists.
 #[frb(sync)]
 pub fn start_updater() -> UiUpdater {
     crate::update::start()
+}
+
+/// Defer Windows installation notices while another foreground app is
+/// fullscreen. Uses the same native display detector, without starting checks.
+#[frb(sync)]
+pub fn update_prompt_deferred() -> bool {
+    crate::update::prompt_deferred()
+}
+
+/// Consumes the provenance of the existing installer's automatic relaunch.
+/// It is separate from a user's request to open the app in the background.
+#[frb(sync)]
+pub fn take_update_relaunch() -> bool {
+    crate::silent::take_update_relaunch()
 }
 
 /// A check the user asked for, with WinSparkle's own progress and result
@@ -708,4 +771,121 @@ pub fn check_for_updates() {
 #[frb(sync)]
 pub fn set_auto_check_updates(enabled: bool) -> Result<(), String> {
     crate::update::set_auto_check(enabled)
+}
+
+/// The service's side of silent updates (#548), at launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiSilentUpdate {
+    /// The service installs updates silently (macOS and Windows, a release
+    /// build, a service of 0.7.5 or later).
+    pub available: bool,
+    /// The service is installing one now: the app says so and quits
+    /// (docs/host-integration.md section 16.5).
+    pub installing: bool,
+    /// This build was just installed silently: 「已更新到 PPVPN {v}」, once.
+    pub updated_to: Option<String>,
+}
+
+/// The channel's release, after [`silent_update_prepare`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiSilentPrepared {
+    UpToDate,
+    /// Downloaded and checked: installed when the app quits or is idle.
+    Ready,
+    /// No silent update for it (no package, or three failures): Sparkle's
+    /// or WinSparkle's prompt.
+    Prompt,
+    /// The pointer or the download failed: try again later.
+    Later,
+}
+
+/// Reads the service's state, and handles its last result once (the
+/// failures it counts, the notice).
+pub async fn silent_update_state() -> Result<UiSilentUpdate, String> {
+    bridge::get()?.run(crate::silent::state()).await
+}
+
+/// Checks the channel and downloads a newer package.
+pub async fn silent_update_prepare() -> Result<UiSilentPrepared, String> {
+    bridge::get()?.run(crate::silent::prepare()).await
+}
+
+/// Hands the downloaded package to the service: true when it accepted it,
+/// and the app must now exit. With `relaunch` (idle, not at quit) the
+/// service opens the app again, in the tray.
+pub async fn silent_update_install(relaunch: bool) -> Result<bool, String> {
+    bridge::get()?.run(crate::silent::install(relaunch)).await
+}
+
+/// A package downloaded and saved earlier that this launch may install
+/// (docs/host-integration.md section 16.1): the switch on, newer, not given
+/// up, not tried at a launch before. Reads the file only; before [`start`].
+#[frb(sync)]
+pub fn launch_install_pending() -> bool {
+    crate::silent::launch_install_pending()
+}
+
+/// Installs that package at launch, before [`start`]: hashes the cached
+/// copy again (never downloads), asks a service that supports silent
+/// updates and is not installing, and sends it with `relaunch`; true when
+/// the service accepted it and the app must now exit. With `hidden` (a
+/// launch into the tray) the app it opens again starts in the tray. Each
+/// build is tried at one launch only. Blocks a worker thread for at most a
+/// minute in all; on a runtime of its own, the client's is not there yet,
+/// and into the log file the client would otherwise open.
+pub fn silent_update_install_at_launch(hidden: bool) -> bool {
+    if let Ok((_, log_dir)) = crate::dirs::dirs() {
+        let app_version = format!("{}-flutter", crate::update::version());
+        ppvpn_client::install_logging(&log_dir, &app_version);
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            tracing::warn!(%error, "silent update at launch: no runtime");
+            return false;
+        }
+    };
+    runtime.block_on(crate::silent::install_at_launch(hidden))
+}
+
+/// The 「自动更新」 switch; `None` before it was first set.
+#[frb(sync)]
+pub fn auto_update() -> Option<bool> {
+    crate::silent::auto_update()
+}
+
+/// Saves the switch; false when it could not be saved. Off drops a
+/// downloaded package.
+#[frb(sync)]
+pub fn set_auto_update(enabled: bool) -> bool {
+    crate::silent::set_auto_update(enabled)
+}
+
+/// The service opened the app again after an idle install: it starts in
+/// the tray. [`clear_start_hidden`] once it is known not to be installing.
+#[frb(sync)]
+pub fn start_hidden() -> bool {
+    crate::silent::start_hidden()
+}
+
+#[frb(sync)]
+pub fn clear_start_hidden() {
+    crate::silent::clear_start_hidden();
+}
+
+/// The user quit while an idle install's request was out, and the service
+/// accepted it: marked so that the app it opens again quits.
+#[frb(sync)]
+pub fn mark_user_quit() {
+    crate::silent::mark_user_quit();
+}
+
+/// The service opened the app again after the user had quit it: it quits
+/// at once. Clears the mark.
+#[frb(sync)]
+pub fn quit_after_relaunch() -> bool {
+    crate::silent::quit_after_relaunch()
 }

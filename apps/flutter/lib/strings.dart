@@ -28,7 +28,10 @@ class S {
   static S get current => switch (Settings.language.value) {
     rust.UiLanguage.chinese => _chinese,
     rust.UiLanguage.english => _english,
-    rust.UiLanguage.system => PlatformDispatcher.instance.locale.languageCode == 'zh' ? _chinese : _english,
+    rust.UiLanguage.system =>
+      PlatformDispatcher.instance.locale.languageCode == 'zh'
+          ? _chinese
+          : _english,
   };
 
   /// Chinese is shown (dates are written the Chinese way).
@@ -42,6 +45,9 @@ class S {
 }
 
 const _zh = <String, String>{
+  'restoringSession': '正在恢复登录状态…',
+  'nodeDetails': '节点详情',
+  'nodeAddress': '出口 IP',
   'app': 'PPVPN',
   'overview': '概览',
   'nodes': '节点',
@@ -90,9 +96,17 @@ const _zh = <String, String>{
   'cfgD': '最新的节点配置无法解析，正在继续使用之前的配置。',
   'colName': '节点',
   'colTier': '入口',
+  'entryCnOptimized': '三网优化',
+  'entryEconomy': '经济',
   'colRegion': '地区',
   'colRoutes': '线路',
   'colLatency': '延迟',
+  'primaryLine': '首选线路',
+  'backupLineN': '备用线路 {n}',
+  'lineNameMissing': '部分线路尚未配置显示名称，暂按首选、备用顺序显示。',
+  'chooseLine': '选择实际线路',
+  'autoLine': '自动选择（故障切换）',
+  'lineN': '线路 {n}',
   'probe': '测速方式',
   'testAll': '全部测速',
   'refreshNodes': '刷新节点',
@@ -205,7 +219,12 @@ const _zh = <String, String>{
   'openSysSettings': '在系统设置中允许',
   'winLaunchApprove': '已在“设置 › 应用 › 启动”中被关闭，需要在那里重新开启。',
   'openWinStartup': '打开启动设置',
-  'autoUpdate': '自动检查更新',
+  'autoUpdate': '自动更新',
+  'autoUpdateD': '有新版本时在后台安装。关闭后，有新版本时会提示你。',
+  'updatedTo': '已更新到 PPVPN {v}',
+  'updInstalling': '正在安装更新，请稍后再打开 PPVPN。',
+  'updUpdating': '正在更新 PPVPN',
+  'updUpdatingD': '更新完成后会自动重新打开。',
   'user': '用户',
   'expires': '服务到期',
   'apiOverride': 'API 地址覆盖',
@@ -219,8 +238,8 @@ const _zh = <String, String>{
   'apiHintNext': '仅供开发调试。留空则使用默认地址。下次启动时生效。',
   'diagnostics': '网络诊断',
   'diagnosticsSub': '按下后才向阿里 DNS 和 DNSPod 查询本服务的地址，用来对比',
-  'diagnosticsIntro': '检查本服务和各节点的域名解析，以及每个地址能否连通、能否完成 TLS。按下“开始诊断”后，除了系统解析，还会向阿里 DNS 和 DNSPod 查询这些域名，用来对比。诊断不改变任何设置；结果可以复制后附在工单里。',
-  'diagnosticsRun': '开始诊断',
+  'diagnosticsIntro': '检查本服务和各节点的域名解析，以及每个地址能否连通、能否完成 TLS。开始后会向系统、阿里 DNS 和 DNSPod 查询这些域名。若 VPN 未连接、系统解析不可用而备用地址通过证书校验，会为本次客户端会话启用备用解析，帮助恢复登录和配置获取。不会修改系统 DNS；结果可以复制后附在工单里。',
+  'diagnosticsRun': '诊断并尝试恢复',
   'diagnosticsRunning': '正在诊断…',
   'apiInvalid': '请输入以 http:// 或 https:// 开头的地址。',
   'apiSaved': '已保存，下次启动时生效。',
@@ -257,6 +276,13 @@ const _zh = <String, String>{
   'fr_install': '系统服务安装失败。',
   'fr_service': '系统服务没有响应，请稍后重试。',
   'fr_contended': '其他 VPN 或代理软件正在接管系统网络。',
+  'fr_connect': '增强模式未能启动。请重试，或暂时使用普通模式；仍失败时可复制诊断信息联系支持。',
+  'fr_health': '隧道启动后未能通过网络检查。请检查本机网络及其他 VPN 是否冲突，重试或暂时使用普通模式。',
+  'fr_clientRejected': '系统服务拒绝了此客户端。请从正式安装位置启动客户端，或重新安装后再试。',
+  'fr_driver': 'Windows 隧道驱动不可用，请重新安装最新版客户端后重试。',
+  'fr_permission': '系统拒绝了隧道启动权限，请重新授权安装系统服务后重试。',
+  'fr_tunBusy': '隧道资源正被占用，请断开现有 VPN 连接后重试。',
+  'copyDiagnostics': '复制诊断信息',
   // The tray (#401 step 3), from the handoff, and its own line for access
   // limited, which has no handoff string (marked).
   'noUnread': '没有未读消息',
@@ -264,6 +290,10 @@ const _zh = <String, String>{
   'settingsMenuWin': '设置',
   'preferences': '首选项',
   'checkUpdates': '检查更新…',
+  'apkInstall': '下载并安装',
+  'apkDownloading': '正在下载…',
+  'apkPermission': '请在系统设置中允许此来源安装应用，然后返回并再次点击“下载并安装”。',
+  'apkInstallFailed': '更新未完成，请重试。',
   'openForDetails': '打开 PPVPN 查看详情', // not in the handoff
   // Not in the handoff (#401 step 5): the Linux update notice, from the
   // former native apps' strings.
@@ -295,14 +325,17 @@ const _zh = <String, String>{
   'validUntil': '有效期至 {d}',
   // The phone's sign-in (#535): the page opens in a sheet, no code to
   // compare.
-  'phoneSignInLine': '用 PPVPN 账户登录。授权页面在应用内弹出，确认一次就回到这里，无需输入密码。',
+  'phoneSignInLine': '在授权页面登录你的 PPVPN 账户并确认授权，完成后会自动返回应用。',
   'phoneStep1': '点“登录”，授权页面从下方弹出',
-  'phoneStep2': '在授权页面里点“授权”',
+  'phoneStep2': '登录账户后点“授权”',
   'phoneStep3': '页面自动关闭，完成登录',
   'reopenAuth': '重新打开授权页面',
 };
 
 const _en = <String, String>{
+  'restoringSession': 'Restoring your session…',
+  'nodeDetails': 'Node details',
+  'nodeAddress': 'Exit IP',
   'app': 'PPVPN',
   'overview': 'Overview',
   'nodes': 'Nodes',
@@ -343,7 +376,8 @@ const _en = <String, String>{
   'buy': 'Buy Subscription',
   'refresh': 'Refresh',
   'teamOffT': 'Team Disabled',
-  'teamOffD': '“{team}” was disabled by its admin. Switch to another team to continue.',
+  'teamOffD':
+      '“{team}” was disabled by its admin. Switch to another team to continue.',
   'switchTeam': 'Switch Team',
   'personal': 'Personal',
   'teamDisabled': 'Disabled',
@@ -351,9 +385,17 @@ const _en = <String, String>{
   'cfgD': 'The latest node configuration couldn’t be parsed. Still using the previous configuration.',
   'colName': 'Node',
   'colTier': 'Entry',
+  'entryCnOptimized': 'CN Optimized',
+  'entryEconomy': 'Economy',
   'colRegion': 'Region',
   'colRoutes': 'Routes',
   'colLatency': 'Latency',
+  'primaryLine': 'Preferred route',
+  'backupLineN': 'Backup route {n}',
+  'lineNameMissing': 'Some routes have no display name configured. Preferred and backup order is shown instead.',
+  'chooseLine': 'Choose connection route',
+  'autoLine': 'Automatic (failover)',
+  'lineN': 'Route {n}',
   'probe': 'Test Method',
   'testAll': 'Test All',
   'refreshNodes': 'Refresh Nodes',
@@ -379,7 +421,8 @@ const _en = <String, String>{
   'h_stdStarting': 'Applying System Proxy',
   'h_stdFail': 'System Proxy Failed',
   'd_idle': 'Local proxy is still available',
-  'fr_port': 'Couldn’t apply system proxy settings. Another app may be managing them.',
+  'fr_port':
+      'Couldn’t apply system proxy settings. Another app may be managing them.',
   'fr_profile': 'The current node configuration can’t be used, so the app can’t connect right now. Tap "Refresh Nodes". If it still can’t connect, please contact support.',
   'cfgExpiredT': 'Node Configuration Expired',
   'fr_profileExpired': 'The node configuration has expired. The app will get a new one automatically. If this doesn’t clear up after a while, please check that your subscription is active.',
@@ -410,7 +453,8 @@ const _en = <String, String>{
   'unreadShort': '{n} unread',
   'allRead': 'All read',
   'msgEmptyT': 'No Messages',
-  'msgEmptyD': 'Notices about your subscription, billing and routes will appear here.',
+  'msgEmptyD':
+      'Notices about your subscription, billing and routes will appear here.',
   'msgErrT': 'Couldn’t load messages',
   'msgErrD': 'Check your network connection and try again.',
   'loadingMore': 'Loading…',
@@ -464,9 +508,16 @@ const _en = <String, String>{
   'launchAtLogin': 'Launch at Login',
   'launchApprove': 'Allow PPVPN in System Settings › General › Login Items.',
   'openSysSettings': 'Allow in System Settings',
-  'winLaunchApprove': 'Turned off in Settings › Apps › Startup. Turn it back on there.',
+  'winLaunchApprove':
+      'Turned off in Settings › Apps › Startup. Turn it back on there.',
   'openWinStartup': 'Open Startup Settings',
-  'autoUpdate': 'Automatically Check for Updates',
+  'autoUpdate': 'Update Automatically',
+  'autoUpdateD': 'Installs new versions in the background. When off, you’ll be asked first.',
+  'updatedTo': 'Updated to PPVPN {v}',
+  'updInstalling':
+      'An update is being installed. Open PPVPN again in a moment.',
+  'updUpdating': 'Updating PPVPN',
+  'updUpdatingD': 'PPVPN will reopen when the update is done.',
   'user': 'User',
   'expires': 'Service Expires',
   'apiOverride': 'API Endpoint Override',
@@ -480,8 +531,8 @@ const _en = <String, String>{
   'apiHintNext': 'For development only. Leave empty to use the default. Takes effect on next launch.',
   'diagnostics': 'Network Diagnostics',
   'diagnosticsSub': 'Asks AliDNS and DNSPod for this service\'s addresses only when you press it, to compare',
-  'diagnosticsIntro': 'Checks how this service\'s and the nodes\' host names resolve, and whether each address connects and completes TLS. Pressing Run asks AliDNS and DNSPod for these names as well as the system resolver, to compare. It changes no settings; copy the result into a ticket.',
-  'diagnosticsRun': 'Run',
+  'diagnosticsIntro': 'Checks the service and node names using system DNS, AliDNS and DNSPod, then tests TCP and TLS. With the VPN off, if system answers fail and an alternate address verifies its certificate, alternate API resolution is enabled for this app session to help restore sign-in and profile retrieval. System DNS settings stay unchanged. Copy the result into a ticket.',
+  'diagnosticsRun': 'Try recovery',
   'diagnosticsRunning': 'Running…',
   'apiInvalid': 'Enter an address starting with http:// or https://.',
   'apiSaved': 'Saved. Takes effect on next launch.',
@@ -499,7 +550,8 @@ const _en = <String, String>{
   'd_preparing': 'Checking system service',
   'd_authorizing': 'First-time setup installs a system service. Enter your administrator password in the system dialog.',
   'd_disconnecting': 'Restoring system network settings',
-  'd_occupied': 'Another PPVPN session on this computer is using Enhanced Mode.',
+  'd_occupied':
+      'Another PPVPN session on this computer is using Enhanced Mode.',
   'd_occupiedUser': 'Another user on this computer is using Enhanced Mode.',
   'h_networkTaken': 'Network Taken Over',
   'd_routesTaken': 'Another VPN keeps changing this computer’s routes, so Enhanced Mode has paused. Turn it off, then try again.',
@@ -516,6 +568,13 @@ const _en = <String, String>{
   'fr_install': 'The system service couldn’t be installed.',
   'fr_service': 'The system service isn’t responding. Try again later.',
   'fr_contended': 'Another VPN or proxy app is taking over the system network.',
+  'fr_connect': 'Enhanced mode could not start. Retry or use Compatible mode for now. Copy the diagnostics for support if it keeps failing.',
+  'fr_health': 'The tunnel started, but its network check failed. Check your network and other VPN apps, then retry or use Compatible mode for now.',
+  'fr_clientRejected': 'The system service rejected this client. Open the app from its installed location, or reinstall it and retry.',
+  'fr_driver': 'The Windows tunnel driver is unavailable. Reinstall the latest app and try again.',
+  'fr_permission': 'The system denied permission to start the tunnel. Authorize the system service installation again, then retry.',
+  'fr_tunBusy': 'Tunnel resources are in use. Disconnect the existing VPN connection, then retry.',
+  'copyDiagnostics': 'Copy diagnostics',
   // The tray (#401 step 3), from the handoff, and its own line for access
   // limited, which has no handoff string (marked).
   'noUnread': 'No unread messages',
@@ -523,6 +582,10 @@ const _en = <String, String>{
   'settingsMenuWin': 'Settings',
   'preferences': 'Preferences',
   'checkUpdates': 'Check for Updates…',
+  'apkInstall': 'Download and Install',
+  'apkDownloading': 'Downloading…',
+  'apkPermission': 'Allow installs from this source in Settings, then return and tap Download and Install again.',
+  'apkInstallFailed': 'The update did not complete. Please try again.',
   'openForDetails': 'Open PPVPN for Details', // not in the handoff
   // Not in the handoff (#401 step 5), as above.
   'updAvailT': 'PPVPN {v} is available',
@@ -549,10 +612,9 @@ const _en = <String, String>{
   'accountHelp': 'Account and Help',
   'openInWeb': 'Opens on the web',
   'validUntil': 'Valid until {d}',
-  'phoneSignInLine': 'Sign in with your PPVPN account. The authorization page opens in the app; confirm once and you are back here, no password needed.',
+  'phoneSignInLine': 'Sign in to your PPVPN account on the authorization page, then authorize this device to return to the app.',
   'phoneStep1': 'Tap Sign In: the authorization page slides up',
-  'phoneStep2': 'Tap Authorize on that page',
+  'phoneStep2': 'Sign in, then tap Authorize',
   'phoneStep3': 'The page closes and you are signed in',
   'reopenAuth': 'Open the Authorization Page Again',
 };
-

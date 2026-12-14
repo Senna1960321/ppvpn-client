@@ -33,6 +33,7 @@ fn scope() -> Scope {
     Scope {
         interface: TUN.into(),
         table: 2091,
+        dns_table: 2092,
         rule_start: 9091,
         rule_end: 9101,
     }
@@ -99,6 +100,11 @@ fn tun_rules() -> Vec<String> {
         for line in ip(&[family, "route", "show", "table", "2091"]).lines() {
             if !line.trim().is_empty() {
                 out.push(format!("{family} route {}", line.trim()));
+            }
+        }
+        for line in ip(&[family, "route", "show", "table", "2092"]).lines() {
+            if !line.trim().is_empty() {
+                out.push(format!("{family} dns route {}", line.trim()));
             }
         }
     }
@@ -252,20 +258,24 @@ impl RealTun {
         })
     }
 
-    /// Stops the guard, then sail: sail's cleanup must stay undone.
+    /// Stops the guard, then sail: sail's cleanup must stay undone, and
+    /// `teardown_after_stop` is a clean no-op afterwards.
     async fn stop(mut self) {
         if let Some(guard) = self.guard.take() {
             guard.stop();
         }
         self.runtime.stop().await.expect("stop sail");
+        assert_eq!(tun_rules(), Vec::<String>::new(), "left after sail's stop");
+        super::teardown_after_stop(&scope()).expect("teardown after stop");
         assert_eq!(tun_rules(), Vec::<String>::new(), "left after the stop");
     }
 }
 
 /// Go: TestTUNRulesRestoredAfterDeletion. Deletes the TUN's policy routing
 /// the ways seen in the field (everything, as networkd does on a link down;
-/// just the goto target; the table's routes) and requires each to be put
-/// back, identical, within a second, with traffic in the TUN again.
+/// just the goto target; the split table's routes; the DNS table's routes)
+/// and requires each to be put back, identical, within a second, with traffic
+/// in the TUN again and without mixing routes across tables 2091 and 2092.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs root in a network namespace of its own: test/netns/run.sh"]
 async fn tun_rules_restored_after_deletion() {
@@ -277,17 +287,35 @@ async fn tun_rules_restored_after_deletion() {
     let want = tun_rules();
     assert!(!want.is_empty(), "sail installed no rules");
     assert!(
+        want.iter().any(|l| l.contains("dport 53 lookup 2092"))
+            && want
+                .iter()
+                .any(|l| l.starts_with("-4 dns route default dev "))
+            && want
+                .iter()
+                .any(|l| l.starts_with("-6 dns route default dev ")),
+        "DNS policy rules and table 2092 routes not installed:\n{}",
+        want.join("\n")
+    );
+    assert!(
         tun.routed().await,
         "probe not routed through the TUN at start:\n{}",
         tun.logged()
     );
-    let cases: [(&str, fn()); 3] = [
+    let cases: [(&str, fn()); 4] = [
         ("all rules", || delete_rules(9091..=9101)),
         ("goto target", || delete_rules([9101])),
         ("table routes", || {
             for family in ["-4", "-6"] {
                 let _ = Command::new("ip")
                     .args([family, "route", "flush", "table", "2091"])
+                    .output();
+            }
+        }),
+        ("dns table routes", || {
+            for family in ["-4", "-6"] {
+                let _ = Command::new("ip")
+                    .args([family, "route", "flush", "table", "2092"])
                     .output();
             }
         }),

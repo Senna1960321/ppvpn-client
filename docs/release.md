@@ -12,7 +12,7 @@
   桌面客户端和特权服务用同一个版本，写在根 `Cargo.toml` 的 `[workspace.package] version`，各 crate 用
   `version.workspace = true` 继承，`Cargo.lock` 随之更新。`apps/macos/project.yml` 的 `MARKETING_VERSION`
   与它保持一致，改版本时一起改。
-- 一个版本一个 tag `vX.Y.Z`、一个 GitHub Release：里面是三个平台的安装包和 CLI 的归档。发行时安装包的版本
+- 一个版本一个 tag `vX.Y.Z`、一个 GitHub Release：里面是 macOS 与 Windows 桌面安装包、Linux（`x86_64` / `aarch64` 静态二进制）与 macOS CLI 的 `tar.gz` 归档，以及启用时的官网 Android APK（Linux 桌面图形安装包与 APT/DNF 软件源已下线，#677）。发行时安装包的版本
   来自手动触发时填的版本（必须在 tag `v<版本>` 上运行）；CLI 的构建核对它等于 `Cargo.toml` 的版本，不等则
   发行失败。
 - Go 内核的 Release 用的是同样的 tag 形式（v0.5.14 到 v0.5.21）。`release.yml` 拒绝 0.6.0 以下的 stable 版本，
@@ -24,17 +24,16 @@
 
 测试按依赖分三层，各个 job 和平台测试的约定见 [测试分层](testing.md)。只有两个 workflow：
 
-- `ci.yml`：PR 推送时跑全部测试，7 个 job 并行（`lint`、`unit`、`integration`、`desktop`、`linux`、`macos`、`windows`）。
+- `ci.yml`：PR 推送时按变更范围运行测试，各平台和 Android 更新测试的入口见[测试分层](testing.md)。
 - `release.yml`：
   - 安装包是 Flutter 版（`apps/flutter`，#401），文件名、更新源和签名与原生版相同；原生版不再发行。
-  - 每次合入 main：三个平台的安装包（`linux`、`macos`、`windows`，不读任何密钥：Windows 不签名、macOS ad-hoc 签名、
-    没有更新签名；macOS 的安装包和 CLI 只构建 arm64，x86_64 只在手动触发的运行里构建，#459），
-    deb 和 rpm 各在固定的 Ubuntu、Fedora 镜像里离线安装一次（依赖包来自缓存），apt/dnf 仓库自测（`linux-smoke`、`linux-repo`）；依赖变了时保存
+  - 每次合入 main：macOS 与 Windows 桌面安装包（`macos`、`windows`，不读任何密钥：Windows 不签名、macOS ad-hoc 签名、
+    没有更新签名；macOS 的安装包和 CLI 只构建 arm64，x86_64 只在手动触发的运行里构建，#459），以及 Linux（`x86_64`/`aarch64`）与 macOS 的 `ppvpn-cli` `tar.gz` 归档；依赖变了时保存
     `ci.yml` 恢复的构建缓存（`cache-*`）。什么都不发布。
   - 手动触发：`channel=stable` 在 tag `vX.Y.Z` 上，桌面应用、服务和 CLI 的无密钥构建先运行，不进入
     `desktop-release-stable`；中间产物只保留一天，macOS CLI 的未签名 slice 由同一次运行的签名 job 读取。
     `desktop-release-approval` 审批后才进入 `desktop-release-stable` 签名、公证和打包，
-    `release-files` 整体核对，`publish` 发 GitHub Release（安装包和 CLI，
+    `release-files` 整体核对，`publish` 发 GitHub Release（桌面安装包、CLI 归档和启用时的官网 APK，
     SHA256SUMS 和构建 provenance），`site` 按 Release 重建更新站点，`site-deploy` 把它上传到 R2。
     `channel=dev` 在 main 上、`desktop-release-dev` 里构建，从不发布。`channel=site` 经同一审批，只按已发布的
     Release 重建并上传更新站点。
@@ -56,10 +55,36 @@
 - `desktop-release-stable` 里不设 `PPVPN_API_BASE`：stable 只读仓库变量。
 
 - 值为空时构建失败：`apps/flutter/scripts/ci-build.sh`（桌面、Android、iOS）、`tools/cli/build-release.sh`、`tools/desktop/ci/build-macos-native.sh` 都会检查。
-- 应用里，登录页只信任这个地址的主机（后端按客户端请求的主机返回 `verification_uri`），增强模式的健康检查对它的主机做完整检查，应用打开的网页（购买、路由规则、手机「我的」里的页面）也从它推出。
+- 应用里，登录页只信任这个地址的同源 Origin（同时接受该同源地址或以 `/` 开头的同源相对路径 `verification_uri` / `verification_uri_complete`，统一解析到 `PPVPN_API_BASE` 的 Origin，见 #667），代理配置的规则集下载同样支持将 `/` 同源相对路径按 `PPVPN_API_BASE` 补全为绝对 `https` URL，增强模式的健康检查对它的主机做完整检查，应用打开的网页（购买、路由规则、手机「我的」里的页面）也从它推出。
 - 本地构建不设它时：Flutter 应用需要环境变量 `PPVPN_API_BASE`（或调试构建的设置项），CLI 按 dev 构建处理，也需要 `PPVPN_API_BASE`。
 - 换后端域名只改变量，不改代码。
 - 原生版（`apps/macos`、`apps/windows`、`apps/linux`）不再发行，它们的构建文件里还留着旧的默认地址，没有改。
+
+## Android 分发与签名
+
+`apps/flutter/scripts/ci-build.sh` 用 `ANDROID_DISTRIBUTION=play|apk` 同时选择原生 flavor 和 Dart 的
+`PPVPN_ANDROID_CHANNEL`。`ANDROID_FORMAT=aab` 默认用 `play`，`apk` 默认用 `apk`；AAB 不接受 `apk` flavor。
+两个 flavor 保持同一个应用 ID `com.peakpassvpn.ppvpn`。Play 包不带官网更新安装器，商店上传仍由 `android`
+任务使用上传密钥完成（[移动端接入](mobile.md)）；官网 APK 由单独的 `android-apk` 任务构建。
+
+官网 APK 的签名证书必须与 Play App Signing 的**应用签名证书**及已有安装一致；Play **上传密钥**不能默认代替它。
+只有能提供匹配的 APK 签名密钥时才启用。以下设置与 Play 上传用的 `ANDROID_UPLOAD_*` secrets 分开：
+
+| 名称 | 类型 | 放在 | 内容 |
+| --- | --- | --- | --- |
+| `ANDROID_APK_SIGNER_SHA256` | 变量 | 仓库 | 应用签名证书的 SHA-256，64 位十六进制，可带冒号；公开 pin，也是官网 APK 任务的启用开关 |
+| `ANDROID_APK_KEYSTORE` | secret | 环境 `desktop-release-stable` | 与该证书匹配的 APK 签名密钥库，base64 编码 |
+| `ANDROID_APK_KEYSTORE_PASSWORD`、`ANDROID_APK_KEY_ALIAS`、`ANDROID_APK_KEY_PASSWORD` | secret | 环境 `desktop-release-stable` | 密钥库密码、别名和密钥密码 |
+
+pin 必须是仓库变量，不能只放在环境里：job 是否运行在进入环境前就决定。pin 为空或显式选择 `publish_mobile=false`
+（纯桌面热修发行）时跳过 APK，历史的纯桌面发行仍可发布；启用后只有 stable 审批成功才构建，缺密钥、签名不符或构建失败
+都会阻止 `release-files` 发布。`PPVPN_UPDATE_SITE` 来自仓库变量 `DESKTOP_SITE_BASE`，该任务把 `PPVPN_RELEASE_CHANNEL`
+设为 `stable`。
+
+`tools/desktop/ci/android_release.py` 用 `apksigner` 验签并核对证书 pin，再用 `apkanalyzer` 核对包名、版本和
+versionCode，产出 `PPVPN-<版本>-<构建号>-android.apk` 与 `release-meta-android-apk.json`。APK 与桌面安装包
+一起进入 Release、SHA256SUMS 和构建 provenance；演练只生成草稿和站点 artifact。手机上的权限授权和安装确认
+由用户操作，流程见[Android 分发与更新](mobile.md#android-分发与更新)。
 
 ## Windows 签名（Azure Artifact Signing）
 
@@ -87,10 +112,9 @@ stable 的服务在审批前编译，所以 **仓库变量**也必须设置 `PPV
 
 ## 更新站点（R2）
 
-更新站点 `https://pkg.peakpassvpn.com`（仓库变量 `DESKTOP_SITE_BASE`）是 Cloudflare R2 的一个 bucket，
-不是 GitHub Pages（Pages 上限 1 GB，只 apt/dnf 仓库 5 个版本就约 600 MB）。内容：
+更新站点 `https://pkg.peakpassvpn.com`（仓库变量 `DESKTOP_SITE_BASE`）是 Cloudflare R2 的一个 bucket。内容：
 
-- `desktop/channels/stable.json`（频道指针）和 `desktop/stable/appcast-<平台>.xml`（macOS、Windows 的 Sparkle 源）；
+- `desktop/channels/stable.json`（桌面三平台 `macos-arm64`、`macos-x64`、`windows-x64` 的频道指针）和 `desktop/stable/appcast-<平台>.xml`（macOS、Windows 的 Sparkle 源）；
 - 最新版本的 macOS 和 Windows 安装包 `desktop/stable/<版本>/<构建号>/<文件>`：appcast 的 enclosure 和频道指针的
   `url` 指向这里，而不是 GitHub Release（经 Cloudflare 缓存；GitHub 的下载在一些网络下很慢）。文件就是 Release
   里那份（`site` 先按 SHA256SUMS 和 provenance 校验），Sparkle/WinSparkle 再校验 EdDSA 签名；Release 里的
@@ -100,18 +124,18 @@ stable 的服务在审批前编译，所以 **仓库变量**也必须设置 `PPV
   平台项有 `install_file`、`install_url`、`install_length`、`install_sha256`、`install_ed_signature`。release-meta
   里没有这个签名的版本（#548 以前）不放 pkg，指针也没有这些字段，应用照旧用 Sparkle 的提示。两个 DMG、两个 pkg
   加 Windows 安装包，每个版本约 275 MB；
-- `linux/`：apt 仓库（`linux/apt`，suite `stable`，保留最近 5 个版本的 deb）、dnf 仓库（`linux/rpm/stable`，
-  rpm 本身从 GitHub Release 下载）、安装源设置包、公钥和 `linux/stable/latest.json`（Linux 应用的更新检查）；
-- 已停用的 dev 频道：`linux/dev/latest.json` 和 `desktop/dev/appcast-<平台>.xml` 是 stable 的副本，让以前装的
-  dev 构建收到 stable 的更新。dev 的 apt suite 和 `linux/rpm/dev` 不再写，bucket 里旧的原样留着。
+- 启用官网 APK 后，`android/stable/latest.json` 指向
+  `android/stable/<版本>/<构建号>/PPVPN-<版本>-<构建号>-android.apk`。站点构建先核对 APK 元数据和文件的版本、
+  长度与 SHA-256，再写任何桌面或 Android 文件。没有 APK 的历史 Release 仍可重建；有 APK 却缺元数据会拒绝；
+- 已停用的 dev 频道：`desktop/dev/appcast-<平台>.xml` 是 stable 的副本，让以前装的
+  macOS 和 Windows dev 构建收到 stable 的更新；
+- 已下线的 `linux/` 前缀（旧版 apt/dnf 仓库、安装包与 `linux/stable/latest.json`，#677）：站点不再生成该前缀，`upload-site.sh` 在上传完成后分页列举并幂等清理桶内残留的 `linux/*` 对象。
 
-每次都从 GitHub Releases 重建整个站点（`site`，带签名密钥），再由 `site-deploy`（只带 R2 的密钥）用 S3 API
-（runner 自带的 AWS CLI，`tools/desktop/ci/upload-site.sh`）覆盖上传：先传不会变的文件（pool 里的包、by-hash
-索引、repodata 数据文件、带版本的设置包），再传索引（`Packages*`）、签名的索引（`Release`/`InRelease`/
-`repomd.xml`）、更新检查（`latest.json`、appcast），频道指针最后。不变的文件 `Cache-Control: public,
+每次都从最新稳定 GitHub Release 重建站点（`site`），再由 `site-deploy`（只带 R2 的密钥）用 S3 API
+（runner 自带的 AWS CLI，`tools/desktop/ci/upload-site.sh`）覆盖上传：先传不会变的文件（桌面安装包和 Android APK），再传 appcast 更新源，桌面频道指针和 Android `latest.json` 最后。不变的文件 `Cache-Control: public,
 max-age=31536000, immutable`，其余 `no-cache`；bucket 里已有、内容不同的不变文件会被拒绝，整个上传不开始。
-不删除任何对象：客户端已经拿到的索引所指的文件一直在，旧版本的包、安装包和旧的 by-hash 文件会累积，需要时手动清理
-（安装包只有当前频道指针所指的版本还在用）。
+`desktop/`、`android/` 中任何一个前缀列举失败也会在上传前停止。
+除幂等清理已退役的 `linux/*` 前缀外，不删除 `desktop/` 与 `android/` 下的既有对象：旧版本的安装包会累积，需要时手动清理（安装包只有当前频道指针所指的版本还在用）。
 
 需要在仓库里建的（名字固定）：
 
@@ -128,12 +152,12 @@ max-age=31536000, immutable`，其余 `no-cache`；bucket 里已有、内容不�
 演练（`rehearsal`，在 main 上的 stable 运行）照常构建、签名、出草稿 Release，按本次的文件构建站点，作为
 artifact `site` 保留三天，并在日志里打出上传的顺序和缓存设置（`upload-site.sh --plan`）。审批之后，
 `site-check` 在 `desktop-release-stable` 里带着 R2 的密钥只读地核对一遍（`upload-site.sh --check`）：
-列出桶里 `linux/` 和 `desktop/` 下的对象，像上传那样比对不可变文件（内容不同就失败），并列出真正上传时
-会覆盖的现有文件，结果写在运行摘要里。演练不上传任何东西；密钥的写权限在第一次正式发布时才用到。
+列出桶里 `desktop/` 和 `android/` 下的对象，像上传那样比对不可变文件（内容不同就失败），并列出真正上传时
+会覆盖的现有文件以及待清理的 `linux/*` 对象数量，结果写在运行摘要里。演练不上传任何东西；密钥的写权限在第一次正式发布时才用到。
 
 ### 官网下载（私有桶）
 
-官网下载页的五个按钮（`macos-arm64`、`macos-x64`、`windows-x64`、`linux-x64-deb`、`linux-x64-rpm`）和 0.6.0
+官网桌面下载入口（`macos-arm64`、`macos-x64`、`windows-x64`）和 0.6.0
 之前的应用的更新检查都走后端：`/api/v1/desktop/native/releases/<平台>/download` 跳转到私有 R2 桶里安装包的
 短时签名地址，`/api/v1/desktop/releases/<平台>/appcast.xml` 是 Sparkle 源。后端没有发布记录，每次请求都读桶里
 的渠道指针，所以发布就是上传文件、再移动指针：
@@ -149,8 +173,8 @@ macOS 从 0.6.2 起另有首次安装用的 `PPVPN-<版本>-macos-<架构>.pkg`�
 都能发现。有这四项时 `/download` 给 `.pkg`，后端的旧版更新源仍指向 DMG。
 
 `downloads-deploy`（`tools/desktop/ci/upload-downloads.sh`）在 GitHub Release 发出之后，用同一批文件（artifact
-`release-files`）上传：先按 release-meta 核对每个安装包（长度、SHA-256，macOS 和 Windows 还要 `ed_signature`），
-桶里已有而内容不同的发布文件直接拒绝、内容相同的保留（失败后可以重跑），全部传完才移动五个指针。指针一动，
+`release-files`）上传：先按 release-meta 核对每个安装包（长度、SHA-256 与 `ed_signature`），
+桶里已有而内容不同的发布文件直接拒绝、内容相同的保留（失败后可以重跑），全部传完才移动三个桌面平台指针。指针一动，
 官网下载的就是这个版本，旧版应用也会收到更新提示。演练时由 `downloads-check` 只读地做同样的核对
 （`--check`），并列出每个指针现在指向的版本，不写任何东西。
 

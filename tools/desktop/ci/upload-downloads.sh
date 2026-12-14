@@ -29,7 +29,7 @@
 #                                               names now; writes nothing (the rehearsal)
 #
 # <release dir> is the release's files in one directory (release.yml's artifact
-# release-files): the five installers, the macOS packages and their release-meta-<platform>.json. Every installer
+# release-files): the three desktop installers, the macOS packages and their release-meta-<platform>.json. Every installer
 # is checked against its release-meta before the bucket is touched. A release object is never
 # replaced: one already there with other content is refused before anything is uploaded, one
 # with the same content is kept (a run that failed half way can be run again). The pointers
@@ -60,7 +60,7 @@ DIR="${1%/}"
 [[ "$CHANNEL" == stable ]] || die "only the stable channel is published, not $CHANNEL"
 command -v jq >/dev/null 2>&1 || die "jq is required"
 
-PLATFORMS=(macos-arm64 macos-x64 windows-x64 linux-x64-deb linux-x64-rpm)
+PLATFORMS=(macos-arm64 macos-x64 windows-x64)
 RELEASES="clients/desktop/native/releases/$VERSION/$BUILD"
 POINTERS="clients/desktop/native/channels/$CHANNEL"
 IMMUTABLE_CACHE="public, max-age=31536000, immutable"
@@ -72,8 +72,6 @@ content_type() {
     *.dmg) echo "application/x-apple-diskimage" ;;
     *.pkg) echo "application/octet-stream" ;;
     *.exe) echo "application/vnd.microsoft.portable-executable" ;;
-    *.deb) echo "application/vnd.debian.binary-package" ;;
-    *.rpm) echo "application/x-rpm" ;;
     *.json) echo "application/json" ;;
     *) echo "application/octet-stream" ;;
   esac
@@ -97,12 +95,8 @@ for platform in "${PLATFORMS[@]}"; do
   [[ -f "$DIR/$file" ]] || die "$platform: $file is missing"
   [[ "$(field .length)" == "$(stat -c %s "$DIR/$file")" ]] || die "$platform: $file does not have the release-meta's length"
   [[ "$(field .sha256)" == "$(sha256 "$DIR/$file")" ]] || die "$platform: $file does not have the release-meta's SHA-256"
-  # macOS and Windows update through Sparkle, which verifies the EdDSA signature; the Linux
-  # packages are signed by their repositories instead.
-  case "$platform" in
-    linux-*) ;;
-    *) [[ -n "$(field .ed_signature)" ]] || die "$platform: ed_signature is missing" ;;
-  esac
+  # macOS and Windows update through Sparkle/WinSparkle, which verify the EdDSA signature.
+  [[ -n "$(field .ed_signature)" ]] || die "$platform: ed_signature is missing"
   FILE[$platform]="$file"
   # The first-install package: all three fields valid, or none, and its EdDSA signature when
   # the release has one; install_path is the upload's.

@@ -53,12 +53,15 @@ and runs `packaging/postinstall`, which hands the bundle to the console user
 so that Sparkle updates it without an administrator prompt
 (docs/security.md). `SPARKLE_PRIVATE_KEY_FILE` fills `ed_signature` and
 `install_ed_signature`: the privileged service checks the package with the
-same key before it installs it silently (#548). For stable
-releases, `release.yml` compiles the app and service before approval. Its `macos`
-job then calls `tools/desktop/ci/build-macos-native.sh` with those artifacts to
-sign and package each architecture after approval.
+same key before it installs it silently (#548). The release workflow runs
+`tools/desktop/ci/build-macos-native.sh` separately for each architecture on
+Apple silicon runners, with an artifact per architecture. A merge builds
+arm64; manual runs build both arm64 and x86_64.
 
 ## Signing and installing
+
+For stable releases, the app and service compile while approval is pending.
+Signing and packaging start after approval and use those same artifacts.
 
 Releases are signed with our Apple Developer ID (Team ID in
 `crates/service/src/macos_team_id`, #471) and notarized. CI

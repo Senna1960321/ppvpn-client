@@ -84,3 +84,111 @@ async fn engine() {
     println!("engine running");
     std::future::pending::<()>().await;
 }
+
+/// A minimal UDP + TCP DNS server in the uplink namespace (`PPVPN_NETNS_DNS_ADDRS`,
+/// comma-separated `SocketAddr`s) that logs each received query name to
+/// `PPVPN_NETNS_DNS_LOG` and answers `A 198.51.100.42` / `AAAA 2001:db8:100::42`.
+#[test]
+#[ignore = "started by runtime::netns_tests in the uplink namespace"]
+fn dns_trap() {
+    use std::fs::OpenOptions;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    use std::sync::{Arc, Mutex};
+
+    use hickory_proto::op::{Message, MessageType, ResponseCode};
+    use hickory_proto::rr::{RData, Record, RecordType};
+
+    let Ok(addrs) = std::env::var("PPVPN_NETNS_DNS_ADDRS") else {
+        return;
+    };
+    let log_path = std::env::var("PPVPN_NETNS_DNS_LOG").expect("dns_trap: log path");
+    let log_file = Arc::new(Mutex::new(
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .expect("dns_trap: open log"),
+    ));
+
+    let answer_packet =
+        move |proto: &'static str, local: SocketAddr, raw: &[u8]| -> Option<Vec<u8>> {
+            let req = Message::from_vec(raw).ok()?;
+            let q = req.queries.first()?.clone();
+            if let Ok(mut f) = log_file.lock() {
+                let _ = writeln!(f, "{proto}:{local}:{}", q.name);
+                let _ = f.flush();
+            }
+            let mut resp = Message::new(req.id, MessageType::Response, req.op_code);
+            resp.metadata.recursion_desired = req.recursion_desired;
+            resp.metadata.recursion_available = true;
+            resp.metadata.response_code = ResponseCode::NoError;
+            resp.add_query(q.clone());
+            match q.query_type {
+                RecordType::A => {
+                    resp.add_answer(Record::from_rdata(
+                        q.name.clone(),
+                        60,
+                        RData::A(Ipv4Addr::new(198, 51, 100, 42).into()),
+                    ));
+                }
+                RecordType::AAAA => {
+                    let v6: Ipv6Addr = "2001:db8:100::42".parse().unwrap();
+                    resp.add_answer(Record::from_rdata(
+                        q.name.clone(),
+                        60,
+                        RData::AAAA(v6.into()),
+                    ));
+                }
+                _ => {
+                    let _ = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+                }
+            }
+            resp.to_vec().ok()
+        };
+
+    for item in addrs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let addr: SocketAddr = item.parse().expect("dns_trap: socket addr");
+        let udp = UdpSocket::bind(addr).unwrap_or_else(|e| panic!("dns_trap udp {addr}: {e}"));
+        let tcp = TcpListener::bind(addr).unwrap_or_else(|e| panic!("dns_trap tcp {addr}: {e}"));
+        let answer_udp = answer_packet.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = udp.recv_from(&mut buf) {
+                if let Some(reply) = answer_udp("udp", addr, &buf[..n]) {
+                    let _ = udp.send_to(&reply, peer);
+                }
+            }
+        });
+        let answer_tcp = answer_packet.clone();
+        std::thread::spawn(move || {
+            for conn in tcp.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let answer_conn = answer_tcp.clone();
+                std::thread::spawn(move || {
+                    let mut len_buf = [0u8; 2];
+                    while conn.read_exact(&mut len_buf).is_ok() {
+                        let len = u16::from_be_bytes(len_buf) as usize;
+                        let mut body = vec![0u8; len];
+                        if conn.read_exact(&mut body).is_err() {
+                            break;
+                        }
+                        if let Some(reply) = answer_conn("tcp", addr, &body) {
+                            let Ok(reply_len) = u16::try_from(reply.len()) else {
+                                break;
+                            };
+                            if conn.write_all(&reply_len.to_be_bytes()).is_err()
+                                || conn.write_all(&reply).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+    println!("dns_trap ready");
+    loop {
+        std::thread::park();
+    }
+}

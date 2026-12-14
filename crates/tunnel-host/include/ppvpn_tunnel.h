@@ -40,6 +40,9 @@ char *ppvpn_tunnel_settings(int32_t platform);
  * {"code": "...", "message": "..."}, valid during the call only. The native
  * side then ends the tunnel (iOS: cancelTunnelWithError) and calls
  * ppvpn_tunnel_stop. Never called for a stop the native side asked for.
+ * Return promptly; queue work instead of waiting for another thread to
+ * stop the host. A concurrent stop waits for an entered callback. Calling
+ * stop on the callback's own thread is supported and never waits on itself.
  */
 typedef void (*ppvpn_tunnel_exit_fn)(void *context, const char *reason);
 
@@ -49,8 +52,8 @@ typedef void (*ppvpn_tunnel_exit_fn)(void *context, const char *reason);
  * - tun_fd: the tunnel's fd (iOS: the utun fd of the packet flow). The
  *   host dup()s it for each engine start and never closes it: the caller
  *   closes it after ppvpn_tunnel_stop returns, if it owns it.
- * - socket_path: <App Group container>/tunnel.sock (Android:
- *   <filesDir>/tunnel.sock). Longer than 104 bytes: the host binds it
+ * - socket_path: <App Group container>/data/tunnel.sock (Android:
+ *   <filesDir>/data/tunnel.sock). Longer than 104 bytes: the host binds it
  *   relative to its directory. A stale file there is replaced.
  * - state_dir: a directory the host may write (rule-set cache, logs);
  *   created if missing. iOS: inside the App Group container.
@@ -69,8 +72,13 @@ char *ppvpn_tunnel_start(int32_t tun_fd, const char *socket_path, const char *st
 
 /*
  * Stops the engine (routes are the system's: nothing to undo), closes the
- * socket and its watch connections, removes the socket file. Blocks until
- * done (a few seconds at most). Without a running host: nothing.
+ * socket and its watch connections, removes the socket file. Normally waits
+ * for the engine and any entered callback. If a needed shutdown worker cannot
+ * be allocated, runtime cleanup runs in background; callback draining still
+ * completes before return. Without a running host: nothing.
+ * No callback can start after this returns. A callback already entered is
+ * drained before return, except when stop is called from that callback
+ * itself. Keep its context valid through that callback's return as well.
  */
 void ppvpn_tunnel_stop(void);
 

@@ -7,7 +7,7 @@ import { truthy } from "@actions/expressions/result";
 import { parse } from "yaml";
 
 const { jobs } = parse(readFileSync(new URL("../../../.github/workflows/release.yml", import.meta.url), "utf8"));
-const compileJobs = ["linux", "windows-app", "windows-service", "macos-app", "macos-service", "cli-linux", "cli-macos-build"];
+const compileJobs = ["windows-app", "windows-service", "macos-app", "macos-service", "cli-linux", "cli-macos-build"];
 const packageJobs = ["windows", "macos", "cli-macos"];
 const azureVariables = ["AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_SUBSCRIPTION_ID", "ARTIFACT_SIGNING_ENDPOINT", "ARTIFACT_SIGNING_ACCOUNT", "ARTIFACT_SIGNING_PROFILE"];
 
@@ -82,7 +82,7 @@ test("signing requires approval and every compile dependency; dev and merge may 
     for (const channel of ["stable", "dev", ""]) {
       assert.equal(condition(job, context(channel)), true, `${job}: ${channel}`);
     }
-    for (const approval of ["", "failure", "cancelled"]) {
+    for (const approval of ["", "failure", "cancelled", "skipped"]) {
       const values = context("stable");
       values.needs.approve.result = approval;
       assert.equal(condition(job, values), false, `${job}: ${approval}`);
@@ -143,11 +143,16 @@ test("dev Windows signing still requires all Azure configuration and a publisher
   assert.equal(variable("windows-service", "PPVPN_WINDOWS_ALLOW_UNSIGNED_CLIENT", context("", { vars })), "1");
 });
 
-test("Linux final artifacts retain dev and merge retention while stable intermediates expire sooner", () => {
-  for (const job of ["linux", "cli-linux"]) {
+test("unsigned handoffs last one day and Linux CLI keeps its dev and merge retention", () => {
+  for (const job of compileJobs) {
     const upload = jobs[job].steps.find(step => step.uses?.startsWith("actions/upload-artifact@"));
-    for (const [channel, days] of [["stable", "1"], ["dev", "3"], ["", "0"]]) {
-      assert.equal(evaluate(upload.with["retention-days"], context(channel)).coerceString(), days, `${job}: ${channel}`);
+    assert.ok(upload, job);
+    if (job === "cli-linux") {
+      for (const [channel, days] of [["stable", "1"], ["dev", "3"], ["", "0"]]) {
+        assert.equal(evaluate(upload.with["retention-days"], context(channel)).coerceString(), days, channel);
+      }
+    } else {
+      assert.equal(upload.with["retention-days"], 1, job);
     }
   }
 });

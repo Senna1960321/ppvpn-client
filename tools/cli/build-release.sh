@@ -58,8 +58,9 @@ fail() {
 	exit 1
 }
 
-crate=$(cargo metadata --locked --no-deps --format-version 1 |
-	jq -r '.packages[] | select(.name == "ppvpn-cli") | .version')
+metadata=$(cargo metadata --locked --no-deps --format-version 1)
+crate=$(jq -r '.packages[] | select(.name == "ppvpn-cli") | .version' <<<"$metadata")
+target_dir=$(jq -er '.target_directory' <<<"$metadata")
 [ -n "$crate" ] || fail "no ppvpn-cli in cargo metadata"
 
 # What the binary is built as: release builds take no profile or version
@@ -139,7 +140,7 @@ macos)
 		if [ "$stage_mode" != package ]; then
 			cargo build --release --locked -p ppvpn-cli --target "$target"
 		fi
-		[ -f "target/$target/release/ppvpn" ] || fail "missing prebuilt CLI slice: $target"
+		[ -f "$target_dir/$target/release/ppvpn" ] || fail "missing prebuilt CLI slice: $target"
 	done
 	case "${archs[*]}" in
 	"arm64 x86_64") platform=macos-universal ;;
@@ -147,15 +148,15 @@ macos)
 	*) fail "macos builds aarch64-apple-darwin, or it and x86_64-apple-darwin in that order" ;;
 	esac
 	[ "$platform" = macos-universal ] || [ "${CHANNEL:-}" != stable ] || fail "a stable build is universal"
+	bin=$target_dir/$platform/ppvpn
+	mkdir -p "$(dirname "$bin")"
 	if [ "$stage_mode" = build ]; then
 		# No certificate, keychain, notary or final archive is touched here.
 		rmdir "$work"
 		exit 0
 	fi
-	bin=$root/target/$platform/ppvpn
-	mkdir -p "$(dirname "$bin")"
 	slices=()
-	for target in "${targets[@]}"; do slices+=("target/$target/release/ppvpn"); done
+	for target in "${targets[@]}"; do slices+=("$target_dir/$target/release/ppvpn"); done
 	lipo -create -output "$bin" "${slices[@]}"
 	lipo "$bin" -verify_arch "${archs[@]}"
 	# Symbols out before signing: a dSYM (the symbol tables of both slices;

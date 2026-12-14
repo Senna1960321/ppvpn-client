@@ -1,10 +1,10 @@
-# Flutter desktop prototype
+# Flutter app
 
-Step 2 of #330 (issue #387): one Flutter window with the overview and the
-nodes pages, plus the menu bar / tray icon, on Windows, macOS and Linux. It
-runs on the same client as the native apps (`crates/desktop`), through
-flutter_rust_bridge. It does not replace the native apps and is not part of
-any release.
+The desktop and mobile Flutter app, backed by the Rust client through
+flutter_rust_bridge. Desktop releases use this app. Android builds have
+separate Google Play and website APK distributions; the mobile tunnel host
+and current device-validation scope are described in
+[Mobile integration](../../docs/mobile.md).
 
 ## Layout
 
@@ -80,9 +80,9 @@ any release.
   system's admin prompt, exactly as the native apps do (same paths and
   helpers: `rust/src/hooks.rs`). The helpers (`ppvpn-service-install`,
   `-uninstall`, and on macOS `ppvpn-service`) must sit next to the app's
-  executable; `scripts/ci-build.sh` does not put them there. On Linux,
-  `scripts/install-linux-layout.sh` does, on macOS
-  `scripts/package-macos.sh` (see below).
+  executable; `scripts/ci-build.sh` does not put them there. On macOS
+  `scripts/package-macos.sh` puts them in the bundle, and on Windows
+  `scripts/package-windows.ps1` stages them into the installer (see below).
 - Quitting from the tray puts the system proxy back (`Client::shutdown`).
   Closing the window only hides it.
 - The app takes over the native apps' data in place (#401 step 5): the
@@ -108,8 +108,9 @@ any release.
     session has no Secret Service.
 - The settings page (#401 step 3) sets the appearance, the language and
   the routing mode, and shows the account, the version and the system
-  service's status. Update checks and installing the service come in later
-  steps: their rows are shown, disabled.
+  service's status. Update controls are available when the build has an
+  updater or notice feed (see [Updates](#updates)). Website Android builds
+  expose the same version/update section from the sign-in page and Me.
 - Launch at login (#401 step 4) is the native apps' own, off by default,
   its state read from the system: `SMAppService.mainApp` on macOS, in the
   runner's Swift (`LoginItem` in `MainFlutterWindow.swift`, channel
@@ -146,31 +147,35 @@ any release.
   There are no emoji flags: platforms draw them differently, and Windows
   draws them as letters.
 - Not yet (to-dos on #387 and #401): the node search field and context
-  menu, the message rows' context menu, check for updates in the tray
-  (in-app update, #401 step 5).
+  menu, and the message rows' context menu.
 
 ## Building
 
-Builds and tests run only in CI (`ci.yml`, job `flutter`), on the three
-platforms, and only when `apps/flutter/` or `crates/desktop/` changes.
-`scripts/ci-build.sh` does the following:
+CI builds the shipping desktop GUI apps on macOS and Windows in the `flutter`
+job (`ubuntu-latest` runs `FLUTTER_TARGET=checks` for bridge codegen, Dart
+static analysis and UI regression checks; Linux desktop GUI installers and
+repositories are retired, #677), and mobile apps in `android` and `ios`.
+`tools/ci-changes.sh` selects the affected jobs, including the Android job when
+its updater test harness changes. `scripts/ci-build.sh` does the following:
 
-1. generates the platform runner (`flutter create`), copies `runner/<os>/`
-   over it, gives it the native apps' identity (above), and keeps the window
-   hidden until `main.dart` shows it on Windows and Linux;
+1. for platform builds, generates the platform runner (`flutter create`),
+   copies `runner/<os>/` over it, gives it the native apps' identity (above),
+   and keeps the window hidden until `main.dart` shows it on Windows;
 2. generates the bridge glue (`flutter_rust_bridge_codegen generate`);
-3. analyses the Dart code;
+3. analyses the Dart code and, when `FLUTTER_TARGET=checks`, runs the host
+   `checks/` tests and exits without building a native runner (both are skipped
+   when `PPVPN_SKIP_ANALYZE=1`);
 4. builds the Rust library and the app in release mode, with the version
    and build number;
 5. copies the library into the bundle.
 
-`scripts/smoke.sh` then starts the app and checks that it is still running
-after 20 s. It takes a screenshot and notes the resident memory and the
-bundle's sizes. The job summary shows those numbers, and the artifact
-`flutter-<os>` holds the screenshot. Nothing generated is committed (see
-`.gitignore`).
+`scripts/smoke.sh` then starts the built macOS or Windows app and checks that
+it is still running after 20 s. It takes a screenshot and notes the resident
+memory and the bundle's sizes. The job summary shows those numbers, and the
+artifact `flutter-<os>` holds the screenshot. Nothing generated is committed
+(see `.gitignore`).
 
-`e2e/run.sh` runs the signed-in flow end to end on each platform (#401
+`e2e/run.sh` runs the signed-in flow end to end on macOS and Windows (#401
 step 1). It covers device sign-in, choosing a node, connecting in standard
 mode, a request through the node, disconnecting and signing out. The
 setup is:
@@ -194,6 +199,46 @@ Pinned versions:
 | tray_manager | 0.8.0 | `pubspec.yaml` |
 | nativeapi | 0.5.2 | `pubspec.yaml` |
 | window_manager | 0.5.2 | `pubspec.yaml` |
+
+## Android distributions
+
+On Linux, set `FLUTTER_TARGET=android`, the Android SDK/NDK paths and
+`PPVPN_API_BASE_DEFAULT`, then run `scripts/ci-build.sh` with the Rust and
+Flutter toolchains used by CI. The script generates the runner and bridge,
+then selects both the native flavor and Dart's `PPVPN_ANDROID_CHANNEL`:
+
+| Build inputs | Distribution | Output under `apps/flutter/` |
+| --- | --- | --- |
+| `ANDROID_FORMAT=apk` (default) | `apk` by default | `build/app/outputs/flutter-apk/app-apk-release.apk` |
+| `ANDROID_FORMAT=aab` | `play` by default | `build/app/outputs/bundle/playRelease/app-play-release.aab` |
+| `ANDROID_FORMAT=apk ANDROID_DISTRIBUTION=play` | Play behavior in an APK for testing | `build/app/outputs/flutter-apk/app-play-release.apk` |
+
+`ANDROID_DISTRIBUTION` can explicitly be `play` or `apk`; AAB builds require
+`play`. Both use application ID `com.peakpassvpn.ppvpn`, minimum API 26 and
+arm64-v8a/x86_64. `PPVPN_BUILD_NUMBER` is the versionCode, with local zero
+mapped to 1. `scripts/android-distribution.py` generates the flavors and
+embeds `<PPVPN_UPDATE_SITE>/android/<PPVPN_RELEASE_CHANNEL>/latest.json`
+only in `apk`; without both values its updater is unavailable.
+
+Play's source set has no APK downloader, installer provider or install
+permission. Its UI hides external purchase and About links; message and
+notification links pass the same restricted origin/path policy in
+`lib/distribution.dart`. Missing or unknown Dart distribution metadata uses
+the Play policy. `apk` retains website behavior and the native updater.
+
+`ANDROID_KEYSTORE_FILE`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`
+and `ANDROID_KEY_PASSWORD` select the signing key; without a key the local
+build uses the template's debug key. Play AABs use the upload key. Published
+website APKs require the app-signing identity and pinned certificate
+described in [Android release configuration](../../docs/release.md#android-分发与签名).
+`scripts/check-android-signature.sh` checks AAB JAR signatures with `keytool`
+and APK signatures with `apksigner`, including APKs without a v1 signature.
+
+The native and workflow tests have a separate
+[runner and prerequisites](../../tools/desktop/ci/android-update-tests/README.md).
+Flutter's `checks/` tests cover Play link policy and the phone update UI;
+the emulator VPN smoke test selects `--flavor apk` and the matching Dart
+distribution explicitly.
 
 ## macOS packaging
 
@@ -230,12 +275,10 @@ build, and checks the heartbeat every five minutes, with `launchctl
 kickstart` and a rate-limited re-registration.
 
 CI (job `flutter`, macOS) packages the arm64 slice ad-hoc with the client
-and the helpers in debug. It checks the bundle, the signatures, the DMG,
-the expanded `.pkg` and release-meta. In release.yml, `macos-app` and
-`macos-service` compile before stable approval; `macos` then packages each
-architecture through `tools/desktop/ci/build-macos-native.sh`
-(`PPVPN_FLUTTER_BUNDLE`), with the release's signing and Sparkle keys after
-approval. A merge builds arm64; manually triggered runs build both architectures.
+and the helpers in debug. It checks the bundle, the signatures, the update
+archive, the expanded `.pkg` and release-meta. The `macos` job in `release.yml`
+packages each architecture separately through `tools/desktop/ci/build-macos-native.sh`
+(`PPVPN_FLUTTER_BUNDLE`). A merge builds arm64. Manual runs build arm64 and x86_64.
 
 ## Windows installer
 
@@ -254,7 +297,11 @@ it installs, so an upgrade from the native app removes the native app's
 files, and the next upgrade this app's. Authenticode signing and the
 update feed's EdDSA signature take the native build's environment
 (`WINDOWS_SIGN_COMMAND`, `PPVPN_WINDOWS_PUBLISHER_EKU`, `SPARKLE_PRIVATE_KEY`);
-the version is `PPVPN_VERSION` and `PPVPN_BUILD_NUMBER`, as for
+when signing is enabled, `scripts/sign-staged-pe.ps1` signs our own binaries and
+every unsigned staged `.exe`/`.dll` (while preserving valid third-party
+signatures such as `wintun.dll` and the Visual C++ runtime) and verifies that
+every staged PE file has a valid Authenticode signature before building the
+installer. The version is `PPVPN_VERSION` and `PPVPN_BUILD_NUMBER`, as for
 `ci-build.sh`, and the bundle's `ppvpn.exe` must carry it.
 
 For stable releases, `windows-service` builds with `-ServiceOnly` before
@@ -267,14 +314,23 @@ What the installer expects of the app, as of the native one:
 
 - the quit event `Local\PPVPN.Desktop.Quit`: the running instance creates
   it (`rust/src/instance.rs`); set, the app quits as the tray's Quit does.
-  The installer and uninstaller set it before replacing or removing the
-  files;
+  The ordinary installer and uninstaller set it before replacing or
+  removing the files; service updates use the separate mode below;
 - `ppvpn.exe --set-shortcut-aumid <.lnk>` stamps the AppUserModelID
   `PeakPass.PPVPN` on the shortcut the installer created and exits
   (`rust/src/aumid.rs`). At every start the app also sets it as the
   process's AppUserModelID and writes its notification registration
   (display name, icon, `ppvpn.exe --toast-activated` as the click
   activator), as the push agent does; the uninstaller removes it.
+
+The privileged service invokes the installer with `/S /SERVICEUPDATE`
+after the initiating app exits (#548). This mode refuses to proceed while
+`tasklist` reports any `ppvpn.exe`, including another user's session, or
+when enumeration fails. It leaves those apps running and exits before
+stopping the service or push agent. It also suppresses the installer's app
+and push-agent relaunch; the service's independent update process handles
+reopening the app in its original user's session. The request and result
+contract is in [host integration, section 16](../../docs/host-integration.md#16-桌面特权服务静默更新548).
 
 In CI (`ci.yml`, job `flutter` on Windows) the installer is built
 unsigned, then `scripts/smoke-installer.ps1` installs it over the native
@@ -296,65 +352,22 @@ From the native apps' feeds, as they update (`lib/updates.dart`):
   switch as `AutoCheckUpdates` in `app-settings.json`. Once its installer
   runs, the app hides and waits for the installer's quit event, then
   quits on its own after 30 s.
-- Linux: a notice in the settings page with the upgrade command, when the
-  repository's `latest.json` (`PPVPN_UPDATE_FEED`, else the channel's, else
-  stable's on the update site) has a newer build than `PPVPN_VERSION` and
-  `PPVPN_BUILD_NUMBER` baked into the bridge. A build without a build number
-  or outside a package has no notice.
+- Website Android APK: initialized before the phone UI starts, including
+  while signed out. It checks after 15 seconds and every 24 hours, or from
+  Check for Updates. Download and Install opens Android's install permission
+  settings when needed; return and tap again after granting permission.
+  The native plugin checks the HTTPS origin, bytes, package/version and
+  installed signer before sharing a private-cache file with Android's
+  installer. The user confirms installation; Play builds use store updates.
 
-Builds without a feed (CI's, local ones) have updates off and no
+Builds without a feed have updates off and no
 「检查更新…」.
 
-## Linux layout and the enhanced-mode end-to-end test
+## Linux platform status (#677)
 
-`scripts/install-linux-layout.sh <bundle> <service-bin-dir>` (root, Linux
-only) installs the bundle as the native packages do
-(`packaging/linux/nfpm.yaml`). The executable becomes
-`/usr/lib/ppvpn/ppvpn`, root-owned and 0755, because that is the only
-client the privileged service accepts. `lib/` and `data/` sit beside it,
-and so do `ppvpn-service`, `ppvpn-service-install` and
-`ppvpn-service-uninstall`, which is where `rust/src/hooks.rs` looks for
-them. To remove it, run
-`/usr/lib/ppvpn/ppvpn-service-uninstall` and then `rm -rf /usr/lib/ppvpn`.
-
-`scripts/package-linux.sh <bundle>` makes the deb and rpm in that layout
-(`packaging/linux/nfpm.yaml`): the files the native release makes
-(`PPVPN-<version>-linux-x64.{deb,rpm}` and their `release-meta-linux-x64-*.json`),
-under the native package's name `ppvpn`, version and release (the build
-number), with its maintainer scripts and push agent autostart entry
-(`packaging/linux`), so it upgrades the native package in place. The
-dependencies are GTK 3, X11 and XInput, EGL, xdg-utils and pkexec instead of
-GTK 4, libadwaita and .NET's. It builds the service and the push agent
-itself. CI builds both in the Linux `flutter` job and checks each in a fresh
-container (`scripts/package-smoke.sh`, ubuntu:24.04 and fedora:latest): the
-libraries resolve from the dependencies, the app starts, it is removed
-cleanly, and the deb upgrades the native release in place.
-
-`e2e/linux_enhanced.sh` is the enhanced-mode test (#401 step 2), the
-counterpart of `crates/desktop/src/e2e_linux.rs`. CI runs it in the Linux
-`flutter` job after the build as
-`sudo test/netns/run.sh --script e2e/linux_enhanced.sh <fakenode>`, which
-puts it inside run.sh's network namespace and checks that the host is left
-as it was. Before that, the job installs the layout and the service with
-`ppvpn-service-install`, then stops the unit, because a systemd unit runs in
-the host's namespace. The script then:
-
-1. starts `test/fakenode` in the uplink namespace,
-   `/usr/lib/ppvpn-service/ppvpn-service` in the test namespace and
-   `e2e/linux_enhanced_backend.py` on loopback;
-2. writes a saved sign-in (`data/credentials`) to a temporary
-   `PPVPN_FLUTTER_HOME`;
-3. starts the installed release app under its own Xvfb and D-Bus session,
-   with `PPVPN_FLUTTER_E2E=enhanced`;
-4. checks the TUN, the policy rules (9091–9101) and table 2091 while
-   connected;
-5. checks that `GET http://192.0.2.10:8080/` answers through the node;
-6. checks that the routing state is gone after a disconnect and after the
-   app quits.
-
-`PPVPN_FLUTTER_E2E=enhanced` (`lib/e2e.dart`) is a test-only switch and is
-off unless the variable is set. Once the app is signed in with a profile,
-it turns enhanced mode on. It prints `E2E ready`, `E2E phase <phase>` and
-`E2E action-error <error>` to stdout. It reads `connect`, `disconnect` and
-`quit` lines from stdin. On `quit` or SIGTERM it disconnects and then quits
-as the tray's Quit does.
+Linux desktop GUI `.deb`/`.rpm` packages, APT/DNF repositories and Linux GUI
+release builds are retired; Linux distribution is converged onto the static
+`ppvpn-cli` (`ppvpn`) command-line archives built by
+`tools/cli/build-release.sh`. Privileged Linux TUN/routing integration coverage
+remains in `crates/desktop/src/e2e_linux.rs` and `make test-system` (`ci.yml`
+job `linux`).

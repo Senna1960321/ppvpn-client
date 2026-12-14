@@ -138,9 +138,14 @@ impl Drop for Inner {
             .unwrap_or(true);
         if !shut_down {
             // The lock goes with the teardown: released when it is done.
+            let steps = if running && self.guards_routing() {
+                cleanup::tun_teardown_steps(&self.config)
+            } else {
+                Vec::new()
+            };
             let parts = cleanup::Parts {
                 runtime: running.then(|| self.runtime.clone()),
-                steps: Vec::new(),
+                steps,
                 state_dir: self.state_dir.get_mut().ok().and_then(Option::take),
                 secrets: self
                     .live
@@ -189,6 +194,12 @@ impl Engine {
             .runtime(sail_runtime());
         let runtime = SailRuntime::new(options).map_err(|e| e.to_error_on(config.platform))?;
         let engine = Engine::assemble(config, Arc::new(runtime), log)?;
+        #[cfg(test)]
+        engine
+            .inner
+            .routing
+            .enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         *engine.inner.state_dir.lock().expect("state dir lock") = Some(state_dir);
         engine.inner.start_local_dns().await?;
         Ok(engine)
@@ -207,12 +218,21 @@ impl Engine {
         runtime: Arc<dyn Runtime>,
         log: Logs,
     ) -> Result<Engine, Error> {
+        Self::assemble_with_rule_sets(config, runtime, log, crate::rulesets::Options::default())
+    }
+
+    fn assemble_with_rule_sets(
+        config: EngineConfig,
+        runtime: Arc<dyn Runtime>,
+        log: Logs,
+        rule_set_options: crate::rulesets::Options,
+    ) -> Result<Engine, Error> {
         let proxies = proxy::Proxies::open(&config)?;
         log.attach(&runtime);
         let inner = Arc::new_cyclic(|weak| Inner {
             this: weak.clone(),
             fatal: fatal::FatalCleanup::default(),
-            rule_sets: rule_sets::manager(&config, weak.clone()),
+            rule_sets: rule_sets::manager(&config, weak.clone(), rule_set_options),
             rule_set_inputs: Mutex::default(),
             closing: rule_sets::Closing::default(),
             tun: tun::TunState::new(&config),
@@ -263,9 +283,14 @@ impl Engine {
             live.running || live.needs_stop
         };
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let steps = if running && inner.guards_routing() {
+            cleanup::tun_teardown_steps(&inner.config)
+        } else {
+            Vec::new()
+        };
         let parts = cleanup::Parts {
             runtime: running.then(|| inner.runtime.clone()),
-            steps: Vec::new(),
+            steps,
             // Released by the teardown when it is done: another instance
             // may take the directory once it is free.
             state_dir: inner.state_dir.lock().expect("state dir lock").take(),
@@ -554,6 +579,16 @@ impl Engine {
         self.inner.on_tun_routing(signal);
     }
 
+    /// Turns the Linux TUN routing guard and teardown on for an engine built
+    /// with `with_runtime` over a real `SailRuntime` (netns fault tests).
+    #[cfg(all(test, target_os = "linux", feature = "fault-injection"))]
+    pub(crate) fn enable_routing_for_test(&self) {
+        self.inner
+            .routing
+            .enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn standard(&self) -> Result<(), Error> {
         if self.inner.config.role != Role::Standard || self.inner.config.local_proxy.is_none() {
             return Err(proxy::local_proxy_disabled());
@@ -721,11 +756,20 @@ fn sail_settings(config: &EngineConfig) -> Option<serde_json::Value> {
     if crate::mobile::mobile(config.platform) {
         settings.insert("profile".into(), "mobile".into());
     }
+    let mut overrides = Vec::new();
     if let Some(max) = config.max_connections {
-        settings.insert(
-            "set".into(),
-            serde_json::json!([format!("inbound.max_connections={max}")]),
-        );
+        overrides.push(format!("inbound.max_connections={max}"));
+    }
+    if config.platform == crate::Platform::Ios && config.role == crate::Role::Tun {
+        // A completed DNS reply marks its UDP mapping expired, but the
+        // mapping still holds its session permit until sail's sweep. Ten
+        // seconds let DNS bursts exhaust the extension's 128-session cap.
+        // Reclaim expired mappings sooner without changing idle timeouts,
+        // the connection cap, or the treatment of active streams.
+        overrides.push("udp.session_check_interval=1s".into());
+    }
+    if !overrides.is_empty() {
+        settings.insert("set".into(), serde_json::json!(overrides));
     }
     (!settings.is_empty()).then_some(serde_json::Value::Object(settings))
 }
@@ -950,13 +994,19 @@ mod tests {
         for platform in [Platform::Ios, Platform::Android] {
             assert_eq!(
                 settings(platform, None),
-                Some(serde_json::json!({"profile": "mobile"}))
+                Some(if platform == Platform::Ios {
+                    serde_json::json!({"profile": "mobile", "set": ["udp.session_check_interval=1s"]})
+                } else {
+                    serde_json::json!({"profile": "mobile"})
+                })
             );
         }
         // The host's cap replaces the profile's; 0 lifts it.
         assert_eq!(
             settings(Platform::Ios, Some(128)),
-            Some(serde_json::json!({"profile": "mobile", "set": ["inbound.max_connections=128"]}))
+            Some(
+                serde_json::json!({"profile": "mobile", "set": ["inbound.max_connections=128", "udp.session_check_interval=1s"]})
+            )
         );
         assert_eq!(
             settings(Platform::Android, Some(0)),
@@ -965,6 +1015,12 @@ mod tests {
         assert_eq!(
             settings(Platform::Linux, Some(64)),
             Some(serde_json::json!({"set": ["inbound.max_connections=64"]}))
+        );
+        // Local proxy and desktop roles retain sail's default cleanup cadence.
+        let config = EngineConfig::new(Role::Standard, Platform::Ios, "/x");
+        assert_eq!(
+            sail_settings(&config),
+            Some(serde_json::json!({"profile": "mobile"}))
         );
         // sail takes them.
         for platform in [Platform::Ios, Platform::Android, Platform::Linux] {

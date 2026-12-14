@@ -28,7 +28,15 @@ if [ ! -x "$dir/flutter/bin/flutter" ]; then
   mkdir -p "$dir"
   case $archive in
     *.tar.xz) tar -xJf "$tmp/sdk" -C "$dir" ;;
-    *) unzip -q "$tmp/sdk" -d "$dir" ;;
+    *)
+      if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$tmp/sdk" -d "$dir"
+      elif [ -x /c/Windows/System32/tar.exe ]; then
+        /c/Windows/System32/tar.exe -xf "$(cygpath -w "$tmp/sdk")" -C "$(cygpath -w "$dir")"
+      else
+        tar -xf "$tmp/sdk" -C "$dir"
+      fi
+      ;;
   esac
   rm -rf "$tmp"
 fi

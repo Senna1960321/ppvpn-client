@@ -7,15 +7,23 @@
 // installs the privileged service on first use, after the explanation
 // dialog (handoff "7. 增强模式安装授权").
 
+import '../icons.dart';
+
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
+import 'package:flutter/foundation.dart';
 import 'package:forui/forui.dart';
 
 import '../app_state.dart';
+import '../connection_failure.dart';
+import '../node_identity.dart';
+import '../settings.dart';
+import '../traffic_history.dart';
 import '../src/rust/api.dart' as rust;
 import '../strings.dart';
 import '../theme.dart';
+import '../update_notices.dart';
 import '../widgets.dart';
 
 /// Busy phases: the switch shows its in-between state.
@@ -30,11 +38,13 @@ bool isBusy(rust.UiPhase phase) => switch (phase) {
 
 /// The connection is in enhanced mode and not off: the status follows it.
 bool enhancedActive(rust.UiSnapshot snapshot) =>
-    snapshot.connectionMode == rust.UiConnectionMode.enhanced && snapshot.phase != rust.UiPhase.off;
+    snapshot.connectionMode == rust.UiConnectionMode.enhanced &&
+    snapshot.phase != rust.UiPhase.off;
 
 /// A mode's switch: on, in between, or off (also while the other mode has
 /// the connection).
-SwitchState switchState(rust.UiSnapshot snapshot, rust.UiConnectionMode mode) => snapshot.connectionMode != mode
+SwitchState switchState(rust.UiSnapshot snapshot, rust.UiConnectionMode mode) =>
+    snapshot.connectionMode != mode
     ? SwitchState.off
     : snapshot.phase == rust.UiPhase.connected
     ? SwitchState.on
@@ -45,7 +55,8 @@ SwitchState switchState(rust.UiSnapshot snapshot, rust.UiConnectionMode mode) =>
 /// The title of a contended enhanced mode: held by a session or user, or
 /// the network taken by another app (#438).
 String contendedTitle(rust.UiContended? contended) => switch (contended) {
-  rust.UiContended.networkTaken || rust.UiContended.routesTaken => S.current('h_networkTaken'),
+  rust.UiContended.networkTaken ||
+  rust.UiContended.routesTaken => S.current('h_networkTaken'),
   _ => S.current('h_occupied'),
 };
 
@@ -86,19 +97,21 @@ String? enhancedDetail(rust.UiSnapshot snapshot) => !enhancedActive(snapshot)
         _ => null,
       };
 
-Color statusColor(Tokens t, rust.UiSnapshot snapshot) => switch (snapshot.phase) {
-  rust.UiPhase.connected => t.ok,
-  rust.UiPhase.error => t.bad,
-  rust.UiPhase.contended => t.warn,
-  final phase when isBusy(phase) => t.accent,
-  _ => t.t3,
-};
+Color statusColor(Tokens t, rust.UiSnapshot snapshot) =>
+    switch (snapshot.phase) {
+      rust.UiPhase.connected => t.ok,
+      rust.UiPhase.error => t.bad,
+      rust.UiPhase.contended => t.warn,
+      final phase when isBusy(phase) => t.accent,
+      _ => t.t3,
+    };
 
 /// Turns enhanced mode on; before the service is installed, only after
 /// the install explanation ("Cancel" leaves it off, no failure). The client
 /// then installs it behind the system's admin prompt (`WaitingPermission`).
 Future<void> turnOnEnhanced(BuildContext context, AppState app) async {
-  if (!app.snapshot.value.serviceInstalled && !await confirmInstall(context)) return;
+  if (!app.snapshot.value.serviceInstalled && !await confirmInstall(context))
+    return;
   await app.connectIn(rust.UiConnectionMode.enhanced);
 }
 
@@ -131,6 +144,8 @@ class OverviewPage extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              // After a silent update (#548).
+              const UpdatedNotice(),
               Reveal(
                 child: snapshot.profile == rust.UiProfile.invalid
                     ? Column(
@@ -149,7 +164,10 @@ class OverviewPage extends StatelessWidget {
                     ? null
                     : Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [const SizedBox(height: Tokens.cardGap), problem],
+                        children: [
+                          const SizedBox(height: Tokens.cardGap),
+                          problem,
+                        ],
                       ),
               ),
               const SizedBox(height: Tokens.cardGap),
@@ -161,7 +179,12 @@ class OverviewPage extends StatelessWidget {
                   children: [
                     Expanded(child: TrafficCard(app: app)),
                     const SizedBox(width: Tokens.cardGap),
-                    Expanded(child: _LocalProxy(app: app, nodeId: snapshot.selectedNodeId)),
+                    Expanded(
+                      child: _LocalProxy(
+                        app: app,
+                        nodeId: snapshot.selectedNodeId,
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -204,7 +227,10 @@ class _Hero extends StatelessWidget {
                 gradient: RadialGradient(
                   center: Alignment.topLeft,
                   radius: 1.3,
-                  colors: [tone.withValues(alpha: 0.11), tone.withValues(alpha: 0)],
+                  colors: [
+                    tone.withValues(alpha: 0.11),
+                    tone.withValues(alpha: 0),
+                  ],
                   stops: const [0, 0.55],
                 ),
               ),
@@ -228,11 +254,16 @@ class _Hero extends StatelessWidget {
                           Semantics(
                             header: true,
                             liveRegion: true,
-                            child: Text(statusTitle(snapshot), style: t.heroTitle),
+                            child: Text(
+                              statusTitle(snapshot),
+                              style: t.heroTitle,
+                            ),
                           ),
                           const SizedBox(height: 2),
                           Swap(
-                            id: phase == rust.UiPhase.off ? phase : (detail ?? node?.id),
+                            id: phase == rust.UiPhase.off
+                                ? phase
+                                : (detail ?? node?.id),
                             child: phase == rust.UiPhase.off
                                 ? Text(s('d_idle'), style: t.sub)
                                 : detail != null
@@ -244,11 +275,12 @@ class _Hero extends StatelessWidget {
                                       Flag(countryCode: node.exitCountryCode),
                                       const SizedBox(width: 8),
                                       Flexible(
-                                        child: Text(
-                                          nodeTitle(node),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: t.sub.copyWith(color: t.t1, fontWeight: FontWeight.w600),
+                                        child: NodeInlineName(
+                                          node: node,
+                                          style: t.sub.copyWith(
+                                            color: t.t1,
+                                            fontWeight: FontWeight.w600,
+                                          ),
                                         ),
                                       ),
                                       const SizedBox(width: 8),
@@ -269,8 +301,15 @@ class _Hero extends StatelessWidget {
                               crossAxisAlignment: CrossAxisAlignment.end,
                               children: [
                                 Text(
-                                  s(snapshot.connectionMode == rust.UiConnectionMode.enhanced ? 'tunMode' : 'stdMode'),
-                                  style: t.sectionTitle.copyWith(color: t.accent),
+                                  s(
+                                    snapshot.connectionMode ==
+                                            rust.UiConnectionMode.enhanced
+                                        ? 'tunMode'
+                                        : 'stdMode',
+                                  ),
+                                  style: t.sectionTitle.copyWith(
+                                    color: t.accent,
+                                  ),
                                 ),
                                 Text(statusTitle(snapshot), style: t.note),
                               ],
@@ -283,10 +322,15 @@ class _Hero extends StatelessWidget {
                   child: node == null || phase == rust.UiPhase.off
                       ? null
                       : Padding(
-                          padding: const EdgeInsets.only(top: 18, left: Tokens.orbSize + 16),
+                          padding: const EdgeInsets.only(
+                            top: 18,
+                            left: Tokens.orbSize + 16,
+                          ),
                           child: RouteLine(
                             lines: lineNames(node),
-                            current: node.lines.indexWhere((line) => line.key == snapshot.lineKey),
+                            current: node.lines.indexWhere(
+                              (line) => line.key == snapshot.lineKey,
+                            ),
                             connected: connected,
                           ),
                         ),
@@ -326,23 +370,44 @@ class _Orb extends StatelessWidget {
               shape: BoxShape.circle,
               gradient: connected && light ? Tokens.connectedOrb : null,
               color: connected && light ? null : tone.withValues(alpha: 0.10),
-              border: connected && light ? null : Border.all(color: tone.withValues(alpha: 0.25)),
+              border: connected && light
+                  ? null
+                  : Border.all(color: tone.withValues(alpha: 0.25)),
               boxShadow: [
                 BoxShadow(color: tone.withValues(alpha: 0.12), spreadRadius: 6),
-                BoxShadow(color: tone.withValues(alpha: 0.06), spreadRadius: 13),
-                if (connected && light) BoxShadow(color: tone.withValues(alpha: 0.30), offset: const Offset(0, 6), blurRadius: 16),
+                BoxShadow(
+                  color: tone.withValues(alpha: 0.06),
+                  spreadRadius: 13,
+                ),
+                if (connected && light)
+                  BoxShadow(
+                    color: tone.withValues(alpha: 0.30),
+                    offset: const Offset(0, 6),
+                    blurRadius: 16,
+                  ),
               ],
             ),
           ),
           if (busy) Spinner(color: tone, size: Tokens.orbSize),
           Swap(
-            id: (problem: phase == rust.UiPhase.error || phase == rust.UiPhase.contended, off: phase == rust.UiPhase.off, tone: tone),
+            id: (
+              problem:
+                  phase == rust.UiPhase.error ||
+                  phase == rust.UiPhase.contended,
+              off: phase == rust.UiPhase.off,
+              tone: tone,
+            ),
             alignment: Alignment.center,
-            child: phase == rust.UiPhase.error || phase == rust.UiPhase.contended
-                ? Icon(FLucideIcons.circleAlert, size: 26, color: tone)
+            child:
+                phase == rust.UiPhase.error || phase == rust.UiPhase.contended
+                ? Icon(AppIcons.circleAlert, size: 26, color: tone)
                 : phase == rust.UiPhase.off
-                ? Icon(FLucideIcons.link2Off, size: 24, color: tone)
-                : ShieldCheckIcon(size: 26, stroke: 2.2, color: connected && light ? const Color(0xFFFFFFFF) : tone),
+                ? Icon(AppIcons.link2Off, size: 24, color: tone)
+                : ShieldCheckIcon(
+                    size: 26,
+                    stroke: 2.2,
+                    color: connected && light ? const Color(0xFFFFFFFF) : tone,
+                  ),
           ),
         ],
       ),
@@ -403,9 +468,12 @@ class _SessionTimerState extends State<SessionTimer> {
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
     final since = widget.since;
-    final elapsed = since == null ? Duration.zero : DateTime.now().difference(since);
+    final elapsed = since == null
+        ? Duration.zero
+        : DateTime.now().difference(since);
     String two(int n) => n.toString().padLeft(2, '0');
-    final text = '${two(elapsed.inHours)}:${two(elapsed.inMinutes % 60)}:${two(elapsed.inSeconds % 60)}';
+    final text =
+        '${two(elapsed.inHours)}:${two(elapsed.inMinutes % 60)}:${two(elapsed.inSeconds % 60)}';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
@@ -419,7 +487,12 @@ class _SessionTimerState extends State<SessionTimer> {
 /// 本机 → the node's lines → 互联网. The line in use and those before it are
 /// lit while connected; the rest wait (dashed).
 class RouteLine extends StatelessWidget {
-  const RouteLine({required this.lines, required this.current, required this.connected, this.compact = false});
+  const RouteLine({
+    required this.lines,
+    required this.current,
+    required this.connected,
+    this.compact = false,
+  });
 
   /// [lineNames], in failover order.
   final List<String> lines;
@@ -436,26 +509,50 @@ class RouteLine extends StatelessWidget {
     final t = Tokens.of(context);
     final tone = connected ? t.ok : t.accent;
     final reached = current + 1;
-    Widget hop(String text, {IconData? icon, bool lit = false, bool wait = false, bool mono = false}) => Container(
+    Widget hop(
+      String text, {
+      IconData? icon,
+      bool lit = false,
+      bool wait = false,
+      bool mono = false,
+    }) => Container(
       height: compact ? 24 : 26,
       padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 10),
       decoration: BoxDecoration(
         color: wait ? null : t.hop,
         borderRadius: BorderRadius.circular(13),
-        border: Border.all(color: lit ? tone.withValues(alpha: 0.25) : (wait ? t.line : t.hair)),
+        border: Border.all(
+          color: lit ? tone.withValues(alpha: 0.25) : (wait ? t.line : t.hair),
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (icon != null && !compact) ...[Icon(icon, size: 13, color: wait ? t.t3 : t.t2), const SizedBox(width: 6)],
+          if (icon != null && !compact) ...[
+            Icon(icon, size: 13, color: wait ? t.t3 : t.t2),
+            const SizedBox(width: 6),
+          ],
           Text(
             text,
             style: compact
-                ? (mono ? t.monoText(11, weight: FontWeight.w600, color: lit ? tone : (wait ? t.t3 : t.t2)) : t.label)
+                ? (mono
+                          ? t.monoText(
+                              11,
+                              weight: FontWeight.w600,
+                              color: lit ? tone : (wait ? t.t3 : t.t2),
+                            )
+                          : t.label)
                       .copyWith(color: lit ? tone : (wait ? t.t3 : t.t2))
                 : mono
-                ? t.monoText(12, weight: FontWeight.w500, color: lit ? tone : (wait ? t.t3 : t.t2))
-                : t.note.copyWith(fontWeight: FontWeight.w500, color: wait ? t.t3 : t.t2),
+                ? t.monoText(
+                    12,
+                    weight: FontWeight.w500,
+                    color: lit ? tone : (wait ? t.t3 : t.t2),
+                  )
+                : t.note.copyWith(
+                    fontWeight: FontWeight.w500,
+                    color: wait ? t.t3 : t.t2,
+                  ),
           ),
         ],
       ),
@@ -466,24 +563,35 @@ class RouteLine extends StatelessWidget {
         child: Container(
           height: 2,
           margin: EdgeInsets.symmetric(horizontal: compact ? 3 : 4),
-          child: CustomPaint(painter: _Dashes(wait ? t.t3.withValues(alpha: 0.4) : tone.withValues(alpha: 0.55), wait)),
+          child: CustomPaint(
+            painter: _Dashes(
+              wait ? t.t3.withValues(alpha: 0.4) : tone.withValues(alpha: 0.55),
+              wait,
+            ),
+          ),
         ),
       ),
     );
     final shown = lines.take(3).toList();
     return Semantics(
-      label: [S.current('thisDevice'), ...shown, S.current('internet')].join(' → '),
+      label: [
+        S.current('thisDevice'),
+        ...shown,
+        S.current('internet'),
+      ].join(' → '),
       child: ExcludeSemantics(
         child: Row(
-          mainAxisAlignment: compact ? MainAxisAlignment.center : MainAxisAlignment.start,
+          mainAxisAlignment: compact
+              ? MainAxisAlignment.center
+              : MainAxisAlignment.start,
           children: [
-            hop(S.current('thisDevice'), icon: FLucideIcons.monitor),
+            hop(S.current('thisDevice'), icon: AppIcons.monitor),
             for (var i = 0; i < shown.length; i++) ...[
               link(i >= reached),
               hop(shown[i], lit: i < reached, wait: i >= reached, mono: true),
             ],
             link(!connected),
-            hop(S.current('internet'), icon: FLucideIcons.globe, wait: !connected),
+            hop(S.current('internet'), icon: AppIcons.globe, wait: !connected),
           ],
         ),
       ),
@@ -502,7 +610,10 @@ class _Dashes extends CustomPainter {
     final (dash, gap) = short ? (3.0, 5.0) : (6.0, 4.0);
     for (var x = 0.0; x < size.width; x += dash + gap) {
       canvas.drawRRect(
-        RRect.fromRectAndRadius(Rect.fromLTWH(x, 0, dash, size.height), const Radius.circular(1)),
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(x, 0, dash, size.height),
+          const Radius.circular(1),
+        ),
         paint,
       );
     }
@@ -523,12 +634,13 @@ class _Modes extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = S.current;
     // While one mode is on its way, the other mode's switch waits.
-    bool enabled(rust.UiConnectionMode mode) => !isBusy(snapshot.phase) || snapshot.connectionMode == mode;
+    bool enabled(rust.UiConnectionMode mode) =>
+        !isBusy(snapshot.phase) || snapshot.connectionMode == mode;
     return CardBox(
       child: Column(
         children: [
           SettingRow(
-            icon: FLucideIcons.monitor,
+            icon: AppIcons.monitor,
             title: s('stdMode'),
             description: s('stdDesc'),
             trailing: TriSwitch(
@@ -536,11 +648,13 @@ class _Modes extends StatelessWidget {
               label: s('stdMode'),
               state: switchState(snapshot, rust.UiConnectionMode.compatible),
               enabled: enabled(rust.UiConnectionMode.compatible),
-              onChanged: (on) => on ? app.connectIn(rust.UiConnectionMode.compatible) : app.disconnect(),
+              onChanged: (on) => on
+                  ? app.connectIn(rust.UiConnectionMode.compatible)
+                  : app.disconnect(),
             ),
           ),
           SettingRow(
-            icon: FLucideIcons.zap,
+            icon: AppIcons.zap,
             title: s('tunMode'),
             description: s('tunDesc'),
             divider: true,
@@ -548,12 +662,14 @@ class _Modes extends StatelessWidget {
               label: s('tunMode'),
               state: switchState(snapshot, rust.UiConnectionMode.enhanced),
               enabled: enabled(rust.UiConnectionMode.enhanced),
-              onChanged: (on) => on ? turnOnEnhanced(context, app) : app.disconnect(),
+              onChanged: (on) =>
+                  on ? turnOnEnhanced(context, app) : app.disconnect(),
             ),
           ),
-          if (!snapshot.serviceInstalled && !enhancedActive(snapshot)) _InstallHint(app: app),
+          if (!snapshot.serviceInstalled && !enhancedActive(snapshot))
+            _InstallHint(app: app),
           SettingRow(
-            icon: FLucideIcons.mapPin,
+            icon: AppIcons.mapPin,
             title: s('currentNode'),
             divider: true,
             trailing: NodePicker(app: app, selectedId: snapshot.selectedNodeId),
@@ -589,10 +705,11 @@ class NodePicker extends StatelessWidget {
                   FItem(
                     selected: node.id == selectedId,
                     prefix: Flag(countryCode: node.exitCountryCode),
-                    title: Text(nodeTitle(node), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    title: NodeInlineName(node: node),
                     suffix: ValueListenableBuilder(
                       valueListenable: app.latency,
-                      builder: (context, latency, _) => LatencyPill(latency: latency[node.id]),
+                      builder: (context, latency, _) =>
+                          LatencyPill(latency: latency[node.id]),
                     ),
                     onPress: () => app.selectNode(node.id),
                   ),
@@ -602,7 +719,8 @@ class NodePicker extends StatelessWidget {
           builder: (context, controller, _) => Pressable(
             key: const ValueKey('node-picker'),
             onPress: controller.toggle,
-            label: '${S.current('currentNode')}: ${selected == null ? '—' : nodeTitle(selected)}',
+            label:
+                '${S.current('currentNode')}: ${selected == null ? '—' : nodeTitle(selected)}',
             builder: (context, hovered) => Container(
               height: 34,
               constraints: const BoxConstraints(maxWidth: 320),
@@ -615,24 +733,28 @@ class NodePicker extends StatelessWidget {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (selected != null) ...[Flag(countryCode: selected.exitCountryCode), const SizedBox(width: 10)],
+                  if (selected != null) ...[
+                    Flag(countryCode: selected.exitCountryCode),
+                    const SizedBox(width: 10),
+                  ],
                   Flexible(
-                    child: Text(
-                      selected == null ? '—' : nodeTitle(selected),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: t.control.copyWith(color: t.t1),
-                    ),
+                    child: selected == null
+                        ? const Text('—')
+                        : NodeInlineName(
+                            node: selected,
+                            style: t.control.copyWith(color: t.t1),
+                          ),
                   ),
                   if (selected != null) ...[
                     const SizedBox(width: 10),
                     ValueListenableBuilder(
                       valueListenable: app.snapshot,
-                      builder: (context, snapshot, _) => LatencyPill.ms(snapshot.latencyMs),
+                      builder: (context, snapshot, _) =>
+                          LatencyPill.ms(snapshot.latencyMs),
                     ),
                   ],
                   const SizedBox(width: 10),
-                  Icon(FLucideIcons.chevronDown, size: 12, color: t.t3),
+                  Icon(AppIcons.chevronDown, size: 12, color: t.t3),
                 ],
               ),
             ),
@@ -658,13 +780,19 @@ class _InstallHint extends StatelessWidget {
     return Container(
       margin: const EdgeInsets.fromLTRB(20, 0, 20, 12),
       padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
-      decoration: BoxDecoration(color: t.accentSoft, borderRadius: BorderRadius.circular(Tokens.controlRadius)),
+      decoration: BoxDecoration(
+        color: t.accentSoft,
+        borderRadius: BorderRadius.circular(Tokens.controlRadius),
+      ),
       child: Row(
         children: [
-          Icon(FLucideIcons.info, size: 14, color: t.accent),
+          Icon(AppIcons.info, size: 14, color: t.accent),
           const SizedBox(width: 8),
           Expanded(
-            child: Text(s('needInstall'), style: t.note.copyWith(color: t.accent)),
+            child: Text(
+              s('needInstall'),
+              style: t.note.copyWith(color: t.accent),
+            ),
           ),
           Button(
             kind: ButtonKind.text,
@@ -684,19 +812,30 @@ class _InstallHint extends StatelessWidget {
 /// right: enhanced mode failed or is in use elsewhere, or the system proxy
 /// failed.
 class ProblemCard extends StatelessWidget {
-  const ProblemCard({required this.warn, required this.title, required this.description, required this.actions});
+  const ProblemCard({
+    required this.warn,
+    required this.title,
+    required this.description,
+    required this.actions,
+    this.diagnostics,
+  });
 
   /// Warning tone (in use elsewhere) instead of the failure tone.
   final bool warn;
   final String title;
   final String description;
   final List<Widget> actions;
+  final String? diagnostics;
 
   /// The card for the snapshot's connection, or null while there is none.
   static ProblemCard? of(AppState app, rust.UiSnapshot snapshot) {
     final s = S.current;
     final enhanced = snapshot.connectionMode == rust.UiConnectionMode.enhanced;
-    final retry = Button(kind: ButtonKind.secondary, label: s('retry'), onPress: app.retry);
+    final retry = Button(
+      kind: ButtonKind.secondary,
+      label: s('retry'),
+      onPress: app.retry,
+    );
     final compatible = [
       if (enhanced && snapshot.suggestCompatible)
         Button(
@@ -709,20 +848,32 @@ class ProblemCard extends StatelessWidget {
     return switch (snapshot.phase) {
       // The core refused the profile: neither the tunnel nor the system
       // proxy is at fault (#532).
-      rust.UiPhase.error when expired || snapshot.error?.code == 'ProfileInvalid' => ProblemCard(
-        warn: false,
-        title: s(expired ? 'cfgExpiredT' : 'cfgT'),
-        description: s(expired ? 'fr_profileExpired' : 'fr_profile'),
-        actions: [
-          Button(kind: ButtonKind.secondary, label: s('refreshNodes'), onPress: app.refreshNodes),
-          retry,
-        ],
-      ),
+      rust.UiPhase.error
+          when expired || snapshot.error?.code == 'ProfileInvalid' =>
+        ProblemCard(
+          warn: false,
+          title: s(expired ? 'cfgExpiredT' : 'cfgT'),
+          description: s(expired ? 'fr_profileExpired' : 'fr_profile'),
+          actions: [
+            Button(
+              kind: ButtonKind.secondary,
+              label: s('refreshNodes'),
+              onPress: app.refreshNodes,
+            ),
+            retry,
+          ],
+        ),
       rust.UiPhase.error when enhanced => ProblemCard(
         warn: false,
         title: '${s('tunMode')} · ${s('st_failed')}',
         description: enhancedReason(snapshot.error),
         actions: [...compatible, retry],
+        diagnostics: enhancedFailureReport(
+          version: Settings.version,
+          platform: defaultTargetPlatform.name,
+          code: snapshot.error?.code,
+          detail: snapshot.error?.detail,
+        ),
       ),
       rust.UiPhase.contended => ProblemCard(
         warn: true,
@@ -736,19 +887,24 @@ class ProblemCard extends StatelessWidget {
         actions: [
           ...compatible,
           if (snapshot.canTakeOver)
-            Button(kind: ButtonKind.secondary, label: s('takeOver'), onPress: app.takeOver)
+            Button(
+              kind: ButtonKind.secondary,
+              label: s('takeOver'),
+              onPress: app.takeOver,
+            )
           // Nothing to retry against another OS user's connection.
           else if (snapshot.contended != rust.UiContended.anotherUser)
             retry,
         ],
       ),
       // The tunnel works; only the PPVPN API is unreachable for now (#438).
-      rust.UiPhase.connected when enhanced && snapshot.apiUnreachable => ProblemCard(
-        warn: true,
-        title: s('h_on'),
-        description: s('d_apiUnreachable'),
-        actions: const [],
-      ),
+      rust.UiPhase.connected when enhanced && snapshot.apiUnreachable =>
+        ProblemCard(
+          warn: true,
+          title: s('h_on'),
+          description: s('d_apiUnreachable'),
+          actions: const [],
+        ),
       rust.UiPhase.error => ProblemCard(
         warn: false,
         title: s('h_stdFail'),
@@ -762,19 +918,9 @@ class ProblemCard extends StatelessWidget {
     };
   }
 
-  /// Why enhanced mode failed, for people; the code when there is no line
-  /// for it.
+  /// Why enhanced mode failed, without exposing raw service details.
   static String enhancedReason(rust.UiError? error) {
-    final s = S.current;
-    return switch (error?.code) {
-      'ServiceInstallCancelled' => s('fr_auth'),
-      'ServiceInstallFailed' => s('fr_install'),
-      'ServiceUnavailable' || 'ServiceIncompatible' => s('fr_service'),
-      'NetworkPathContended' => s('fr_contended'),
-      'Timeout' => s('fr_timeout'),
-      final code? => code,
-      null => s('st_failed'),
-    };
+    return S.current(enhancedFailureMessage(error?.code, error?.detail));
   }
 
   @override
@@ -788,9 +934,39 @@ class ProblemCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(Tokens.cardRadius),
         border: Border.all(color: t.hair),
       ),
-      child: Row(
+      child: diagnostics != null
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Icon(AppIcons.circleAlert, size: 16, color: tone),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(title, style: t.sectionTitle),
+                          Text(description, style: t.note),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    ...actions,
+                    CopyButton(text: diagnostics!, label: S.current('copyDiagnostics')),
+                  ],
+                ),
+              ],
+            )
+          : Row(
         children: [
-          Icon(FLucideIcons.circleAlert, size: 16, color: tone),
+          Icon(AppIcons.circleAlert, size: 16, color: tone),
           const SizedBox(width: 10),
           Expanded(
             child: Column(
@@ -801,7 +977,10 @@ class ProblemCard extends StatelessWidget {
               ],
             ),
           ),
-          for (final (i, action) in actions.indexed) ...[if (i > 0) const SizedBox(width: 8), action],
+          for (final (i, action) in actions.indexed) ...[
+            if (i > 0) const SizedBox(width: 8),
+            action,
+          ],
         ],
       ),
     );
@@ -822,41 +1001,44 @@ class TrafficCard extends StatelessWidget {
     final t = Tokens.of(context);
     final s = S.current;
     Widget rate(String label, Color key, int value) => Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 8,
-                height: 3,
-                decoration: BoxDecoration(color: key, borderRadius: BorderRadius.circular(2)),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Container(
+              width: 8,
+              height: 3,
+              decoration: BoxDecoration(
+                color: key,
+                borderRadius: BorderRadius.circular(2),
               ),
-              const SizedBox(width: 6),
-              Text(label, style: t.note.copyWith(color: t.t2)),
-            ],
-          ),
-          // The number rolls from the last value to this one (#535).
-          TweenAnimationBuilder<double>(
-            tween: Tween(end: value.toDouble()),
-            duration: Tokens.motion(context, _rateRoll),
-            curve: Curves.easeOut,
-            builder: (context, shown, _) {
-              final (number, unit) = formatRate(shown.round());
-              return Text.rich(
-                TextSpan(
-                  children: [
-                    TextSpan(text: number, style: t.rate),
-                    TextSpan(
-                      text: ' $unit',
-                      style: t.monoText(12, weight: FontWeight.w500, color: t.t3),
-                    ),
-                  ],
-                ),
-              );
-            },
-          ),
-        ],
-      );
+            ),
+            const SizedBox(width: 6),
+            Text(label, style: t.note.copyWith(color: t.t2)),
+          ],
+        ),
+        // The number rolls from the last value to this one (#535).
+        TweenAnimationBuilder<double>(
+          tween: Tween(end: value.toDouble()),
+          duration: Tokens.motion(context, _rateRoll),
+          curve: Curves.easeOut,
+          builder: (context, shown, _) {
+            final (number, unit) = formatRate(shown.round());
+            return Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(text: number, style: t.rate),
+                  TextSpan(
+                    text: ' $unit',
+                    style: t.monoText(12, weight: FontWeight.w500, color: t.t3),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      ],
+    );
 
     final rates = ValueListenableBuilder(
       valueListenable: app.traffic,
@@ -878,7 +1060,10 @@ class TrafficCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Padding(padding: const EdgeInsets.fromLTRB(16, 14, 16, 0), child: rates),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
+                child: rates,
+              ),
               const SizedBox(height: 6),
               SizedBox(height: 48, child: sparkline),
             ],
@@ -918,7 +1103,11 @@ const _rateRoll = Duration(milliseconds: 300);
 /// one step over the time since the previous one, linearly, and the scale
 /// eases to the new peak; under reduced motion it jumps.
 class _SlidingSparkline extends StatefulWidget {
-  const _SlidingSparkline({required this.app, required this.up, required this.down});
+  const _SlidingSparkline({
+    required this.app,
+    required this.up,
+    required this.down,
+  });
 
   final AppState app;
   final Color up;
@@ -928,8 +1117,12 @@ class _SlidingSparkline extends StatefulWidget {
   State<_SlidingSparkline> createState() => _SlidingSparklineState();
 }
 
-class _SlidingSparklineState extends State<_SlidingSparkline> with SingleTickerProviderStateMixin {
-  late final AnimationController _slide = AnimationController(vsync: this, value: 1);
+class _SlidingSparklineState extends State<_SlidingSparkline>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _slide = AnimationController(
+    vsync: this,
+    value: 1,
+  );
   DateTime? _last;
   double _fromPeak = 1;
   double _toPeak = 1;
@@ -957,13 +1150,26 @@ class _SlidingSparklineState extends State<_SlidingSparkline> with SingleTickerP
     return peak.toDouble();
   }
 
+  double _rangeProgress() {
+    // Range changes settle quickly; scrolling still spans the sample interval.
+    // Sharing its full duration with the range left spikes offscreen for seconds.
+    final duration = _slide.duration;
+    final fraction = duration == null
+        ? _slide.value
+        : (_slide.value * duration.inMicroseconds / 350000).clamp(0.0, 1.0);
+    return Curves.easeOutCubic.transform(fraction);
+  }
+
   void _sampled() {
     final now = DateTime.now();
     final since = _last == null ? Duration.zero : now.difference(_last!);
     _last = now;
-    _fromPeak = _fromPeak + (_toPeak - _fromPeak) * _slide.value;
+    _fromPeak = _fromPeak + (_toPeak - _fromPeak) * _rangeProgress();
     _toPeak = _peak(widget.app.history.value);
-    final duration = Tokens.motion(context, since > const Duration(seconds: 3) ? const Duration(seconds: 3) : since);
+    final duration = Tokens.motion(
+      context,
+      since > TrafficHistory.interval ? TrafficHistory.interval : since,
+    );
     if (duration == Duration.zero) {
       _slide.value = 1;
     } else {
@@ -977,9 +1183,15 @@ class _SlidingSparklineState extends State<_SlidingSparkline> with SingleTickerP
     animation: _slide,
     builder: (context, _) {
       final t = _slide.value;
-      final peak = _fromPeak + (_toPeak - _fromPeak) * Curves.easeOutCubic.transform(t);
+      final peak = _fromPeak + (_toPeak - _fromPeak) * _rangeProgress();
       return CustomPaint(
-        painter: _Sparkline(widget.app.history.value, up: widget.up, down: widget.down, shift: 1 - t, peak: peak),
+        painter: TrafficSparklinePainter(
+          widget.app.history.value,
+          up: widget.up,
+          down: widget.down,
+          shift: 1 - t,
+          peak: peak,
+        ),
       );
     },
   );
@@ -987,8 +1199,14 @@ class _SlidingSparklineState extends State<_SlidingSparkline> with SingleTickerP
 
 /// Download (filled) and upload lines over the last samples, on one scale
 /// ([peak]), [shift] steps to the right of their place (the slide in).
-class _Sparkline extends CustomPainter {
-  _Sparkline(this.samples, {required this.up, required this.down, this.shift = 0, required this.peak});
+class TrafficSparklinePainter extends CustomPainter {
+  TrafficSparklinePainter(
+    this.samples, {
+    required this.up,
+    required this.down,
+    this.shift = 0,
+    required this.peak,
+  });
 
   final List<rust.UiTraffic> samples;
   final Color up;
@@ -998,15 +1216,43 @@ class _Sparkline extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (samples.length < 2) return;
-    final step = size.width / (AppState.historyLength - 1);
-    final start = size.width - step * (samples.length - 1) + step * shift;
+    if (samples.length < 4 || size.isEmpty) return;
+    final step = size.width / (AppState.historyVisibleLength - 1);
+    // Retain one offscreen segment on the left. Local Bezier handles and
+    // causal filtering keep existing segments unchanged as the window rolls.
+    final start = size.width - step * (samples.length - 3) + step * shift;
     canvas.clipRect(Offset.zero & size);
     Path line(int Function(rust.UiTraffic) pick) {
-      final path = Path();
-      for (var i = 0; i < samples.length; i++) {
-        final point = Offset(start + step * i, size.height - 2 - (size.height - 6) * pick(samples[i]) / peak);
-        i == 0 ? path.moveTo(point.dx, point.dy) : path.lineTo(point.dx, point.dy);
+      final points = [
+        for (var i = 2; i < samples.length; i++)
+          Offset(
+            start + step * (i - 2),
+            // Causal smoothing tames packet/batch spikes without waiting
+            // for a future sample before new traffic can enter the plot.
+            // The rate labels above continue to display unfiltered traffic.
+            size.height -
+                2 -
+                (size.height - 6) *
+                    ((pick(samples[i - 2]) +
+                                2 * pick(samples[i - 1]) +
+                                pick(samples[i])) /
+                            (4 * peak))
+                        .clamp(0.0, 1.0),
+          ),
+      ];
+      // Horizontal handles make each sample a soft crest/trough. Both
+      // handles remain inside their segment, so the cubic stays within its
+      // measured range and does not create negative traffic or overshoots.
+      final path = Path()..moveTo(points.first.dx, points.first.dy);
+      for (var i = 0; i < points.length - 1; i++) {
+        path.cubicTo(
+          points[i].dx + step * 0.45,
+          points[i].dy,
+          points[i + 1].dx - step * 0.45,
+          points[i + 1].dy,
+          points[i + 1].dx,
+          points[i + 1].dy,
+        );
       }
       return path;
     }
@@ -1015,6 +1261,7 @@ class _Sparkline extends CustomPainter {
       ..color = color
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.6
+      ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
     final downLine = line((s) => s.down);
     final area = Path.from(downLine)
@@ -1035,7 +1282,7 @@ class _Sparkline extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_Sparkline old) =>
+  bool shouldRepaint(TrafficSparklinePainter old) =>
       !identical(old.samples, samples) ||
       old.up != up ||
       old.down != down ||
@@ -1059,7 +1306,10 @@ class _LocalProxy extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(s('localProxy'), style: t.sectionTitle),
-          Padding(padding: const EdgeInsets.only(top: 2), child: Text(s('proxyNote'), style: t.note)),
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(s('proxyNote'), style: t.note),
+          ),
           ValueListenableBuilder(
             valueListenable: app.proxies,
             builder: (context, proxies, _) {
@@ -1079,8 +1329,8 @@ class _LocalProxy extends StatelessWidget {
   }
 }
 
-/// HTTP and SOCKS5 with copy buttons, then the user name and the masked
-/// password: 28-high sunk rows. The copied URL carries the credentials.
+/// HTTP, SOCKS5, user name and masked password with copy buttons: 28-high
+/// sunk rows. The copied URL carries the credentials.
 class ProxyRows extends StatelessWidget {
   const ProxyRows({super.key, required this.proxy});
 
@@ -1095,16 +1345,26 @@ class ProxyRows extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    Widget row(String key, String value, Widget trailing) => Container(
+    final s = S.current;
+    final labelWidth = s.locale.languageCode == 'zh' ? 54.0 : 68.0;
+    Widget row(
+      String key,
+      String value,
+      Widget trailing, {
+      Color? valueColor,
+    }) => Container(
       height: 28,
       margin: const EdgeInsets.only(top: 9),
       padding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
-      decoration: BoxDecoration(color: t.sunk, borderRadius: BorderRadius.circular(Tokens.segmentRadius)),
+      decoration: BoxDecoration(
+        color: t.sunk,
+        borderRadius: BorderRadius.circular(Tokens.segmentRadius),
+      ),
       child: Row(
         children: [
-          // 54 in the design (Chinese); no wrapping for longer labels.
+          // 54 in the design (Chinese); wider in English so labels align without wrapping.
           ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 54),
+            constraints: BoxConstraints(minWidth: labelWidth),
             child: Text(key, maxLines: 1, softWrap: false, style: t.note),
           ),
           const SizedBox(width: 8),
@@ -1113,7 +1373,7 @@ class ProxyRows extends StatelessWidget {
               value,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: t.monoText(12),
+              style: t.monoText(12, color: valueColor),
             ),
           ),
           trailing,
@@ -1124,14 +1384,17 @@ class ProxyRows extends StatelessWidget {
     return Column(
       children: [
         row('HTTP', 'http://$endpoint', CopyButton(text: url(proxy, 'http'))),
-        row('SOCKS5', 'socks5://$endpoint', CopyButton(text: url(proxy, 'socks5h'))),
         row(
-          S.current('authUser'),
-          proxy.username,
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: Text('${S.current('authPass')} ••••••', style: t.monoText(12, color: t.t3)),
-          ),
+          'SOCKS5',
+          'socks5://$endpoint',
+          CopyButton(text: url(proxy, 'socks5h')),
+        ),
+        row(s('authUser'), proxy.username, CopyButton(text: proxy.username)),
+        row(
+          s('authPass'),
+          '••••••',
+          CopyButton(text: proxy.password),
+          valueColor: t.t3,
         ),
       ],
     );
@@ -1141,7 +1404,11 @@ class ProxyRows extends StatelessWidget {
 /// Access limited: no subscription, subscription expired, team disabled
 /// (a full empty state replaces the page; the tray shows its title).
 class LimitedAccess extends StatelessWidget {
-  const LimitedAccess._({required this.icon, required this.title, required this.description});
+  const LimitedAccess._({
+    required this.icon,
+    required this.title,
+    required this.description,
+  });
 
   final IconData icon;
   final String title;
@@ -1151,17 +1418,17 @@ class LimitedAccess extends StatelessWidget {
     final s = S.current;
     return switch (snapshot.profile) {
       rust.UiProfile.noSubscription => LimitedAccess._(
-        icon: FLucideIcons.shield,
+        icon: AppIcons.shield,
         title: s('noSubT'),
         description: s('noSubD'),
       ),
       rust.UiProfile.subscriptionExpired => LimitedAccess._(
-        icon: FLucideIcons.clock,
+        icon: AppIcons.clock,
         title: s('expiredT'),
         description: s('expiredD', {'d': snapshot.expiresAt ?? '—'}),
       ),
       rust.UiProfile.teamDisabled => LimitedAccess._(
-        icon: FLucideIcons.circleAlert,
+        icon: AppIcons.circleAlert,
         title: s('teamOffT'),
         description: s('teamOffD', {'team': snapshot.teamName ?? '—'}),
       ),
@@ -1180,7 +1447,14 @@ class LimitedAccess extends StatelessWidget {
           children: [
             Icon(icon, size: 44, color: t.t3),
             const SizedBox(height: 12),
-            Semantics(header: true, child: Text(title, style: t.heroTitle, textAlign: TextAlign.center)),
+            Semantics(
+              header: true,
+              child: Text(
+                title,
+                style: t.heroTitle,
+                textAlign: TextAlign.center,
+              ),
+            ),
             const SizedBox(height: 6),
             Text(description, style: t.sub, textAlign: TextAlign.center),
           ],
@@ -1230,14 +1504,20 @@ class ConfigWarning extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Icon(FLucideIcons.circleAlert, size: 16, color: t.warn),
+          Icon(AppIcons.circleAlert, size: 16, color: t.warn),
           const SizedBox(width: 10),
           Expanded(
             child: Text.rich(
               TextSpan(
                 children: [
-                  TextSpan(text: '${S.current('cfgT')} · ', style: t.sectionTitle),
-                  TextSpan(text: S.current(previous ? 'cfgD' : 'invalidD'), style: t.sub),
+                  TextSpan(
+                    text: '${S.current('cfgT')} · ',
+                    style: t.sectionTitle,
+                  ),
+                  TextSpan(
+                    text: S.current(previous ? 'cfgD' : 'invalidD'),
+                    style: t.sub,
+                  ),
                 ],
               ),
             ),

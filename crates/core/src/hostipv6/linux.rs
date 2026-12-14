@@ -7,14 +7,15 @@ use std::net::Ipv6Addr;
 
 use super::global_unicast;
 
-/// The sysctls that decide whether a new interface (the TUN) gets IPv6:
-/// "all" overrides every interface, "default" is what interfaces created
-/// later inherit. Without /proc/sys/net/ipv6 at all the kernel runs with
+/// The sysctls that decide whether the host has IPv6 enabled and whether a
+/// newly created TUN inherits `disable_ipv6=1`: "all" disables IPv6 across the
+/// namespace, while "default" only sets the initial value for new interfaces
+/// (NetworkManager or systemd-networkd may still enable IPv6 per physical
+/// interface). Without /proc/sys/net/ipv6 at all the kernel runs with
 /// ipv6.disable=1.
-pub(crate) const DISABLE_IPV6_FILES: [&str; 2] = [
-    "/proc/sys/net/ipv6/conf/all/disable_ipv6",
-    "/proc/sys/net/ipv6/conf/default/disable_ipv6",
-];
+pub(crate) const DISABLE_IPV6_ALL_FILE: &str = "/proc/sys/net/ipv6/conf/all/disable_ipv6";
+pub(crate) const DISABLE_IPV6_DEFAULT_FILE: &str = "/proc/sys/net/ipv6/conf/default/disable_ipv6";
+pub(crate) const DISABLE_IPV6_FILES: [&str; 2] = [DISABLE_IPV6_ALL_FILE, DISABLE_IPV6_DEFAULT_FILE];
 pub(crate) const IF_INET6_FILE: &str = "/proc/net/if_inet6";
 pub(crate) const IPV6_ROUTE_FILE: &str = "/proc/net/ipv6_route";
 
@@ -25,22 +26,64 @@ pub(crate) fn available() -> bool {
     available_from(|name| std::fs::read(name))
 }
 
+pub(crate) fn default_disabled() -> bool {
+    default_disabled_from(|name| std::fs::read(name))
+}
+
 pub(crate) fn route() -> Result<bool, String> {
     route_from(|name| std::fs::read(name))
 }
 
+pub(crate) fn default_disabled_from(read: impl Fn(&str) -> io::Result<Vec<u8>>) -> bool {
+    matches!(
+        read(DISABLE_IPV6_DEFAULT_FILE),
+        Ok(value) if String::from_utf8_lossy(&value).trim() != "0"
+    )
+}
+
 pub(crate) fn available_from(read: impl Fn(&str) -> io::Result<Vec<u8>>) -> bool {
-    for name in DISABLE_IPV6_FILES {
-        match read(name) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
-            // Unreadable but present: keep IPv6 so a leak stays impossible;
-            // a stack really disabled then fails the start visibly.
-            Err(_) => continue,
-            Ok(value) if String::from_utf8_lossy(&value).trim() != "0" => return false,
-            Ok(_) => {}
+    match read(DISABLE_IPV6_ALL_FILE) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        // Unreadable but present: keep IPv6 so a leak stays impossible;
+        // a stack really disabled then fails the start visibly.
+        Err(_) => {}
+        Ok(value) if String::from_utf8_lossy(&value).trim() != "0" => return false,
+        Ok(_) => {}
+    }
+    match read(DISABLE_IPV6_DEFAULT_FILE) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(value) if String::from_utf8_lossy(&value).trim() == "0" => true,
+        Ok(_) => non_tunnel_ipv6_active(&read),
+    }
+}
+
+/// Whether any interface other than loopback and our own TUN has IPv6 enabled
+/// in `/proc/net/if_inet6` (an interface with `disable_ipv6=1` has no entries,
+/// link-local included).
+fn non_tunnel_ipv6_active(read: &impl Fn(&str) -> io::Result<Vec<u8>>) -> bool {
+    let addrs = match read(IF_INET6_FILE) {
+        Ok(addrs) => addrs,
+        Err(e) => return e.kind() != io::ErrorKind::NotFound,
+    };
+    let tun_name = crate::translate::interface_name(crate::config::Platform::Linux);
+    for line in String::from_utf8_lossy(&addrs).lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        let iface = fields[5];
+        if iface == "lo" || (!tun_name.is_empty() && iface == tun_name) {
+            continue;
+        }
+        let Some(addr) = hex_addr(fields[0]) else {
+            continue;
+        };
+        if !crate::translate::in_tunnel(std::net::IpAddr::V6(addr)) {
+            return true;
         }
     }
-    true
+    false
 }
 
 /// /proc/net/if_inet6 ("addr ifindex plen scope flags name") and
@@ -101,31 +144,80 @@ mod tests {
         io::Error::from(io::ErrorKind::NotFound)
     }
 
-    // Go: TestLinuxAvailability.
+    // Go: TestLinuxAvailability, extended for conf.default.disable_ipv6=1
+    // with per-interface IPv6 enabled.
     #[test]
     fn availability() {
+        const LO: &str = "00000000000000000000000000000001 01 80 10 80       lo\n";
+        const ETH0_GLOBAL: &str = "20010db8000000000000000000000050 02 40 00 80     eth0\n";
+        const ETH0_LINK: &str = "fe800000000000000000000000000001 02 40 20 80     eth0\n";
+        const TUN_ULA: &str = "fde2ec409312c7fd0000000000000001 05 7e 00 80   ppvpn0\n";
+        const TUN_LINK: &str = "fe800000000000000000000000000009 05 40 20 80   ppvpn0\n";
+
         struct Case {
             name: &'static str,
             all: &'static str,
             default: &'static str,
+            if_inet6: Result<&'static str, io::ErrorKind>,
             all_err: Option<io::ErrorKind>,
             want: bool,
         }
-        let case = |name, all, default, all_err, want| Case {
+        let case = |name, all, default, if_inet6, all_err, want| Case {
             name,
             all,
             default,
+            if_inet6,
             all_err,
             want,
         };
         for c in [
-            case("enabled", "0\n", "0\n", None, true),
-            case("all disabled", "1\n", "0\n", None, false),
-            case("default disabled", "0\n", "1\n", None, false),
+            case("enabled", "0\n", "0\n", Ok(LO), None, true),
+            case("all disabled", "1\n", "0\n", Ok(ETH0_GLOBAL), None, false),
+            case(
+                "default disabled without active interface",
+                "0\n",
+                "1\n",
+                Ok(LO),
+                None,
+                false,
+            ),
+            case(
+                "default disabled ignores own tun",
+                "0\n",
+                "1\n",
+                Ok("00000000000000000000000000000001 01 80 10 80       lo\nfde2ec409312c7fd0000000000000001 05 7e 00 80   ppvpn0\nfe800000000000000000000000000009 05 40 20 80   ppvpn0\n"),
+                None,
+                false,
+            ),
+            case(
+                "default disabled with physical global ipv6",
+                "0\n",
+                "1\n",
+                Ok(ETH0_GLOBAL),
+                None,
+                true,
+            ),
+            case(
+                "default disabled with physical link-local ipv6",
+                "0\n",
+                "1\n",
+                Ok(ETH0_LINK),
+                None,
+                true,
+            ),
+            case(
+                "default disabled unreadable if_inet6 keeps ipv6",
+                "0\n",
+                "1\n",
+                Err(io::ErrorKind::PermissionDenied),
+                None,
+                true,
+            ),
             case(
                 "ipv6.disable=1",
                 "",
                 "",
+                Err(io::ErrorKind::NotFound),
                 Some(io::ErrorKind::NotFound),
                 false,
             ),
@@ -133,25 +225,36 @@ mod tests {
                 "unreadable keeps ipv6",
                 "",
                 "0\n",
+                Ok(LO),
                 Some(io::ErrorKind::PermissionDenied),
                 true,
             ),
         ] {
-            let got = available_from(|name| {
-                if name == DISABLE_IPV6_FILES[0] {
-                    return match c.all_err {
-                        Some(kind) => Err(io::Error::from(kind)),
-                        None => Ok(c.all.into()),
-                    };
+            let _ = (TUN_ULA, TUN_LINK);
+            let got = available_from(|name| match name {
+                DISABLE_IPV6_ALL_FILE => match c.all_err {
+                    Some(kind) => Err(io::Error::from(kind)),
+                    None => Ok(c.all.into()),
+                },
+                DISABLE_IPV6_DEFAULT_FILE => {
+                    if c.all_err == Some(io::ErrorKind::NotFound) {
+                        Err(not_found())
+                    } else {
+                        Ok(c.default.into())
+                    }
                 }
-                assert_eq!(name, DISABLE_IPV6_FILES[1], "unexpected read");
-                if c.all_err == Some(io::ErrorKind::NotFound) {
-                    return Err(not_found());
-                }
-                Ok(c.default.into())
+                IF_INET6_FILE => match c.if_inet6 {
+                    Ok(s) => Ok(s.into()),
+                    Err(kind) => Err(io::Error::from(kind)),
+                },
+                other => panic!("unexpected read {other}"),
             });
             assert_eq!(got, c.want, "{}", c.name);
         }
+
+        assert!(!default_disabled_from(|_| Ok("0\n".into())));
+        assert!(default_disabled_from(|_| Ok("1\n".into())));
+        assert!(!default_disabled_from(|_| Err(not_found())));
     }
 
     // Go: TestLinuxRoute.

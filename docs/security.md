@@ -53,6 +53,22 @@ Profile 可能由宿主暂存以完成进程间交接，但这属于宿主责任
   EKU 后设上钉。stable 服务在审批前以 `PPVPN_WINDOWS_ALLOW_UNSIGNED_CLIENT=0` 编译，仓库变量
   `PPVPN_WINDOWS_PUBLISHER_EKU` 必须有效，缺失时构建失败（见[构建与发布](release.md#windows-签名azure-artifact-signing)）。
   debug 构建签了名但没有钉时只要求 `WinVerifyTrust` 通过（记一条 warn）。
+- Windows 特权命名管道（`\\.\pipe\ppvpn-service`）：服务启动时使用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 独占创建首个管道实例，
+  并在每次接纳连接后预创建下一个监听实例常驻接力，防止管道对象实例数归零产生抢注窗口；管道使用受保护 DACL（`SE_DACL_PROTECTED`），
+  授予 `LocalSystem` 与 `Administrators` `GENERIC_ALL`，对 `Authenticated Users` 仅授予
+  `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_EA | FILE_WRITE_EA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE`
+  （不含 `FILE_CREATE_PIPE_INSTANCE`、`WRITE_DAC` 与 `WRITE_OWNER`）。客户端以精确访问掩码
+  `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE`（及 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`）
+  打开命名管道句柄，不请求隐式包含 `FILE_CREATE_PIPE_INSTANCE` 的 `GENERIC_WRITE`，确保开启 UAC 的非提权标准用户令牌正常通信；
+  打开句柄后通过 `GetSecurityInfo`（`SE_KERNEL_OBJECT`）校验内核对象所有者 SID 必须为 `LocalSystem` 或 `Administrators`，不满足即拒绝发送业务载荷。
+- Linux 特权服务认客户端与服务沙箱（`crates/service/src/{ipc.rs,install.rs}`）：用 `SO_PEERCRED` 取连接端 PID 与 UID，
+  要求对端挂载命名空间（`/proc/<pid>/ns/mnt`）与宿主机初始挂载命名空间（`/proc/1/ns/mnt`）或服务自身特权挂载命名空间一致，
+  阻断非特权 `CLONE_NEWUSER | CLONE_NEWNS` 绑定挂载欺骗；执行路径必须为 `/usr/lib/ppvpn/ppvpn`，未替换时校核
+  `/proc/<pid>/exe` 与宿主机 `/usr/lib/ppvpn/ppvpn` 的 `(dev, ino)` 相等且归属 `root`、其他用户不可写，包原地升级后带
+  `" (deleted)"` 后缀的旧客户端进程仅允许查询、续租或断开其既有活跃会话，禁止新建连接。`ppvpn-service.service` 启用
+  `NoNewPrivileges=yes`、`RestrictSUIDSGID=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、
+  `ProtectKernelModules=yes`、`ProtectKernelLogs=yes`、`ProtectControlGroups=yes` 及最小
+  `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE`。
 - macOS 的应用包属于用户（拖进「应用程序」的安装如此，.pkg 安装也由 postinstall 交给用户，见下），用户身份的代码
   能改动包里的文件。所以以 root 运行的东西都先核对签名：
   - 应用请求管理员授权时，root 的 shell 先把 `ppvpn-service-install`/`ppvpn-service-uninstall`（安装时连同
@@ -70,6 +86,33 @@ Profile 可能由宿主暂存以完成进程间交接，但这属于宿主责任
   `chown -R <用户>:admin /Applications/PPVPN.app`（绝对路径，不跟随符号链接，没有 `-H`/`-L`）。
   控制台用户是 root、loginwindow 或取不到时什么都不做，退出码总是 0。这样应用包的所有者和拖进去安装时一样，
   Sparkle 能原地更新，不用每次要管理员密码；代价就是上一条所说的用户可写，由签名核对兜住。
+- 桌面静默更新（#548，`crates/service/src/update.rs`，请求和结果见 `docs/host-integration.md` 第 16 节）：
+  服务以 root/SYSTEM 安装应用下载的安装包，所以不信任请求里的文件：
+  - 只按请求里的路径打开一次：`O_NOFOLLOW`（Windows `FILE_FLAG_OPEN_REPARSE_POINT`），在同一个句柄上查普通文件和
+    长度，复制进暂存目录；之后的核验、安装都只用这份副本。
+  - 副本要过三道核验：编进服务的 EdDSA 公钥（Sparkle、WinSparkle 用的同一把）；平台签名（macOS：Gatekeeper
+    认它已公证，签名者是 `macos_team_id` 那个 Team 的 Developer ID Installer；Windows：和认客户端相同的
+    `WinVerifyTrust` 加发布者钉）；版本（构建号大于服务自己的，并且等于包里写的版本）。
+  - 暂存目录只有 root/SYSTEM 能写：macOS `/Library/Application Support/PPVPN/updates`（父目录要 root 所有、
+    别人不可写，本目录 `700`）；Windows `%ProgramData%\PPVPN\updates`。普通用户能在 `%ProgramData%` 下建目录，
+    所以父目录和它本身都要归 SYSTEM 或 Administrators 所有、不是重解析点；本目录新建时就带只含 SYSTEM 和
+    Administrators 的受保护 DACL，已有的就重设成这样。不满足时以 `UPDATE_UNSUPPORTED` 拒绝。每次用之前删掉
+    旧的 `current`、重新建，新建失败就放弃，不用别的进程建的目录。
+  - 核验、等待应用退出和安装期间，`Connect` 以 `UPDATE_IN_PROGRESS` 拒绝。更新检查与核心启动按
+    `ACTIVE` → 暂存根目录的 `lock` → `CORE` 的顺序互斥；清理、核心启动和独立安装进程持有同一把
+    磁盘锁，锁不随 `current/` 删除。服务先取得锁时在允许连接前作废旧任务，安装进程先取得时服务不得清理或连接；
+    打开或取得锁失败时拒绝连接。安装进程还核对命令行传入的每任务随机标识，旧进程不能安装后来复用目录中的新任务。
+  - 安装进程是复制到暂存目录里的服务程序，不在服务的进程组（macOS `setsid`）或控制台里，所以安装停掉服务时
+    它不受影响。macOS 先把已核验的 pkg 展开到私有的 `current/payload`，从其中的
+    `Payload/PPVPN.app/Contents/MacOS` 复制 `ppvpn-service-install` 和 `ppvpn-service` 到 `current/new`。
+    helper 必须是普通文件，到 payload 根目录之间的每个目录都不能是符号链接；两个副本分别满足标识为
+    `com.peakpassvpn.ppvpn.service-install` 和 `com.peakpassvpn.ppvpn.service` 的 Developer ID 要求，
+    Team ID 来自 `macos_team_id`，并启用 hardened runtime。全部通过后才安装 pkg，再以 root 运行私有的
+    install helper 副本。postinstall 把应用包交给用户之后，helper 的来源仍是已核验的私有 payload。
+  - Windows 安装参数为 `/S /SERVICEUPDATE`：还有任何 `ppvpn.exe` 或进程枚举失败时，安装程序在停服务和
+    代理之前退出，不终止其他应用实例；此模式也关闭安装程序自身的应用和代理重新打开逻辑。
+  - 重新打开应用用原来那个用户的身份：macOS 用 `launchctl asuser` 加 `sudo -u`，Windows 用该会话的用户令牌，
+    不以 root/SYSTEM 运行应用。
 - 每次启动轮换至少 256 bit 随机会话密钥；Unix 交换文件为 `0600`。
 - Bearer 比较使用恒定时间比较。所有调用都要发送认证，事件流也不例外。
 - 生产宿主应使用 `--exit-on-stdin-close` 的父进程存活管道，并在启动超时、异常退出时回收子进程。

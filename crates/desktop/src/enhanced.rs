@@ -6,7 +6,12 @@
 //! owner, and every state transition names the generation it belongs to so a
 //! stale background task can never overwrite a newer attempt. While on,
 //! per-generation loops run: lease renewal (15 s; the service stops the core
-//! 45 s after the last renewal), the data-plane health monitor (30 s), and
+//! 45 s after the last renewal), the data-plane health monitor (30 s local
+//! core/entrance checks, with dual public `generate_204` HTTP + TUN-capture
+//! probes backing off across consecutive healthy rounds from 30 s → 120 s →
+//! 300 s active / 600 s idle, skipping steady-state HTTP probes when TUN
+//! traffic counters already grew by [`ACTIVE_TRAFFIC_DELTA_BYTES`], and
+//! snapping back immediately on any anomaly or network change), and
 //! the service watch, a long-lived connection over which the service reports
 //! at once that it is stopping or that the core stopped (and whose EOF means
 //! the service is gone). A failed renewal or health check, or such a watch
@@ -17,6 +22,12 @@
 //! [`TUN_ROUTING_RECONNECTS`] times in [`TUN_ROUTING_WINDOW`]; after that
 //! the phase is `Contended` (`TUN_ROUTING_TAKEN_OVER`) until the user
 //! retries.
+
+//! Periodic health probes snapshot the live configuration without holding the
+//! operation lock across network I/O. Live profile/routing, node or pin changes
+//! invalidate both successful and failed old results. Queued health recovery
+//! rechecks that snapshot under the operation lock; discarding it leaves the
+//! same generation's monitor alive. User disconnect can still cancel probes.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +58,14 @@ const LEASE_RENEW_INTERVAL: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(15)
 };
+/// Pause between short-interval retries of a transient `RenewLease` failure
+/// within the service's 45 s lease window.
+const LEASE_RETRY_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(2)
+};
+const LEASE_RENEW_RETRIES: usize = 2;
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 /// How long to wait for a freshly installed service to answer `GetVersion`.
 const SERVICE_START_TIMEOUT: Duration = if cfg!(test) {
@@ -94,12 +113,26 @@ const RELEASE_BUDGET: Duration = if cfg!(test) {
 /// Detail of the `Error` a disconnect ends in when the service never
 /// confirmed that the core stopped.
 const DISCONNECT_UNCONFIRMED: &str = "DISCONNECT_UNCONFIRMED";
-/// The backend's unauthenticated health route.
+/// The backend's unauthenticated health route (retained for legacy control-health tests).
+#[cfg(test)]
 const HEALTH_PATH: &str = "/api/v1/health";
-/// Deadline for the direct health request (connect and whole response).
-/// Right after the TUN starts its DNS and the node connection are cold
-/// (a lookup through the node, then TLS to a CDN far away): 5 s timed out
-/// where the repeat passed in 4 s. As the proxied-path probe: 8 s.
+/// Public connectivity endpoints probed through the TUN forwarding path.
+/// Plain HTTP verifies both TUN capture and node forwarding without TLS
+/// handshake overhead or first-party API coupling.
+const CONNECTIVITY_PROBE_URLS: [&str; 2] = [
+    "http://cp.cloudflare.com/generate_204",
+    "http://www.gstatic.com/generate_204",
+];
+/// Test-only environment override for [`CONNECTIVITY_PROBE_URLS`]
+/// (comma-separated URLs). Ignored at compile time in shipping release builds
+/// via [`crate::testmode::TEST_ENV_ALLOWED`].
+const CONNECTIVITY_PROBE_URLS_ENV: &str = "PPVPN_TEST_HEALTH_PROBE_URLS";
+/// Per-endpoint deadline for a connectivity probe request (connect and whole
+/// response). With two endpoints, worst-case dual-source probing stays bounded
+/// to 10 s.
+const CONNECTIVITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for the legacy direct health test helper.
+#[cfg(test)]
 const HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// Budget of the pre-connect conflict check (it runs OS commands). It starts
 /// with the attempt, so it overlaps the service check; past it the connect
@@ -152,9 +185,9 @@ const HEALTH_RECHECK: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(5)
 };
-/// Detail of the health failure where the direct request to the API host
-/// failed and the tunnel's own steps passed (see [`official_verdict`]), and
-/// of the reason `On` carries meanwhile.
+/// The control endpoint is unavailable while the forwarding checks pass
+/// (including completed HTTP5xx exchanges). Also the reason `On` carries.
+/// See [`official_verdict`].
 const API_UNREACHABLE: &str = "HEALTH_API_UNREACHABLE";
 /// Detail of the `Contended` that ends those reconnects.
 const TUN_ROUTING_TAKEN_OVER: &str = "TUN_ROUTING_TAKEN_OVER";
@@ -164,10 +197,33 @@ const PREFLIGHT_BUDGET: Duration = if cfg!(test) {
     Duration::from_millis(1_500)
 };
 
-/// The official host's direct and proxied results, scripted (tests).
+#[derive(Debug)]
+struct ConnectivityProbeResponse {
+    remote: Option<std::net::SocketAddr>,
+}
+
+/// A valid HTTP exchange can prove the path even when the control service
+/// cannot serve requests. Keep that separate from dial/TLS/transport failure.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HealthEndpoint {
+    Healthy,
+    Unavailable(u16),
+}
+#[cfg(test)]
+type EndpointResult = Result<HealthEndpoint, ClientErrorInfo>;
+
+#[cfg(test)]
+#[derive(Debug)]
+struct DirectHealth {
+    remote: Option<std::net::SocketAddr>,
+    endpoint: HealthEndpoint,
+}
+
+/// The official host's direct and proxied exchanges, scripted (tests).
 #[cfg(test)]
 pub(crate) type OfficialSteps =
-    Arc<dyn Fn() -> (Result<(), ClientErrorInfo>, Result<(), ClientErrorInfo>) + Send + Sync>;
+    Arc<dyn Fn() -> BoxFuture<'static, (EndpointResult, EndpointResult)> + Send + Sync>;
 
 /// Looks for other apps' tunnels (blocking; run off the async threads).
 pub(crate) type Detector = Arc<dyn Fn() -> ConflictReport + Send + Sync>;
@@ -329,29 +385,72 @@ impl Machine {
 /// Turns cumulative counters into rates (bytes per second).
 #[derive(Debug, Default)]
 pub(crate) struct TrafficMeter {
-    last: Option<(u64, u64, Instant)>,
+    last: Option<(CoreTraffic, Instant)>,
+    rate: (u64, u64),
 }
 
 impl TrafficMeter {
-    pub(crate) fn sample(&mut self, up_total: u64, down_total: u64, now: Instant) -> TrafficSample {
-        let (up_bps, down_bps) = match self.last {
-            // Counters reset when the core restarts: report 0 for that tick.
-            Some((up, down, at)) if up_total >= up && down_total >= down && now > at => {
-                let seconds = now.duration_since(at).as_secs_f64();
-                (
-                    ((up_total - up) as f64 / seconds).round() as u64,
-                    ((down_total - down) as f64 / seconds).round() as u64,
-                )
+    pub(crate) fn sample_core(&mut self, traffic: CoreTraffic, now: Instant) -> TrafficSample {
+        let rates = match self.last {
+            Some((last, at))
+                if traffic.upload_bytes >= last.upload_bytes
+                    && traffic.download_bytes >= last.download_bytes =>
+            {
+                if traffic.measured_at.is_some() && traffic.measured_at == last.measured_at {
+                    // Independent one-second timers can read the same cached
+                    // counters twice. Keep the rate without advancing the
+                    // baseline; a genuinely stalled source eventually reads 0.
+                    let rate = if now.duration_since(at) <= Duration::from_secs(3) {
+                        self.rate
+                    } else {
+                        (0, 0)
+                    };
+                    return TrafficSample {
+                        up_bps: rate.0,
+                        down_bps: rate.1,
+                        up_total: traffic.upload_bytes,
+                        down_total: traffic.download_bytes,
+                    };
+                }
+                let elapsed = match (traffic.measured_at, last.measured_at) {
+                    (Some(current), Some(previous)) => current.duration_since(previous).ok(),
+                    _ => now.checked_duration_since(at),
+                };
+                match elapsed.filter(|d| !d.is_zero()) {
+                    Some(elapsed) => {
+                        let seconds = elapsed.as_secs_f64();
+                        (
+                            ((traffic.upload_bytes - last.upload_bytes) as f64 / seconds).round()
+                                as u64,
+                            ((traffic.download_bytes - last.download_bytes) as f64 / seconds)
+                                .round() as u64,
+                        )
+                    }
+                    None => (0, 0),
+                }
             }
             _ => (0, 0),
         };
-        self.last = Some((up_total, down_total, now));
+        self.last = Some((traffic, now));
+        self.rate = rates;
         TrafficSample {
-            up_bps,
-            down_bps,
-            up_total,
-            down_total,
+            up_bps: rates.0,
+            down_bps: rates.1,
+            up_total: traffic.upload_bytes,
+            down_total: traffic.download_bytes,
         }
+    }
+
+    #[cfg(test)]
+    fn sample(&mut self, up: u64, down: u64, now: Instant) -> TrafficSample {
+        self.sample_core(
+            CoreTraffic {
+                upload_bytes: up,
+                download_bytes: down,
+                measured_at: None,
+            },
+            now,
+        )
     }
 }
 
@@ -608,6 +707,9 @@ struct Data {
     /// An outdated service was seen while connected (logged once); it is
     /// replaced before the next connect.
     stale_service_noted: bool,
+    /// Identity of the live configuration measured by periodic health checks.
+    /// Replaced before a live mutation, including one with the same revision.
+    health_config: Arc<()>,
     recovery: RecoveryEpisode,
     routing_reconnects: RoutingReconnects,
     loops_generation: Option<u64>,
@@ -618,20 +720,28 @@ struct Inner {
     config: EnhancedConfig,
     service: Arc<dyn ServiceApi>,
     hooks: Arc<dyn PlatformHooks>,
-    standard: Option<StandardCore>,
     on_state: StateSink,
     on_error: ErrorSink,
     detector: Mutex<Detector>,
+    /// Pause between lease renewals ([`LEASE_RENEW_INTERVAL`]).
+    lease_interval: Mutex<Duration>,
+    /// Pause between transient lease renewal retries ([`LEASE_RETRY_DELAY`]).
+    lease_retry_delay: Mutex<Duration>,
     /// Pause between data-plane health checks ([`HEALTH_INTERVAL`]).
     health_interval: Mutex<Duration>,
     /// Replaces the official host's direct and proxied steps (tests).
     #[cfg(test)]
     official_steps: Mutex<Option<OfficialSteps>>,
+    /// Replaces the connectivity probe URLs (tests).
+    #[cfg(test)]
+    probe_targets: Mutex<Option<Vec<reqwest::Url>>>,
     /// For [`RoutingReconnects`].
     clock: Mutex<Clock>,
     /// Woken by [`Enhanced::network_changed`]: brings the next health check
     /// forward, and cuts a reconnect pause short.
     network_changed: tokio::sync::Notify,
+    /// Wakes background loops when `stop_loops` cancels the current generation.
+    loops_cancelled: tokio::sync::Notify,
     /// Serialises enable / disable / retry / update / recovery.
     operation: tokio::sync::Mutex<()>,
     /// An uninstall holds `operation` through the admin prompt and the
@@ -648,12 +758,11 @@ pub(crate) struct Enhanced {
 }
 
 impl Enhanced {
-    /// `standard` serves the proxied-path step of the health check.
     pub(crate) fn new(
         config: EnhancedConfig,
         service: Arc<dyn ServiceApi>,
         hooks: Arc<dyn PlatformHooks>,
-        standard: Option<StandardCore>,
+        _standard: Option<StandardCore>,
         on_state: StateSink,
         on_error: ErrorSink,
     ) -> Self {
@@ -662,20 +771,54 @@ impl Enhanced {
                 config,
                 service,
                 hooks,
-                standard,
                 on_state,
                 on_error,
                 detector: Mutex::new(default_detector()),
+                lease_interval: Mutex::new(LEASE_RENEW_INTERVAL),
+                lease_retry_delay: Mutex::new(LEASE_RETRY_DELAY),
                 health_interval: Mutex::new(HEALTH_INTERVAL),
                 #[cfg(test)]
                 official_steps: Mutex::new(None),
+                #[cfg(test)]
+                probe_targets: Mutex::new(None),
                 clock: Mutex::new(system_clock()),
                 network_changed: tokio::sync::Notify::new(),
+                loops_cancelled: tokio::sync::Notify::new(),
                 operation: tokio::sync::Mutex::new(()),
                 uninstalling: AtomicBool::new(false),
                 data: Mutex::new(Data::default()),
             }),
         }
+    }
+
+    /// Replaces the connectivity probe endpoints (tests).
+    #[cfg(test)]
+    pub(crate) fn set_probe_targets(&self, targets: Vec<reqwest::Url>) {
+        *self
+            .inner
+            .probe_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(targets);
+    }
+
+    /// Replaces the pause between lease renewals (tests).
+    #[cfg(test)]
+    pub(crate) fn set_lease_interval(&self, interval: Duration) {
+        *self
+            .inner
+            .lease_interval
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = interval;
+    }
+
+    /// Replaces the pause between transient lease renewal retries (tests).
+    #[cfg(test)]
+    pub(crate) fn set_lease_retry_delay(&self, delay: Duration) {
+        *self
+            .inner
+            .lease_retry_delay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = delay;
     }
 
     /// Replaces the pre-connect conflict detector (tests).
@@ -897,7 +1040,10 @@ impl Enhanced {
             return Ok(());
         };
         let generation = machine.generation;
-        inner.with_data(|data| data.recovery.reset());
+        inner.with_data(|data| {
+            data.recovery.reset();
+            data.health_config = Arc::new(());
+        });
         // Stays On: the core (0.5.18+) applies a profile without dropping
         // open connections. Going through Reconnecting here also stopped the
         // health loop for good when it woke in that window.
@@ -1060,6 +1206,7 @@ impl Enhanced {
             service: inner.service.clone(),
             session,
         };
+        inner.with_data(|data| data.health_config = Arc::new(()));
         core_ipc::select_node(&core, node_id)
             .await
             .map_err(|error| error.into_client_error(ErrorCode::ConnectFailed))
@@ -1087,7 +1234,12 @@ impl Enhanced {
 
     /// Pins (or unpins) one node on the enhanced-mode core while it is on.
     pub(crate) async fn pin_ingress_live(&self, node_id: &str, endpoint_key: Option<&str>) {
-        let machine = self.inner.with_data(|data| data.machine.clone());
+        let inner = &self.inner;
+        if inner.off_while_uninstalling() {
+            return;
+        }
+        let _operation = inner.operation.lock().await;
+        let machine = inner.with_data(|data| data.machine.clone());
         if machine.phase != ConnectionPhase::On {
             return;
         }
@@ -1098,6 +1250,7 @@ impl Enhanced {
             service: self.inner.service.clone(),
             session,
         };
+        inner.with_data(|data| data.health_config = Arc::new(()));
         crate::ingress::pin_one(&core, node_id, endpoint_key, "enhanced core").await;
     }
 
@@ -1116,7 +1269,7 @@ impl Enhanced {
 
     /// Cumulative `(upload, download)` bytes of the enhanced-mode core while
     /// it is on; `None` otherwise or when the service does not answer.
-    pub(crate) async fn traffic_totals(&self) -> Option<(u64, u64)> {
+    pub(crate) async fn traffic_sample(&self) -> Option<CoreTraffic> {
         let machine = self.inner.with_data(|data| data.machine.clone());
         if machine.phase != ConnectionPhase::On {
             return None;
@@ -1125,10 +1278,7 @@ impl Enhanced {
             service: self.inner.service.clone(),
             session: machine.session()?,
         };
-        core_ipc::get_traffic(&core)
-            .await
-            .ok()
-            .map(|traffic| traffic.totals())
+        core_ipc::get_traffic(&core).await.ok()
     }
 
     /// Releases the service session and stops background loops; call before
@@ -1263,10 +1413,24 @@ impl Inner {
         reason: Option<ClientErrorInfo>,
         retryable: bool,
     ) -> bool {
-        let applied = self.with_data(|data| {
-            data.machine
-                .transition(generation, phase, reason, retryable)
+        let (applied, stale_loops) = self.with_data(|data| {
+            let applied = data
+                .machine
+                .transition(generation, phase, reason, retryable);
+            let stale_loops = if applied
+                && phase != ConnectionPhase::On
+                && data.loops_generation == Some(generation)
+            {
+                data.loops_generation = None;
+                std::mem::take(&mut data.loops)
+            } else {
+                Vec::new()
+            };
+            (applied, stale_loops)
         });
+        for task in stale_loops {
+            task.abort();
+        }
         if applied {
             self.emit();
         }
@@ -1329,19 +1493,52 @@ impl Inner {
         }
     }
 
-    /// Best-effort release of the service session held by `machine`.
-    async fn release_session(&self, machine: &Machine) {
-        if machine.phase == ConnectionPhase::Off {
-            return;
+    /// Best-effort release of the service session held by `machine`. Returns
+    /// whether the service confirmed that `machine`'s session no longer owns a
+    /// running core.
+    async fn release_session(&self, machine: &Machine) -> bool {
+        if machine.phase == ConnectionPhase::Off
+            || (machine.phase == ConnectionPhase::Contended
+                && machine.reason.as_ref().is_some_and(|reason| {
+                    matches!(
+                        reason.code,
+                        ErrorCode::ServiceBusy | ErrorCode::ServiceOwnedByAnotherUser
+                    )
+                }))
+        {
+            return true;
         }
-        if let Some(session) = machine.session() {
-            match tokio::time::timeout(RELEASE_BUDGET, self.service.disconnect(&session)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::debug!(?error, "release enhanced session"),
-                Err(_) => tracing::info!(
+        let Some(session) = machine.session() else {
+            return true;
+        };
+        self.disconnect_confirmed(&session, RELEASE_BUDGET).await
+    }
+
+    async fn disconnect_confirmed(&self, session: &SessionRef, budget: Duration) -> bool {
+        match tokio::time::timeout(budget, self.service.disconnect(session)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error @ ServiceError::Failed(_))) => {
+                tracing::debug!(?error, "release enhanced session");
+                matches!(
+                    error.reason_code(),
+                    Some(
+                        "CONNECTION_NOT_ACTIVE"
+                            | "CONNECTION_LEASE_EXPIRED"
+                            | "STALE_OR_FOREIGN_SESSION"
+                            | "CONNECTION_OWNED_BY_ANOTHER_USER"
+                    )
+                )
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(?error, "release enhanced session");
+                false
+            }
+            Err(_) => {
+                tracing::info!(
                     "release enhanced session: no answer within {} ms; going on",
-                    RELEASE_BUDGET.as_millis()
-                ),
+                    budget.as_millis()
+                );
+                false
             }
         }
     }
@@ -1383,7 +1580,9 @@ impl Inner {
                         return Err(info);
                     }
                 }
-                _ => self.release_session(&machine).await,
+                _ => {
+                    self.release_session(&machine).await;
+                }
             }
         }
         self.finish(machine.generation).await;
@@ -1677,8 +1876,28 @@ impl Inner {
         retrying: bool,
     ) -> BoxFuture<'static, Result<(), ClientError>> {
         Box::pin(async move {
+            self.connect_with_replace(allow_install, take_over, retrying, None)
+                .await
+                .0
+        })
+    }
+
+    /// [`Self::connect`] carrying `replace_session` for automatic recovery, and
+    /// returning whatever session of this client remains unconfirmed on the
+    /// service after a failed attempt.
+    fn connect_with_replace(
+        self: Arc<Self>,
+        allow_install: bool,
+        take_over: bool,
+        retrying: bool,
+        replace_session: Option<SessionRef>,
+    ) -> BoxFuture<'static, (Result<(), ClientError>, Option<SessionRef>)> {
+        Box::pin(async move {
             let Some(profile) = self.with_data(|data| data.profile.clone()) else {
-                return Err(ClientError::failed(ErrorCode::Internal, "PROFILE_REQUIRED"));
+                return (
+                    Err(ClientError::failed(ErrorCode::Internal, "PROFILE_REQUIRED")),
+                    replace_session,
+                );
             };
             // The previous generation's loops end here; recovery runs in its
             // own task, so this never cancels the caller.
@@ -1688,7 +1907,10 @@ impl Inner {
                     .begin_connect(&profile.revision)
                     .map(|session| (session, Persisted::of(&data.machine)))
             });
-            let (session, persisted) = begun?;
+            let (session, persisted) = match begun {
+                Ok(begun) => begun,
+                Err(error) => return (Err(error.into()), replace_session),
+            };
             let generation = session.generation;
             let mut steps = Steps::new("enhanced connect", generation, true);
             self.persist(persisted).await;
@@ -1722,7 +1944,7 @@ impl Inner {
                 if applied {
                     self.emit();
                 }
-                return Err(info.into());
+                return (Err(info.into()), replace_session);
             }
 
             let ensured = self.ensure_service(generation, allow_install).await;
@@ -1747,12 +1969,15 @@ impl Inner {
                         self.persist(persisted).await;
                     }
                 }
-                return Err(info.into());
+                return (Err(info.into()), replace_session);
             }
 
             self.transition(generation, ConnectionPhase::Connecting, None, false);
             let started = steps.started;
-            let failed = |info: ClientErrorInfo, retryable: bool| {
+            let failed = |info: ClientErrorInfo,
+                          retryable: bool,
+                          service_accepted: bool,
+                          previous: Option<SessionRef>| {
                 let inner = self.clone();
                 let session = session.clone();
                 async move {
@@ -1762,7 +1987,23 @@ impl Inner {
                         started.elapsed().as_millis(),
                         info.code
                     );
-                    let _ = inner.service.disconnect(&session).await;
+                    // When Connect was refused because another session or OS
+                    // user owns the service, `session` never acquired the
+                    // core; disconnecting it would only fail with
+                    // STALE_OR_FOREIGN_SESSION / CONNECTION_OWNED_BY_ANOTHER_USER.
+                    let unconfirmed = if matches!(
+                        info.code,
+                        ErrorCode::ServiceBusy | ErrorCode::ServiceOwnedByAnotherUser
+                    ) {
+                        None
+                    } else {
+                        let released = inner.disconnect_confirmed(&session, RELEASE_BUDGET).await;
+                        if service_accepted {
+                            (!released).then_some(session)
+                        } else {
+                            previous
+                        }
+                    };
                     // Owned by someone else: "occupied", not a failure.
                     let phase = match info.code {
                         ErrorCode::ServiceBusy | ErrorCode::ServiceOwnedByAnotherUser => {
@@ -1776,7 +2017,7 @@ impl Inner {
                         _ => ConnectionPhase::Error,
                     };
                     inner.transition(generation, phase, Some(info.clone()), retryable);
-                    Err::<(), ClientError>(info.into())
+                    (Err::<(), ClientError>(info.into()), unconfirmed)
                 }
             };
 
@@ -1788,6 +2029,7 @@ impl Inner {
                     &session,
                     &profile.value,
                     take_over,
+                    replace_session.as_ref(),
                     self.config.routing.get(),
                     &self.choices(),
                 )
@@ -1795,7 +2037,7 @@ impl Inner {
             steps.done("service Connect (core spawn, profile, TUN start)");
             if let Err(error) = connected {
                 let (info, retryable) = connect_failure(&error);
-                return failed(info, retryable).await;
+                return failed(info, retryable, false, replace_session).await;
             }
             let status = self.service.get_status().await;
             steps.done("service status");
@@ -1808,6 +2050,8 @@ impl Inner {
                     return failed(
                         ClientErrorInfo::new(ErrorCode::ConnectFailed, "CORE_NOT_RUNNING"),
                         true,
+                        true,
+                        None,
                     )
                     .await
                 }
@@ -1816,7 +2060,7 @@ impl Inner {
                         ErrorCode::ServiceUnavailable,
                         format!("SERVICE_STATUS_UNAVAILABLE: {}", error.detail()),
                     );
-                    return failed(info, true).await;
+                    return failed(info, true, true, None).await;
                 }
             }
 
@@ -1850,13 +2094,13 @@ impl Inner {
             }
             steps.done("health check");
             if let Err(info) = healthy {
-                return failed(info, true).await;
+                return failed(info, true, true, None).await;
             }
             steps.finish("on");
             self.with_data(|data| data.recovery.note_health_success());
             self.start_loops(generation);
             self.transition(generation, ConnectionPhase::On, None, false);
-            Ok(())
+            (Ok(()), None)
         })
     }
 
@@ -1874,9 +2118,9 @@ impl Inner {
     }
 
     /// Data-plane health: core running the expected revision with a selected
-    /// node whose entrance answers; for official API hosts additionally a
-    /// DIRECT request that must be captured by TUN and a proxied request
-    /// through the standard core's local proxy for the same node.
+    /// node whose entrance answers; for public deployments additionally a
+    /// bare HTTP `generate_204` probe through TUN (dual-source fallback) whose
+    /// bytes must appear in the TUN core's traffic counters.
     /// `first`: the check of a connect attempt, whose step durations are
     /// logged at info level (debug for the periodic checks).
     async fn run_health(
@@ -1886,6 +2130,49 @@ impl Inner {
         first: bool,
         entrance_timeout_ms: u64,
     ) -> Result<(), ClientErrorInfo> {
+        self.run_health_step(
+            core,
+            expected_revision,
+            first,
+            entrance_timeout_ms,
+            true,
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    fn resolve_probe_targets(&self) -> Vec<reqwest::Url> {
+        #[cfg(test)]
+        {
+            if let Some(targets) = self
+                .probe_targets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            {
+                return targets;
+            }
+        }
+        connectivity_probe_urls(&self.config.api_base)
+    }
+
+    /// Runs one periodic or initial health step. `include_probe`: whether
+    /// to run the connectivity / TUN-capture probe in addition to the local
+    /// core status and node entrance probe. `active_traffic_baseline`: when
+    /// `Some(prev)` in steady state (`!first`), a TUN counter growth of at
+    /// least [`ACTIVE_TRAFFIC_DELTA_BYTES`] proves active forwarding and
+    /// skips issuing an HTTP probe for this tick. Returns the fresh TUN byte
+    /// total when read.
+    async fn run_health_step(
+        &self,
+        core: &ServiceCoreTransport<dyn ServiceApi>,
+        expected_revision: &str,
+        first: bool,
+        entrance_timeout_ms: u64,
+        include_probe: bool,
+        active_traffic_baseline: Option<u64>,
+    ) -> Result<Option<u64>, ClientErrorInfo> {
         let mut steps = Steps::new("enhanced health", core.session.generation, first);
         // The capture check needs traffic counters read after this (the
         // status read below already gets the engine reading its runtime).
@@ -1931,71 +2218,50 @@ impl Inner {
         {
             return Err(health_error("HEALTH_ENTRANCE_FAILED"));
         }
+        if !include_probe {
+            return Ok(None);
+        }
+
+        if !first {
+            if let Some(previous_bytes) = active_traffic_baseline {
+                if let Ok(sample) = core_ipc::get_traffic(core).await {
+                    let current = sample.total();
+                    if has_active_traffic_delta(previous_bytes, current) {
+                        tracing::debug!(
+                            generation = core.session.generation,
+                            delta = current - previous_bytes,
+                            "enhanced health: active TUN traffic proves data plane; skipping HTTP probe"
+                        );
+                        return Ok(Some(current));
+                    }
+                }
+            }
+        }
 
         #[cfg(test)]
-        if let Some(scripted) = self
-            .official_steps
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
         {
-            let (direct, proxied) = scripted();
-            return official_verdict(direct, proxied);
-        }
-        let Some(target) = health_url(&self.config.api_base) else {
-            return Ok(());
-        };
-
-        let host = target.host_str().unwrap_or("");
-        let before = capture_baseline(core, started, host).await?;
-        let direct = direct_health_request(target.clone()).await;
-        let done = SystemTime::now();
-        steps.done("direct request");
-        // A failed direct request leaves nothing to judge the capture by;
-        // the proxied path still runs and decides what the failure means.
-        let direct = match direct {
-            Ok(remote) => {
-                capture_verdict(core, before, done, remote, host).await?;
-                steps.done("capture check");
-                Ok(())
+            let scripted = self
+                .official_steps
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(scripted) = scripted {
+                let (direct, proxied) = scripted().await;
+                return official_verdict(direct, proxied).map(|()| None);
             }
-            Err(error) => Err(error),
-        };
-        let proxied = self.proxied_path(&node_id, &target).await;
-        steps.done("proxied-path probe");
-        official_verdict(direct, proxied)
-    }
-
-    /// The proxied-path step: the selected node reached through the standard
-    /// core's local proxy. The privileged core runs TUN only
-    /// (`--local-proxy=false`), so the path is exercised through the
-    /// standard core.
-    async fn proxied_path(
-        &self,
-        node_id: &str,
-        target: &reqwest::Url,
-    ) -> Result<(), ClientErrorInfo> {
-        let standard = self
-            .standard
-            .as_ref()
-            .ok_or_else(|| health_error("HEALTH_PROXY_PATH_FAILED: STANDARD_CORE_MISSING"))?
-            .transport()
-            .map_err(|_| health_error("HEALTH_PROXY_PATH_FAILED: STANDARD_NOT_READY"))?;
-        let availability =
-            core_ipc::probe_availability(standard.as_ref(), node_id, target.as_str(), 8_000)
-                .await
-                .map_err(|error| {
-                    health_error(format!("HEALTH_PROXY_PATH_FAILED: {}", error.detail()))
-                })?;
-        if availability.get("success").and_then(Value::as_bool) != Some(true) {
-            return Err(health_error("HEALTH_PROXY_PATH_FAILED"));
         }
-        Ok(())
+
+        let targets = self.resolve_probe_targets();
+        if targets.is_empty() {
+            return Ok(None);
+        }
+
+        run_connectivity_probes(core, &targets, started, &mut steps).await
     }
 
-    /// While on: `On` carries [`API_UNREACHABLE`] as its reason while only
-    /// the API host is unreachable on the direct path, and none once a
-    /// check passes. Nothing changes for another generation or phase.
+    /// While on: `On` carries [`API_UNREACHABLE`] while the control endpoint
+    /// is unavailable, and none once a check passes. Nothing changes for
+    /// another generation or phase.
     fn note_api_unreachable(&self, generation: u64, unreachable: bool) {
         let reason = unreachable.then(|| service_unreachable(API_UNREACHABLE));
         let applied = self.with_data(|data| {
@@ -2041,6 +2307,7 @@ impl Inner {
             data.loops_generation = None;
             std::mem::take(&mut data.loops)
         });
+        self.loops_cancelled.notify_waiters();
         for task in loops {
             task.abort();
         }
@@ -2056,13 +2323,13 @@ impl Inner {
         generation: u64,
         result: Result<(), ClientErrorInfo>,
     ) -> bool {
-        let (current, on) = self.with_data(|data| {
+        let (current, on, config) = self.with_data(|data| {
             let current = data.machine.generation == generation;
             let on = current && data.machine.phase == ConnectionPhase::On;
             if on && result.is_ok() {
                 data.recovery.note_health_success();
             }
-            (current, on)
+            (current, on, data.health_config.clone())
         });
         if !on {
             tracing::debug!(
@@ -2077,8 +2344,14 @@ impl Inner {
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!(?error, "enhanced health check failed");
-                tokio::spawn(self.clone().recover(generation, error));
-                false
+                tokio::spawn(
+                    self.clone()
+                        .recover_for_health(generation, error, Some(config)),
+                );
+                // Keep this monitor alive until recovery really replaces the
+                // session and aborts its loops. A live update may invalidate
+                // the queued recovery while keeping this generation On.
+                true
             }
         }
     }
@@ -2094,21 +2367,37 @@ impl Inner {
     /// ends in `Error` with the actual reason, so the apps do not claim
     /// another app took the network over.
     fn recover(self: Arc<Self>, generation: u64, cause: ClientErrorInfo) -> BoxFuture<'static, ()> {
+        self.recover_for_health(generation, cause, None)
+    }
+
+    /// A queued health recovery must still describe the live configuration
+    /// after it acquires the operation lock. Lease/watch failures have no
+    /// configuration snapshot and keep their existing recovery behavior.
+    fn recover_for_health(
+        self: Arc<Self>,
+        generation: u64,
+        cause: ClientErrorInfo,
+        config: Option<Arc<()>>,
+    ) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             let _operation = self.operation.lock().await;
-            let (machine, claimed, has_profile) = self.with_data(|data| {
-                if !data.machine.is(generation, ConnectionPhase::On) {
-                    return (data.machine.clone(), false, false);
+            let recovery = self.with_data(|data| {
+                if !data.machine.is(generation, ConnectionPhase::On)
+                    || config
+                        .as_ref()
+                        .is_some_and(|expected| !Arc::ptr_eq(expected, &data.health_config))
+                {
+                    return None;
                 }
-                (
+                Some((
                     data.machine.clone(),
                     data.recovery.claim(),
                     data.profile.is_some(),
-                )
+                ))
             });
-            if !machine.is(generation, ConnectionPhase::On) {
+            let Some((machine, claimed, has_profile)) = recovery else {
                 return;
-            }
+            };
             let path = is_path_cause(&cause);
             let service_down = is_service_down(&cause);
             let routing_broken = is_tun_routing_broken(&cause);
@@ -2152,7 +2441,11 @@ impl Inner {
                 },
                 true,
             );
-            self.release_session(&machine).await;
+            let mut replace_session = if self.release_session(&machine).await {
+                None
+            } else {
+                machine.session()
+            };
             let mut attempt = 0;
             // The first reconnect is immediate, unless the service itself
             // is going away (stopping, restarting, gone): then, as after
@@ -2209,9 +2502,14 @@ impl Inner {
                 // Attempts left after this one: a service-down failure then
                 // stays `Reconnecting` instead of flashing `Error`.
                 let retrying = service_backoff(attempt).is_some();
-                if self.clone().connect(false, false, retrying).await.is_ok() {
+                let (outcome, unconfirmed) = self
+                    .clone()
+                    .connect_with_replace(false, false, retrying, replace_session)
+                    .await;
+                if outcome.is_ok() {
                     return;
                 }
+                replace_session = unconfirmed;
                 // The reconnect ended with its own reason. The service being
                 // down is retried after a longer pause (the attempt left the
                 // phase `Reconnecting`); someone else owning the connection
@@ -2309,29 +2607,53 @@ fn is_path_cause(info: &ClientErrorInfo) -> bool {
     }
 }
 
-/// What the official host's direct request and proxied-path probe say
-/// together. The proxied path failing is the tunnel's failure (with the
-/// direct request's reason when that failed too, as before). The proxied
-/// path working while the direct request failed means the API host is not
-/// reachable on the direct path, e.g. a lossy route from the ISP to it
-/// (the profile routes it DIRECT): the tunnel works (#438).
+/// Separate control-service HTTP errors from proxy transport failure. A valid
+/// HTTP 5xx through the proxy still proves the forwarding path; restarting the
+/// instance cannot repair that service. Direct responses have already passed
+/// capture validation. A failed proxy transport retains the recovery policy.
+#[cfg(test)]
 fn official_verdict(
-    direct: Result<(), ClientErrorInfo>,
-    proxied: Result<(), ClientErrorInfo>,
+    direct: EndpointResult,
+    proxied: EndpointResult,
 ) -> Result<(), ClientErrorInfo> {
     match (direct, proxied) {
-        (Ok(()), Ok(())) => Ok(()),
+        (Ok(HealthEndpoint::Healthy), Ok(HealthEndpoint::Healthy)) => Ok(()),
+        // A real proxy transport failure still calls for recovery, including
+        // when the direct path obtained an HTTP service error.
+        (Ok(_), Err(proxied)) => Err(proxied),
         (Err(direct), Err(_)) => Err(direct),
-        (Ok(()), Err(proxied)) => Err(proxied),
-        (Err(direct), Ok(())) => Err(service_unreachable(format!(
+        (Err(direct), Ok(_)) => Err(service_unreachable(format!(
             "{API_UNREACHABLE}: {}",
             direct.detail
+        ))),
+        (Ok(HealthEndpoint::Unavailable(status)), Ok(_)) => Err(service_unreachable(format!(
+            "{API_UNREACHABLE}: HEALTH_DIRECT_STATUS_FAILED: {status}"
+        ))),
+        (Ok(_), Ok(HealthEndpoint::Unavailable(status))) => Err(service_unreachable(format!(
+            "{API_UNREACHABLE}: HEALTH_PROXY_STATUS_FAILED: {status}"
         ))),
     }
 }
 
-/// Only the API host is unreachable on the direct path (see
-/// [`official_verdict`]).
+#[cfg(test)]
+fn proxied_health_verdict(availability: &Value) -> EndpointResult {
+    if availability.get("success").and_then(Value::as_bool) == Some(true) {
+        return Ok(HealthEndpoint::Healthy);
+    }
+    // Only the core's completed HTTP exchange result can establish a service
+    // error. A stale/malformed status beside a TLS/dial failure cannot do so.
+    if availability.get("success").and_then(Value::as_bool) == Some(false)
+        && availability.get("error_code").and_then(Value::as_str) == Some("HTTP_STATUS")
+    {
+        if let Some(status @ 500..=599) = availability.get("http_status").and_then(Value::as_u64) {
+            return Ok(HealthEndpoint::Unavailable(status as u16));
+        }
+    }
+    Err(health_error("HEALTH_PROXY_PATH_FAILED"))
+}
+
+/// The control endpoint is unavailable while the forwarding path works
+/// (see [`official_verdict`]).
 fn is_api_unreachable(info: &ClientErrorInfo) -> bool {
     info.code == ErrorCode::ConnectHealthCheckFailed && info.detail.starts_with(API_UNREACHABLE)
 }
@@ -2362,46 +2684,150 @@ fn health_round(result: &Result<(), ClientErrorInfo>) -> Round {
     }
 }
 
-/// `Some(url)` when the full health transaction (the direct request, the
-/// capture check, the proxied path) applies to `api_base`: a backend on the
-/// internet, its https API host a domain name, which is first-party by
-/// definition (#517: the host comes from the build, none is written here).
-/// The direct request proves that TUN captures the app's own traffic (the
-/// core's counters grow), whichever outbound the profile routes it to
-/// (DIRECT once the profile carries the first-party rule, the node until
-/// then). Not for a local or test backend: an IP address, `localhost` or
-/// plain http, which the tunnel does not carry.
-fn health_target(api_base: &str) -> Option<reqwest::Url> {
-    let url = reqwest::Url::parse(api_base).ok()?;
-    let host = url
-        .host_str()?
+/// Whether `api_base` names a public HTTPS deployment (domain name, not an IP
+/// address, `localhost`, or plain `http`). External connectivity probes only
+/// run for public deployments so offline and loopback test harnesses never
+/// require public internet access.
+fn is_public_api_base(api_base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(api_base) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host
         .trim_matches(['[', ']'])
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    let public = url.scheme() == "https"
+    url.scheme() == "https"
         && host.parse::<std::net::IpAddr>().is_err()
         && host.contains('.')
-        && !host.ends_with(".localhost");
-    public.then_some(url)
+        && !host.ends_with(".localhost")
 }
 
-/// The backend's health endpoint (`GET /api/v1/health`: 200, `no-store`, no
-/// auth) with a unique probe query, when the health transaction applies.
-fn health_url(api_base: &str) -> Option<reqwest::Url> {
-    let mut url = health_target(api_base)?;
-    url.set_path(HEALTH_PATH);
-    url.set_query(Some(&format!(
-        "ppvpn_probe={}",
-        uuid::Uuid::new_v4().simple()
-    )));
-    Some(url)
+/// Resolves the connectivity probe endpoints. In shipping release builds
+/// (`test_env_allowed == false`), any environment override is ignored and
+/// public deployments strictly use [`CONNECTIVITY_PROBE_URLS`].
+fn resolve_connectivity_probe_urls(
+    api_base: &str,
+    test_env_allowed: bool,
+    env_override: Option<&str>,
+) -> Vec<reqwest::Url> {
+    if test_env_allowed {
+        if let Some(raw) = env_override {
+            let parsed: Vec<reqwest::Url> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .filter_map(|item| reqwest::Url::parse(item).ok())
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    if !is_public_api_base(api_base) {
+        return Vec::new();
+    }
+    CONNECTIVITY_PROBE_URLS
+        .iter()
+        .filter_map(|raw| reqwest::Url::parse(raw).ok())
+        .collect()
 }
 
-/// The DIRECT step of the health transaction: a bare GET (no cookies, no
-/// credentials, no proxy, no redirects, no caches) that must answer 2xx.
-async fn direct_health_request(
+fn connectivity_probe_urls(api_base: &str) -> Vec<reqwest::Url> {
+    let env_override = if crate::testmode::TEST_ENV_ALLOWED {
+        std::env::var(CONNECTIVITY_PROBE_URLS_ENV).ok()
+    } else {
+        None
+    };
+    resolve_connectivity_probe_urls(
+        api_base,
+        crate::testmode::TEST_ENV_ALLOWED,
+        env_override.as_deref(),
+    )
+}
+
+/// Bare OS-stack GET against a public `generate_204` endpoint (no cookies, no
+/// credentials, no proxy, no redirects, no caches). Strictly requires HTTP 204
+/// so captive portals or HTTP error pages cannot masquerade as healthy.
+async fn connectivity_probe_request(
     target: reqwest::Url,
-) -> Result<Option<std::net::SocketAddr>, ClientErrorInfo> {
+) -> Result<ConnectivityProbeResponse, ClientErrorInfo> {
+    let client = reqwest::Client::builder()
+        .timeout(CONNECTIVITY_PROBE_TIMEOUT)
+        .connect_timeout(CONNECTIVITY_PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|_| health_error("HEALTH_DIRECT_CLIENT_FAILED"))?;
+    let response = client
+        .get(target)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .header(reqwest::header::PRAGMA, "no-cache")
+        .send()
+        .await
+        .map_err(|_| service_unreachable("HEALTH_DIRECT_PATH_FAILED"))?;
+    let status = response.status();
+    if status != reqwest::StatusCode::NO_CONTENT {
+        return Err(service_unreachable(format!(
+            "HEALTH_DIRECT_STATUS_FAILED: {}",
+            status.as_u16()
+        )));
+    }
+    let remote = response.remote_addr();
+    let _ = response.bytes().await;
+    Ok(ConnectivityProbeResponse { remote })
+}
+
+/// Probes `targets` in order through the OS stack and verifies TUN counter
+/// growth on the first HTTP 204 response. Falls back to the next target on
+/// transport errors, timeouts, or non-204 responses; a TUN capture failure
+/// (`HEALTH_CAPTURE_PATH_FAILED`) or stale counters (`HEALTH_TRAFFIC_STALE`)
+/// fails immediately without masking a leak via fallback.
+async fn run_connectivity_probes(
+    core: &dyn CoreTransport,
+    targets: &[reqwest::Url],
+    initial_started: SystemTime,
+    steps: &mut Steps,
+) -> Result<Option<u64>, ClientErrorInfo> {
+    let mut last_error = None;
+    for (index, target) in targets.iter().enumerate() {
+        let host = target.host_str().unwrap_or("");
+        let started = if index == 0 {
+            initial_started
+        } else {
+            SystemTime::now()
+        };
+        let before = capture_baseline(core, started, host).await?;
+        let response = connectivity_probe_request(target.clone()).await;
+        let done = SystemTime::now();
+        steps.done("connectivity probe");
+        match response {
+            Ok(response) => {
+                let total =
+                    capture_verdict_total(core, before, done, response.remote, host).await?;
+                steps.done("capture check");
+                return Ok(Some(total));
+            }
+            Err(error) => {
+                if index + 1 < targets.len() {
+                    tracing::debug!(
+                        host,
+                        detail = %error.detail,
+                        "enhanced health: connectivity probe failed; falling back to next source"
+                    );
+                }
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| service_unreachable("HEALTH_DIRECT_PATH_FAILED")))
+}
+
+/// Legacy DIRECT health helper retained for `control_health` unit tests.
+#[cfg(test)]
+async fn direct_health_request(target: reqwest::Url) -> Result<DirectHealth, ClientErrorInfo> {
     let client = reqwest::Client::builder()
         .timeout(HEALTH_REQUEST_TIMEOUT)
         .connect_timeout(HEALTH_REQUEST_TIMEOUT)
@@ -2416,16 +2842,64 @@ async fn direct_health_request(
         .send()
         .await
         .map_err(|_| service_unreachable("HEALTH_DIRECT_PATH_FAILED"))?;
-    if !response.status().is_success() {
+    let status = response.status();
+    if !status.is_success() && !status.is_server_error() {
         return Err(service_unreachable(format!(
             "HEALTH_DIRECT_STATUS_FAILED: {}",
-            response.status().as_u16()
+            status.as_u16()
         )));
     }
     // Where the request went: what to look at when the capture check fails.
     let remote = response.remote_addr();
     let _ = response.bytes().await;
-    Ok(remote)
+    Ok(DirectHealth {
+        remote,
+        endpoint: if status.is_server_error() {
+            HealthEndpoint::Unavailable(status.as_u16())
+        } else {
+            HealthEndpoint::Healthy
+        },
+    })
+}
+
+#[cfg(test)]
+async fn checked_direct_health(
+    core: &dyn CoreTransport,
+    before: CoreTraffic,
+    target: reqwest::Url,
+    steps: &mut Steps,
+) -> Result<EndpointResult, ClientErrorInfo> {
+    checked_direct_health_with_traffic(core, before, target, steps)
+        .await
+        .map(|(endpoint, _)| endpoint)
+}
+
+#[cfg(test)]
+async fn checked_direct_health_with_traffic(
+    core: &dyn CoreTransport,
+    before: CoreTraffic,
+    target: reqwest::Url,
+    steps: &mut Steps,
+) -> Result<(EndpointResult, Option<u64>), ClientErrorInfo> {
+    let response = direct_health_request(target.clone()).await;
+    let done = SystemTime::now();
+    steps.done("direct request");
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => return Ok((Err(error), None)),
+    };
+    // A 5xx exchanged real traffic and must satisfy the same capture check as
+    // a 2xx. A control-plane outage cannot hide a leak or stale counters.
+    let total = capture_verdict_total(
+        core,
+        before,
+        done,
+        response.remote,
+        target.host_str().unwrap_or(""),
+    )
+    .await?;
+    steps.done("capture check");
+    Ok((Ok(response.endpoint), Some(total)))
 }
 
 /// Detail of the health failure when the TUN core's traffic counters were
@@ -2496,6 +2970,7 @@ async fn capture_baseline(
 
 /// The capture check's verdict: the direct request, done at `done`, must
 /// show in the TUN core's counters as read after it.
+#[cfg(test)]
 async fn capture_verdict(
     core: &dyn CoreTransport,
     before: CoreTraffic,
@@ -2503,6 +2978,18 @@ async fn capture_verdict(
     remote: Option<std::net::SocketAddr>,
     host: &str,
 ) -> Result<(), ClientErrorInfo> {
+    capture_verdict_total(core, before, done, remote, host)
+        .await
+        .map(|_| ())
+}
+
+async fn capture_verdict_total(
+    core: &dyn CoreTransport,
+    before: CoreTraffic,
+    done: SystemTime,
+    remote: Option<std::net::SocketAddr>,
+    host: &str,
+) -> Result<u64, ClientErrorInfo> {
     let mut after = fresh_traffic(core, |at| at > done)
         .await?
         .map_err(|last| traffic_stale("after", done, last, host))?;
@@ -2530,7 +3017,7 @@ async fn capture_verdict(
         );
         return Err(service_unreachable("HEALTH_CAPTURE_PATH_FAILED"));
     }
-    Ok(())
+    Ok(after.total())
 }
 
 /// No sample of the TUN core's counters read after `since` came in time:
@@ -2566,34 +3053,87 @@ fn rfc3339(at: SystemTime) -> String {
     )
 }
 
+fn is_retryable_lease_error(error: &ServiceError) -> bool {
+    matches!(error, ServiceError::Unavailable(detail) if !detail.contains("SERVICE_STOPPING"))
+}
+
+async fn sleep_while_on(inner: &Inner, generation: u64, duration: Duration) -> bool {
+    let cancelled = inner.loops_cancelled.notified();
+    tokio::pin!(cancelled);
+    if !inner.is_current(generation, ConnectionPhase::On) {
+        return false;
+    }
+    tokio::select! {
+        () = tokio::time::sleep(duration) => inner.is_current(generation, ConnectionPhase::On),
+        () = &mut cancelled => false,
+    }
+}
+
 async fn lease_loop(inner: Arc<Inner>, session: SessionRef) {
     let generation = session.generation;
     loop {
-        tokio::time::sleep(LEASE_RENEW_INTERVAL).await;
-        if !inner.is_current(generation, ConnectionPhase::On) {
+        let interval = *inner
+            .lease_interval
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !sleep_while_on(&inner, generation, interval).await {
             break;
         }
-        let renewed = inner.service.renew_lease(&session).await;
-        if inner.with_data(|data| data.machine.generation != generation) {
-            tracing::debug!(generation, "lease renewal for a stale session discarded");
-            break;
-        }
-        if let Ok(status) = &renewed {
-            inner.note_service_build(status);
-        }
-        if let Err(error) = renewed {
-            if let Some((info, retryable)) = ownership_lost(&error) {
-                // Taken over: no reconnect attempt, just "in use elsewhere".
-                tracing::info!("enhanced mode: connection taken over ({:?})", info.code);
-                inner.transition(
-                    generation,
-                    ConnectionPhase::Contended,
-                    Some(info),
-                    retryable,
-                );
-                break;
+        let mut attempt = 0usize;
+        let failure = loop {
+            let renewed = inner.service.renew_lease(&session).await;
+            if inner.with_data(|data| data.machine.generation != generation) {
+                tracing::debug!(generation, "lease renewal for a stale session discarded");
+                return;
             }
-            tracing::warn!(?error, "lease renewal failed");
+            if !inner.is_current(generation, ConnectionPhase::On) {
+                return;
+            }
+            match renewed {
+                Ok(status) => {
+                    if attempt > 0 {
+                        tracing::info!(generation, attempt, "lease renewal succeeded on retry");
+                    }
+                    inner.note_service_build(&status);
+                    break None;
+                }
+                Err(error) => {
+                    if let Some((info, retryable)) = ownership_lost(&error) {
+                        // Taken over: no reconnect attempt, just "in use elsewhere".
+                        tracing::info!("enhanced mode: connection taken over ({:?})", info.code);
+                        inner.transition(
+                            generation,
+                            ConnectionPhase::Contended,
+                            Some(info),
+                            retryable,
+                        );
+                        return;
+                    }
+                    if attempt < LEASE_RENEW_RETRIES && is_retryable_lease_error(&error) {
+                        attempt += 1;
+                        let retry_delay = *inner
+                            .lease_retry_delay
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        tracing::info!(
+                            generation,
+                            attempt,
+                            retries = LEASE_RENEW_RETRIES,
+                            delay_ms = retry_delay.as_millis() as u64,
+                            ?error,
+                            "lease renewal failed transiently; retrying"
+                        );
+                        if !sleep_while_on(&inner, generation, retry_delay).await {
+                            return;
+                        }
+                        continue;
+                    }
+                    break Some((error, attempt + 1));
+                }
+            }
+        };
+        if let Some((error, attempts)) = failure {
+            tracing::warn!(?error, attempts, "lease renewal failed");
             // Own task: the reconnect stops this loop.
             tokio::spawn(inner.clone().recover(generation, error.info()));
             break;
@@ -2709,6 +3249,84 @@ async fn watch_loop(inner: Arc<Inner>, session: SessionRef) {
     }
 }
 
+/// Minimum TUN counter growth between two steady-state connectivity checks at
+/// or above which the tunnel counts as carrying active user traffic (a single
+/// `generate_204` probe exchanges only a few hundred bytes).
+const ACTIVE_TRAFFIC_DELTA_BYTES: u64 = 64 * 1024;
+/// Periodic loop ticks (`base`, 30 s in production) before the warmup
+/// connectivity check that follows the initial `1x` (30 s) post-connect
+/// confirmation (`4` ticks = 120 s).
+const CONTROL_HEALTH_WARMUP_TICKS: u32 = 4;
+/// Steady-state periodic loop ticks between connectivity checks while the
+/// tunnel carries active user traffic (`10` ticks = 300 s = 5 min).
+const CONTROL_HEALTH_ACTIVE_STEADY_TICKS: u32 = 10;
+/// Steady-state periodic loop ticks between connectivity checks while the
+/// tunnel sits idle (`20` ticks = 600 s = 10 min).
+const CONTROL_HEALTH_IDLE_STEADY_TICKS: u32 = 20;
+
+fn has_active_traffic_delta(previous: u64, current: u64) -> bool {
+    current >= previous && current.saturating_sub(previous) >= ACTIVE_TRAFFIC_DELTA_BYTES
+}
+
+/// Steady-state throttle for the HTTP connectivity probe, counted in periodic
+/// loop ticks (`base`, 30 s in production). Local `get_status` and
+/// `probe_entrances` still run every tick; connectivity probes step from `1`
+/// tick (30 s) → `4` (120 s) → `10` (300 s active) / `20` (600 s idle), skip
+/// redundant steady-state HTTP requests when TUN traffic already grew by at
+/// least [`ACTIVE_TRAFFIC_DELTA_BYTES`], and reset immediately on any
+/// non-healthy check, network change or live update.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ControlHealthCadence {
+    healthy_checks: u32,
+    ticks_until_due: u32,
+    last_traffic_bytes: Option<u64>,
+}
+
+impl ControlHealthCadence {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn due_on_tick(&mut self) -> bool {
+        if self.ticks_until_due <= 1 {
+            self.ticks_until_due = 0;
+            true
+        } else {
+            self.ticks_until_due -= 1;
+            false
+        }
+    }
+
+    /// Returns the steady-state TUN byte baseline when active user traffic may
+    /// self-prove the data plane instead of sending an HTTP probe. Returns
+    /// `None` until at least one post-connect periodic check has completed
+    /// with a real probe (so the initial 1x `RecoveryEpisode` confirmation
+    /// always probes).
+    fn active_skip_baseline(&self) -> Option<u64> {
+        (self.healthy_checks >= 1)
+            .then_some(self.last_traffic_bytes)
+            .flatten()
+    }
+
+    fn note_healthy(&mut self, traffic_bytes: Option<u64>) {
+        let active = match (self.last_traffic_bytes, traffic_bytes) {
+            (Some(previous), Some(current)) => {
+                current < previous || has_active_traffic_delta(previous, current)
+            }
+            // Without counter samples (scripted tests or local targets), keep
+            // the tighter active ceiling (10x = 300 s).
+            _ => true,
+        };
+        self.last_traffic_bytes = traffic_bytes;
+        self.healthy_checks = self.healthy_checks.saturating_add(1);
+        self.ticks_until_due = match self.healthy_checks {
+            1 => CONTROL_HEALTH_WARMUP_TICKS,
+            _ if active => CONTROL_HEALTH_ACTIVE_STEADY_TICKS,
+            _ => CONTROL_HEALTH_IDLE_STEADY_TICKS,
+        };
+    }
+}
+
 async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
     let generation = session.generation;
     let core = ServiceCoreTransport {
@@ -2716,7 +3334,10 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
         session,
     };
     let mut awaiting_verdict = false;
+    let mut in_alert = false;
+    let mut cadence = ControlHealthCadence::default();
     let mut health = Health::new(health_timing());
+    let mut measured_config: Option<Arc<()>> = None;
     loop {
         let base = *inner
             .health_interval
@@ -2727,6 +3348,8 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
             () = tokio::time::sleep(interval) => {}
             () = inner.network_changed.notified() => {
                 health.network_changed(Instant::now().into_std());
+                cadence.reset();
+                in_alert = true;
                 tokio::time::sleep(NETWORK_SETTLE).await;
                 tracing::info!(generation, "enhanced health: network changed; checking now");
             }
@@ -2734,23 +3357,107 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
         if !inner.is_current(generation, ConnectionPhase::On) {
             break;
         }
-        // A profile or routing-mode update holds the operation lock while the
-        // core switches engines: skip this round rather than judge the path
-        // mid-switch.
-        if inner.operation.try_lock().is_err() {
-            continue;
-        }
-        let Some(revision) = inner.with_data(|data| data.machine.revision.clone()) else {
+        // Snapshot only while no live mutation owns the operation lock.
+        // Do not keep it across probes: user disconnect must remain immediate.
+        let snapshot = {
+            let Ok(_operation) = inner.operation.try_lock() else {
+                continue;
+            };
+            inner.with_data(|data| {
+                data.machine
+                    .revision
+                    .clone()
+                    .map(|revision| (revision, data.health_config.clone()))
+            })
+        };
+        let Some((revision, config)) = snapshot else {
             break;
         };
+        if measured_config
+            .as_ref()
+            .is_some_and(|previous| !Arc::ptr_eq(previous, &config))
+        {
+            health = Health::new(health_timing());
+            cadence.reset();
+            in_alert = false;
+            awaiting_verdict = false;
+        }
+        measured_config = Some(config.clone());
         let checked_at = Instant::now().into_std();
-        let timeout = if health.settling(checked_at) {
+        let settling = health.settling(checked_at);
+        let timeout = if settling {
             SETTLING_ENTRANCE_PROBE_TIMEOUT_MS
         } else {
             ENTRANCE_PROBE_TIMEOUT_MS
         };
-        let result = inner.run_health(&core, &revision, false, timeout).await;
+        let (include_probe, active_traffic_baseline) = if settling || awaiting_verdict || in_alert {
+            (true, None)
+        } else {
+            let due = cadence.due_on_tick();
+            let baseline = if due {
+                cadence.active_skip_baseline()
+            } else {
+                None
+            };
+            (due, baseline)
+        };
+        let step = inner
+            .run_health_step(
+                &core,
+                &revision,
+                false,
+                timeout,
+                include_probe,
+                active_traffic_baseline,
+            )
+            .await;
+        let traffic_bytes = match &step {
+            Ok(bytes) => *bytes,
+            Err(_) => None,
+        };
+        let result = step.map(|_| ());
         let round = health_round(&result);
+        // Fetch the optional pin verdict without holding the operation lock.
+        let pin = match &result {
+            Err(error) if !settling && is_path_cause(error) && !is_tun_routing_broken(error) => {
+                Some(pinned_ingress(&core, &inner.config.ingress_pins.get()).await)
+            }
+            _ => None,
+        };
+        // A live update can finish while probes run, without changing the
+        // session generation (or even the profile revision). Judge nothing
+        // from that old configuration, including successes and path strikes.
+        let Ok(_operation) = inner.operation.try_lock() else {
+            health = Health::new(health_timing());
+            cadence.reset();
+            in_alert = false;
+            awaiting_verdict = false;
+            continue;
+        };
+        let current = inner.with_data(|data| {
+            data.machine.is(generation, ConnectionPhase::On)
+                && Arc::ptr_eq(&config, &data.health_config)
+        });
+        if !current {
+            health = Health::new(health_timing());
+            cadence.reset();
+            in_alert = false;
+            awaiting_verdict = false;
+            tracing::debug!(
+                generation,
+                "enhanced health result across a live update discarded"
+            );
+            continue;
+        }
+        if !include_probe && result.is_ok() {
+            // Lightweight tick (status + entrance probe) passed while the
+            // steady-state connectivity probe schedule counts down.
+            continue;
+        }
+        if result.is_err() {
+            cadence.reset();
+            in_alert = true;
+        }
         // Traffic that bypasses the TUN (its routing rules gone, e.g.
         // systemd-networkd dropping foreign rules on a link change) is a
         // leak, not the network settling: no grace, recover now.
@@ -2762,6 +3469,9 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
                     "enhanced health failed while the network settles; checking again in {} ms",
                     NETWORK_RECHECK.as_millis()
                 );
+            } else {
+                in_alert = false;
+                cadence.note_healthy(traffic_bytes);
             }
             continue;
         }
@@ -2773,7 +3483,7 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
         // Broken TUN routing is no line's doing.
         if let Err(error) = &result {
             if is_path_cause(error) && !is_tun_routing_broken(error) {
-                match pinned_ingress(&core, &inner.config.ingress_pins.get()).await {
+                match pin.unwrap_or(PinnedIngress::None) {
                     PinnedIngress::Down => {
                         tracing::info!(
                             generation,
@@ -2796,15 +3506,15 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
         }
         awaiting_verdict = false;
         match health.judge(round) {
-            // The tunnel works; only the API host is unreachable on the
-            // direct path. Restarting the core cannot fix that route: stay
-            // on, say so, and check less often (#438).
+            // Forwarding works but the control endpoint is unavailable.
+            // Replacing the core cannot repair that service: stay on, say
+            // so, and check less often (#438).
             Verdict::ApiUnreachable { misses } => {
                 tracing::info!(
                     generation,
                     misses,
                     detail = %result.as_ref().err().map_or("", |e| e.detail.as_str()),
-                    "enhanced health: the tunnel works but the API host is unreachable on the direct path; staying on"
+                    "enhanced health: the forwarding path works but the control endpoint is unavailable; staying on"
                 );
                 inner.note_api_unreachable(generation, true);
                 // A healthy round for the tunnel (and the recovery episode).
@@ -2825,6 +3535,8 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
                 continue;
             }
             Verdict::Healthy { api_cleared } => {
+                in_alert = false;
+                cadence.note_healthy(traffic_bytes);
                 if api_cleared {
                     inner.note_api_unreachable(generation, false);
                 }
@@ -2893,6 +3605,7 @@ async fn pinned_ingress(core: &dyn CoreTransport, pins: &crate::ingress::Pins) -
 
 #[cfg(test)]
 mod tests {
+    mod control_health;
     use super::*;
     use crate::service::{ServiceStatus, VersionInfo};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2928,6 +3641,37 @@ mod tests {
             machine.begin_connect("r").unwrap_err().code,
             ErrorCode::Internal
         );
+    }
+
+    #[test]
+    fn traffic_meter_uses_measurement_time_and_deduplicates_cached_reads() {
+        let start = Instant::now();
+        let source = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let traffic = |bytes, seconds| CoreTraffic {
+            upload_bytes: bytes,
+            download_bytes: bytes * 2,
+            measured_at: Some(source + Duration::from_secs(seconds)),
+        };
+        let mut meter = TrafficMeter::default();
+        meter.sample_core(traffic(100, 0), start);
+        // Host timing differs from the actual one-second measurement interval.
+        let rate = meter.sample_core(traffic(200, 1), start + Duration::from_millis(1200));
+        assert_eq!((rate.up_bps, rate.down_bps), (100, 200));
+        let cached = meter.sample_core(traffic(200, 1), start + Duration::from_millis(2200));
+        assert_eq!(cached.up_bps, 100);
+        // The repeated read must not create a zero followed by a 2x spike.
+        let next = meter.sample_core(traffic(400, 3), start + Duration::from_millis(3200));
+        assert_eq!(next.up_bps, 100);
+        let idle = meter.sample_core(traffic(400, 4), start + Duration::from_millis(4200));
+        assert_eq!(idle.up_bps, 0);
+        let active = meter.sample_core(traffic(500, 5), start + Duration::from_millis(5200));
+        assert_eq!(active.up_bps, 100);
+        let stale = meter.sample_core(traffic(500, 5), start + Duration::from_secs(9));
+        assert_eq!(stale.up_bps, 0);
+        let reset = meter.sample_core(traffic(10, 6), start + Duration::from_secs(10));
+        assert_eq!(reset.up_bps, 0);
+        let clock_back = meter.sample_core(traffic(20, 1), start + Duration::from_secs(11));
+        assert_eq!(clock_back.up_bps, 0);
     }
 
     #[test]
@@ -2970,31 +3714,274 @@ mod tests {
     }
 
     #[test]
-    fn health_transaction_only_for_a_backend_on_the_internet() {
-        // Whatever backend the build names (#517).
-        assert!(health_target("https://www.example.com").is_some());
-        assert!(health_target("https://example.com").is_some());
-        assert!(health_target("https://staging.example.net/").is_some());
-        // A local or test backend.
-        assert!(health_target("http://www.example.com").is_none());
-        assert!(health_target("http://localhost:8080").is_none());
-        assert!(health_target("https://localhost").is_none());
-        assert!(health_target("https://api.localhost").is_none());
-        assert!(health_target("http://127.0.0.1").is_none());
-        assert!(health_target("https://127.0.0.1").is_none());
-        assert!(health_target("https://[::1]").is_none());
-        assert!(health_target("not a url").is_none());
+    fn connectivity_probe_urls_respect_public_base_and_release_gate() {
+        // Public HTTPS deployments always get the dual generate_204 endpoints.
+        for base in [
+            "https://www.example.com",
+            "https://example.com",
+            "https://staging.example.net/",
+        ] {
+            let urls = resolve_connectivity_probe_urls(base, false, None);
+            let strs: Vec<&str> = urls.iter().map(reqwest::Url::as_str).collect();
+            assert_eq!(
+                strs,
+                vec![
+                    "http://cp.cloudflare.com/generate_204",
+                    "http://www.gstatic.com/generate_204",
+                ],
+                "{base}"
+            );
+        }
+
+        // Local or test backends get no external connectivity probes so offline
+        // and loopback E2E suites never depend on public internet access.
+        for base in [
+            "http://www.example.com",
+            "http://localhost:8080",
+            "https://localhost",
+            "https://api.localhost",
+            "http://127.0.0.1",
+            "https://127.0.0.1",
+            "https://[::1]",
+            "not a url",
+        ] {
+            assert!(
+                resolve_connectivity_probe_urls(base, false, None).is_empty(),
+                "{base}"
+            );
+        }
+
+        // Shipping release builds (`test_env_allowed == false`) ignore any
+        // environment override even on public or local API bases.
+        let prod_urls = resolve_connectivity_probe_urls(
+            "https://www.example.com",
+            false,
+            Some("http://127.0.0.1:19999/generate_204"),
+        );
+        assert_eq!(
+            prod_urls
+                .iter()
+                .map(reqwest::Url::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "http://cp.cloudflare.com/generate_204",
+                "http://www.gstatic.com/generate_204",
+            ]
+        );
+        assert!(resolve_connectivity_probe_urls(
+            "http://127.0.0.1:8080",
+            false,
+            Some("http://127.0.0.1:19999/generate_204"),
+        )
+        .is_empty());
+
+        // Test builds (`test_env_allowed == true`) accept comma-separated
+        // overrides and ignore invalid/empty entries.
+        let test_urls = resolve_connectivity_probe_urls(
+            "http://127.0.0.1:8080",
+            true,
+            Some(" http://127.0.0.1:18081/generate_204 , not-a-url , http://127.0.0.1:18082/generate_204 "),
+        );
+        assert_eq!(
+            test_urls
+                .iter()
+                .map(reqwest::Url::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "http://127.0.0.1:18081/generate_204",
+                "http://127.0.0.1:18082/generate_204",
+            ]
+        );
     }
 
-    #[test]
-    fn health_url_is_the_api_health_route_with_a_unique_probe() {
-        let first = health_url("https://www.example.com/some/base?x=1").unwrap();
-        assert_eq!(first.host_str(), Some("www.example.com"));
-        assert_eq!(first.path(), "/api/v1/health");
-        assert!(first.query().unwrap().starts_with("ppvpn_probe="));
-        let second = health_url("https://www.example.com").unwrap();
-        assert_ne!(first.query(), second.query());
-        assert!(health_url("http://localhost:8080").is_none());
+    /// Minimal HTTP fixture returning a configurable status code and recording
+    /// every received request head (lower-cased).
+    struct ProbeServer {
+        url: reqwest::Url,
+        status: Arc<std::sync::atomic::AtomicU16>,
+        hits: Arc<AtomicUsize>,
+        heads: Arc<Mutex<Vec<String>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl ProbeServer {
+        async fn start(initial_status: u16) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status = Arc::new(std::sync::atomic::AtomicU16::new(initial_status));
+            let hits = Arc::new(AtomicUsize::new(0));
+            let heads = Arc::new(Mutex::new(Vec::new()));
+            let status_c = status.clone();
+            let hits_c = hits.clone();
+            let heads_c = heads.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let status_c = status_c.clone();
+                    let hits_c = hits_c.clone();
+                    let heads_c = heads_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        loop {
+                            let mut b = [0u8; 1];
+                            if stream.read_exact(&mut b).await.is_err() {
+                                return;
+                            }
+                            buf.push(b[0]);
+                            if buf.ends_with(b"\r\n\r\n") || buf.len() >= 8192 {
+                                break;
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                        heads_c.lock().unwrap().push(head);
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        let code = status_c.load(Ordering::SeqCst);
+                        let response = match code {
+                            204 => "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+                            302 => "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                            other => format!("HTTP/1.1 {other} Status\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"),
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                url: reqwest::Url::parse(&format!("http://{addr}/generate_204")).unwrap(),
+                status,
+                hits,
+                heads,
+                task,
+            }
+        }
+    }
+
+    impl Drop for ProbeServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn connectivity_probe_request_requires_http_204_and_no_cache() {
+        let server = ProbeServer::start(204).await;
+        connectivity_probe_request(server.url.clone())
+            .await
+            .unwrap();
+        let head = server
+            .heads
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("probe server received request");
+        assert!(head.starts_with("get /generate_204 "));
+        assert!(head.contains("cache-control: no-cache"));
+        assert!(head.contains("pragma: no-cache"));
+        assert!(!head.contains("cookie:"));
+        assert!(!head.contains("authorization:"));
+
+        // Non-204 responses (including 200 captive portals, 302 redirects, 404, 503) fail.
+        for code in [200u16, 302, 404, 503] {
+            server.status.store(code, Ordering::SeqCst);
+            let err = connectivity_probe_request(server.url.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (err.code, err.detail.as_str()),
+                (
+                    ErrorCode::ConnectHealthCheckFailed,
+                    format!("HEALTH_DIRECT_STATUS_FAILED: {code}").as_str()
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_source_probe_falls_back_on_primary_failure_and_stops_on_leak() {
+        let primary = ProbeServer::start(204).await;
+        let secondary = ProbeServer::start(204).await;
+        let targets = vec![primary.url.clone(), secondary.url.clone()];
+
+        // 1. Primary returns 204 and TUN counters grow -> succeeds without touching secondary.
+        let t0 = whole_ms_now();
+        let after_ts = t0 + Duration::from_secs(60);
+        let core = scripted_traffic(vec![
+            (100, Some(t0)),
+            (100, Some(t0)),
+            (180, Some(after_ts)),
+            (180, Some(after_ts)),
+        ]);
+        let total = run_connectivity_probes(
+            core.as_ref(),
+            &targets,
+            t0,
+            &mut Steps::new("test", 1, true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, Some(180));
+        assert_eq!(primary.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary.hits.load(Ordering::SeqCst), 0);
+
+        // 2. Primary returns non-204 (503) -> falls back to secondary (204) -> succeeds.
+        primary.status.store(503, Ordering::SeqCst);
+        let core = scripted_traffic(vec![
+            (200, Some(after_ts)),
+            (200, Some(after_ts)),
+            (200, Some(after_ts)),
+            (200, Some(after_ts)),
+            (320, Some(after_ts + Duration::from_secs(1))),
+            (320, Some(after_ts + Duration::from_secs(1))),
+        ]);
+        let total = run_connectivity_probes(
+            core.as_ref(),
+            &targets,
+            t0,
+            &mut Steps::new("test", 1, true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, Some(320));
+        assert_eq!(primary.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(secondary.hits.load(Ordering::SeqCst), 1);
+
+        // 3. Both sources fail -> returns path failure.
+        secondary.status.store(200, Ordering::SeqCst);
+        let core = scripted_traffic(vec![(400, Some(after_ts))]);
+        let err = run_connectivity_probes(
+            core.as_ref(),
+            &targets,
+            t0,
+            &mut Steps::new("test", 1, true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConnectHealthCheckFailed);
+        assert_eq!(err.detail, "HEALTH_DIRECT_STATUS_FAILED: 200");
+        assert_eq!(health_round(&Err(err)), Round::PathFailed);
+
+        // 4. Primary returns 204 but TUN counters do NOT grow -> immediate leak error,
+        //    must NOT fall back to secondary to mask TUN bypass.
+        primary.status.store(204, Ordering::SeqCst);
+        secondary.status.store(204, Ordering::SeqCst);
+        let secondary_before = secondary.hits.load(Ordering::SeqCst);
+        let core = scripted_traffic(vec![
+            (500, Some(after_ts)),
+            (500, Some(after_ts)),
+            (500, Some(after_ts + Duration::from_secs(1))),
+            (500, Some(after_ts + Duration::from_secs(1))),
+            (500, Some(after_ts + Duration::from_secs(2))),
+        ]);
+        let err = run_connectivity_probes(
+            core.as_ref(),
+            &targets,
+            t0,
+            &mut Steps::new("test", 1, true),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_leak(&err), "expected leak error, got {err:?}");
+        assert_eq!(secondary.hits.load(Ordering::SeqCst), secondary_before);
     }
 
     #[tokio::test]
@@ -3237,10 +4224,39 @@ mod tests {
     // --- controller with fakes --------------------------------------------
 
     #[derive(Default)]
+    struct StatusGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        /// Preserve the old status for a stale success, or read the new
+        /// revision after release for the stale-mismatch failure.
+        after_snapshot: bool,
+    }
+
+    impl StatusGate {
+        async fn wait(&self) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+
+        async fn entered(&self) {
+            tokio::time::timeout(Duration::from_secs(2), self.entered.notified())
+                .await
+                .expect("health check reached the status barrier");
+        }
+    }
+
+    #[derive(Default)]
     struct FakeService {
+        /// A real loopback-only forwarder in the control-health regression.
+        /// Releasing its session really closes established traffic.
+        stop_engine_on_disconnect: Mutex<Option<Arc<ppvpn_core::Engine>>>,
         available: AtomicBool,
         connect_error: Mutex<Option<String>>,
         update_error: Mutex<Option<String>>,
+        /// Reject a specific requested mode, leaving other updates valid.
+        reject_routing: Mutex<Option<RoutingMode>>,
+        /// Hold the next profile update after recording its requested mode.
+        update_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
         /// Another session owns the core (for restore tests).
         foreign: Mutex<Option<SessionRef>>,
         owner: Mutex<Option<(SessionRef, String)>>,
@@ -3267,6 +4283,8 @@ mod tests {
         choices: Mutex<Vec<core_ipc::ApplyChoices>>,
         /// Every core API call first waits this long (a slow health check).
         core_api_delay: Mutex<Option<Duration>>,
+        /// One status RPC can be suspended across a live configuration change.
+        status_gate: Mutex<Option<Arc<StatusGate>>>,
         /// This many entrance probes fail before they succeed again.
         entrance_failures: AtomicUsize,
         /// `GetStatus.nodes`, once set (core 0.5.7+).
@@ -3280,6 +4298,13 @@ mod tests {
         disconnect_delay: Mutex<Option<Duration>>,
         /// `RenewLease` fails with this service error.
         renew_error: Mutex<Option<String>>,
+        /// This many `RenewLease` calls fail with transient `Unavailable`
+        /// ("service call timed out") before succeeding again.
+        renew_transient_failures: AtomicUsize,
+        /// Total `RenewLease` calls observed.
+        renew_calls: AtomicUsize,
+        /// `replace_session` of every `connect` call, in order.
+        replace_sessions: Mutex<Vec<Option<SessionRef>>>,
         /// When each `connect` call arrived.
         connect_times: Mutex<Vec<Instant>>,
         /// The service answers `Watch` (a service that predates it does not).
@@ -3289,6 +4314,8 @@ mod tests {
         /// Watches opened, and watches dropped by the client (cancelled).
         watches: AtomicUsize,
         watches_dropped: Arc<AtomicUsize>,
+        /// Optional custom responder for `/v1/get-traffic` (tests).
+        traffic_hook: Mutex<Option<Arc<dyn Fn() -> Value + Send + Sync>>>,
         /// The service refuses the client (its signature), and whether the
         /// one a (re)install leaves behind does.
         rejects: AtomicBool,
@@ -3364,6 +4391,7 @@ mod tests {
                     service: "PPVPN Service".into(),
                     version: "1.0.0".into(),
                     build_id: self.build_id.lock().unwrap().clone(),
+                    ..VersionInfo::default()
                 })
             })
         }
@@ -3380,31 +4408,45 @@ mod tests {
             session: &'a SessionRef,
             profile: &'a Value,
             take_over: bool,
+            replace_session: Option<&'a SessionRef>,
             routing_mode: RoutingMode,
             choices: &'a core_ipc::ApplyChoices,
         ) -> BoxFuture<'a, Result<u32, ServiceError>> {
             Box::pin(async move {
                 self.connects.fetch_add(1, Ordering::SeqCst);
                 self.routing_modes.lock().unwrap().push(routing_mode);
+                self.replace_sessions
+                    .lock()
+                    .unwrap()
+                    .push(replace_session.cloned());
                 self.connect_times.lock().unwrap().push(Instant::now());
                 self.check()?;
                 if let Some(error) = self.connect_error.lock().unwrap().clone() {
                     return Err(ServiceError::Failed(error));
                 }
-                // Mirrors service/src/core.rs `ownership`.
+                // Mirrors service/src/core.rs `ownership` across both foreign
+                // owners and our own still-active session.
                 let foreign = self.foreign.lock().unwrap().clone();
-                if foreign.is_some_and(|owner| &owner != session) {
+                if let Some(foreign_owner) = foreign.as_ref().filter(|owner| *owner != session) {
                     if self.foreign_other_user.load(Ordering::SeqCst) {
                         return Err(ServiceError::Failed(
                             "CONNECTION_OWNED_BY_ANOTHER_USER".into(),
                         ));
                     }
-                    if !take_over {
+                    if !take_over && replace_session != Some(foreign_owner) {
                         return Err(ServiceError::Failed(
                             "CONNECTION_OWNED_BY_ANOTHER_SESSION".into(),
                         ));
                     }
                     *self.foreign.lock().unwrap() = None;
+                }
+                let existing = self.owner.lock().unwrap().clone();
+                if let Some((owned, _)) = existing.as_ref().filter(|(owned, _)| owned != session) {
+                    if !take_over && replace_session != Some(owned) {
+                        return Err(ServiceError::Failed(
+                            "CONNECTION_OWNED_BY_ANOTHER_SESSION".into(),
+                        ));
+                    }
                 }
                 let revision = profile["revision"].as_str().unwrap_or_default().to_string();
                 *self.owner.lock().unwrap() = Some((session.clone(), revision));
@@ -3424,8 +4466,17 @@ mod tests {
             Box::pin(async move {
                 self.check()?;
                 self.routing_modes.lock().unwrap().push(routing_mode);
+                let gate = self.update_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
                 if let Some(error) = self.update_error.lock().unwrap().clone() {
                     return Err(ServiceError::Failed(error));
+                }
+                if *self.reject_routing.lock().unwrap() == Some(routing_mode) {
+                    return Err(ServiceError::Failed(
+                        "PROFILE_UPDATE_ROLLED_BACK: invalid routing mode".into(),
+                    ));
                 }
                 let revision = profile["revision"].as_str().unwrap_or_default().to_string();
                 *self.owner.lock().unwrap() = Some((session.clone(), revision));
@@ -3439,6 +4490,21 @@ mod tests {
             session: &'a SessionRef,
         ) -> BoxFuture<'a, Result<ServiceStatus, ServiceError>> {
             Box::pin(async move {
+                self.renew_calls.fetch_add(1, Ordering::SeqCst);
+                let mut left = self.renew_transient_failures.load(Ordering::SeqCst);
+                while left > 0 {
+                    match self.renew_transient_failures.compare_exchange(
+                        left,
+                        left - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            return Err(ServiceError::Unavailable("service call timed out".into()))
+                        }
+                        Err(now) => left = now,
+                    }
+                }
                 self.check()?;
                 if let Some(error) = self.renew_error.lock().unwrap().clone() {
                     return Err(ServiceError::Failed(error));
@@ -3481,13 +4547,25 @@ mod tests {
                     }
                     return Err(ServiceError::Unavailable("service call timed out".into()));
                 }
-                let mut owner = self.owner.lock().unwrap();
-                if owner.as_ref().is_some_and(|(owned, _)| owned == session) {
-                    *owner = None;
-                    Ok(())
-                } else {
-                    Err(ServiceError::Failed("CONNECTION_NOT_ACTIVE".into()))
+                let released = {
+                    let mut owner = self.owner.lock().unwrap();
+                    if owner.as_ref().is_some_and(|(owned, _)| owned == session) {
+                        *owner = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !released {
+                    return Err(ServiceError::Failed("CONNECTION_NOT_ACTIVE".into()));
                 }
+                let engine = self.stop_engine_on_disconnect.lock().unwrap().clone();
+                if let Some(engine) = engine {
+                    engine.shutdown().await.map_err(|_| {
+                        ServiceError::Failed("TEST_FORWARDER_SHUTDOWN_FAILED".into())
+                    })?;
+                }
+                Ok(())
             })
         }
 
@@ -3503,7 +4581,18 @@ mod tests {
                 if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
                 }
+                let gate = if path == "/v1/get-status" {
+                    self.status_gate.lock().unwrap().take()
+                } else {
+                    None
+                };
+                if let Some(gate) = gate.as_ref().filter(|gate| !gate.after_snapshot) {
+                    gate.wait().await;
+                }
                 let owner = self.owner.lock().unwrap().clone();
+                if let Some(gate) = gate.as_ref().filter(|gate| gate.after_snapshot) {
+                    gate.wait().await;
+                }
                 let Some((owned, revision)) = owner.filter(|(owned, _)| owned == session) else {
                     return Err(ServiceError::Failed("STALE_OR_FOREIGN_SESSION".into()));
                 };
@@ -3568,7 +4657,13 @@ mod tests {
                         Ok(serde_json::json!({}))
                     }
                     "/v1/get-traffic" => {
-                        Ok(serde_json::json!({"upload_bytes": 10, "download_bytes": 20}))
+                        let hook = self.traffic_hook.lock().unwrap().clone();
+                        match hook {
+                            Some(hook) => Ok(hook()),
+                            None => {
+                                Ok(serde_json::json!({"upload_bytes": 10, "download_bytes": 20}))
+                            }
+                        }
                     }
                     other => Err(ServiceError::Failed(format!("API_NOT_FOUND: {other}"))),
                 }
@@ -3909,6 +5004,338 @@ mod tests {
 
     fn captured(buffer: &Arc<Mutex<Vec<u8>>>) -> String {
         String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned()
+    }
+
+    // Exercise the public client action as well as the enhanced controller:
+    // the standard core may already have accepted a mode that the service rejects.
+    struct RoutingHarness {
+        client: Arc<crate::Client>,
+        service: Arc<FakeService>,
+        launcher: Arc<crate::cores::test_support::FakeLauncher>,
+        dir: String,
+    }
+
+    impl Drop for RoutingHarness {
+        fn drop(&mut self) {
+            self.client.shutdown();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn routing_client() -> RoutingHarness {
+        struct Listener;
+        impl crate::ClientListener for Listener {
+            fn on_snapshot(&self, _: crate::ClientSnapshot) {}
+            fn on_probe_result(&self, _: crate::ProbeResult) {}
+            fn on_traffic(&self, _: crate::TrafficSample) {}
+        }
+        let backend = crate::test_backend::Backend::new();
+        *backend.profile.lock().unwrap() =
+            Some(include_str!("../../account/tests/fixtures/proxy-profile.json").into());
+        let base = crate::test_backend::serve(backend);
+        let dir = crate::test_backend::temp_dir("ppvpn-routing-client");
+        let service = Arc::new(FakeService::default());
+        service.available.store(true, Ordering::SeqCst);
+        let launcher = crate::cores::test_support::FakeLauncher::new();
+        let client = crate::Client::with_parts(
+            crate::ClientConfig {
+                api_base: base,
+                data_dir: dir.clone(),
+                log_dir: dir.clone(),
+                platform: "macos".into(),
+                app_version: "0.0.0-test".into(),
+            },
+            crate::auth::test_support::MemoryPlatform::with_blob(
+                r#"{"version":1,"active_refresh":"jyr_old"}"#,
+            ),
+            Arc::new(Listener),
+            service.clone(),
+            launcher.clone(),
+            launcher.writer.clone(),
+        );
+        crate::test_backend::wait_until(|| {
+            matches!(
+                client.snapshot().standard,
+                crate::StandardState::Ready { .. }
+            )
+        });
+        client.runtime.block_on(client.connect_now()).unwrap();
+        assert_eq!(client.snapshot().connection.phase, ConnectionPhase::On);
+        RoutingHarness {
+            client,
+            service,
+            launcher,
+            dir,
+        }
+    }
+
+    #[test]
+    fn routing_failure_restores_client_and_standard_mode_and_allows_retry() {
+        let h = routing_client();
+        *h.service.reject_routing.lock().unwrap() = Some(RoutingMode::Global);
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap_err();
+        assert_eq!(h.client.snapshot().routing_mode, RoutingMode::Rules);
+        assert_eq!(h.client.routing.get(), RoutingMode::Rules);
+        assert_eq!(
+            crate::connection::load_routing_mode(&h.dir),
+            RoutingMode::Rules
+        );
+        let standard_modes: Vec<_> = h
+            .launcher
+            .core
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/v1/apply-profile")
+            .map(|(_, body)| body["routing_mode"].clone())
+            .collect();
+        assert_eq!(
+            standard_modes,
+            vec![
+                serde_json::json!("rules"),
+                serde_json::json!("global"),
+                serde_json::json!("rules")
+            ]
+        );
+        assert_eq!(h.client.snapshot().connection.phase, ConnectionPhase::On);
+        *h.service.reject_routing.lock().unwrap() = None;
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap();
+        assert_eq!(h.client.snapshot().routing_mode, RoutingMode::Global);
+        assert_eq!(
+            crate::connection::load_routing_mode(&h.dir),
+            RoutingMode::Global
+        );
+        assert_eq!(
+            h.service.routing_modes.lock().unwrap().last(),
+            Some(&RoutingMode::Global)
+        );
+        assert_eq!(h.service.connects.load(Ordering::SeqCst), 1, "no reconnect");
+    }
+
+    #[test]
+    fn routing_standard_failure_does_not_change_the_tunnel() {
+        let h = routing_client();
+        h.launcher.fail_apply.store(true, Ordering::SeqCst);
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap_err();
+        assert_eq!(h.client.routing.get(), RoutingMode::Rules);
+        assert_eq!(h.client.snapshot().routing_mode, RoutingMode::Rules);
+        assert_eq!(
+            crate::connection::load_routing_mode(&h.dir),
+            RoutingMode::Rules
+        );
+        assert_eq!(
+            *h.service.routing_modes.lock().unwrap(),
+            [RoutingMode::Rules, RoutingMode::Rules]
+        );
+        h.launcher.fail_apply.store(false, Ordering::SeqCst);
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap();
+        assert_eq!(
+            *h.service.routing_modes.lock().unwrap(),
+            [RoutingMode::Rules, RoutingMode::Rules, RoutingMode::Global]
+        );
+    }
+
+    #[test]
+    fn routing_save_failure_restores_both_running_cores() {
+        let h = routing_client();
+        // A directory at the destination makes atomic rename fail on every OS.
+        let settings = PathBuf::from(&h.dir).join(crate::storage::CLIENT_SETTINGS_FILE);
+        std::fs::create_dir(&settings).unwrap();
+        let error = h
+            .client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ClientError::Failed {
+                code: ErrorCode::LocalStorageFailed,
+                ..
+            }
+        ));
+        assert_eq!(h.client.routing.get(), RoutingMode::Rules);
+        assert_eq!(h.client.snapshot().routing_mode, RoutingMode::Rules);
+        assert_eq!(
+            *h.service.routing_modes.lock().unwrap(),
+            [RoutingMode::Rules, RoutingMode::Global, RoutingMode::Rules]
+        );
+        assert_eq!(h.client.snapshot().connection.phase, ConnectionPhase::On);
+        std::fs::remove_dir(settings).unwrap();
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap();
+        assert_eq!(
+            crate::connection::load_routing_mode(&h.dir),
+            RoutingMode::Global
+        );
+        // A confirmed mode is still a genuine no-op.
+        let updates = h.service.routing_modes.lock().unwrap().len();
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap();
+        assert_eq!(h.service.routing_modes.lock().unwrap().len(), updates);
+    }
+
+    #[test]
+    fn routing_failed_compensation_stops_the_mismatched_cores() {
+        let h = routing_client();
+        *h.launcher.reject_routing.lock().unwrap() = Some(RoutingMode::Rules);
+        *h.service.reject_routing.lock().unwrap() = Some(RoutingMode::Global);
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap_err();
+        assert_eq!(h.client.routing.get(), RoutingMode::Rules);
+        assert_eq!(h.client.snapshot().routing_mode, RoutingMode::Rules);
+        assert_eq!(h.client.snapshot().connection.phase, ConnectionPhase::Off);
+        assert!(
+            h.client.standard.transport().is_err(),
+            "standard core must not keep routing globally"
+        );
+        assert!(h.service.owner.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn routing_fatal_tunnel_failure_is_not_mistaken_for_a_noop_rollback() {
+        let h = routing_client();
+        *h.service.update_error.lock().unwrap() =
+            Some("PROFILE_UPDATE_AND_ROLLBACK_FAILED: runtime unavailable".into());
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap_err();
+        assert_eq!(h.client.snapshot().routing_mode, RoutingMode::Rules);
+        assert_eq!(h.client.snapshot().connection.phase, ConnectionPhase::Off);
+        assert!(h.service.owner.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn routing_waits_for_acceptance_and_survives_caller_cancellation() {
+        let h = routing_client();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *h.service.update_gate.lock().unwrap() = Some(gate.clone());
+        let client = h.client.clone();
+        let request = h
+            .client
+            .runtime
+            .spawn(async move { client.set_routing_mode(RoutingMode::Global).await });
+        crate::test_backend::wait_until(|| h.service.routing_modes.lock().unwrap().len() == 2);
+        assert_eq!(
+            h.client.snapshot().routing_mode,
+            RoutingMode::Rules,
+            "unconfirmed mode is not published"
+        );
+        assert_eq!(
+            crate::connection::load_routing_mode(&h.dir),
+            RoutingMode::Rules,
+            "unconfirmed mode is not saved"
+        );
+        request.abort();
+        assert!(h
+            .client
+            .runtime
+            .block_on(request)
+            .unwrap_err()
+            .is_cancelled());
+        gate.notify_one();
+        crate::test_backend::wait_until(|| h.client.snapshot().routing_mode == RoutingMode::Global);
+        assert_eq!(
+            crate::connection::load_routing_mode(&h.dir),
+            RoutingMode::Global
+        );
+        assert_eq!(h.client.routing.get(), RoutingMode::Global);
+    }
+
+    #[test]
+    fn routing_reverse_switch_restores_global_and_can_retry_rules() {
+        let h = routing_client();
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap();
+        *h.service.reject_routing.lock().unwrap() = Some(RoutingMode::Rules);
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Rules))
+            .unwrap_err();
+        assert_eq!(h.client.snapshot().routing_mode, RoutingMode::Global);
+        assert_eq!(h.client.routing.get(), RoutingMode::Global);
+        assert_eq!(
+            crate::connection::load_routing_mode(&h.dir),
+            RoutingMode::Global
+        );
+        assert_eq!(h.client.snapshot().connection.phase, ConnectionPhase::On);
+        *h.service.reject_routing.lock().unwrap() = None;
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Rules))
+            .unwrap();
+        assert_eq!(h.client.snapshot().routing_mode, RoutingMode::Rules);
+        assert_eq!(
+            crate::connection::load_routing_mode(&h.dir),
+            RoutingMode::Rules
+        );
+    }
+
+    #[test]
+    fn routing_tunnel_compensation_failure_stops_the_connection() {
+        let h = routing_client();
+        *h.service.update_error.lock().unwrap() =
+            Some("PROFILE_UPDATE_ROLLED_BACK: all updates unavailable".into());
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap_err();
+        assert_eq!(h.client.snapshot().routing_mode, RoutingMode::Rules);
+        assert_eq!(h.client.snapshot().connection.phase, ConnectionPhase::Off);
+        assert!(h.service.owner.lock().unwrap().is_none());
+        assert!(h.client.standard.transport().is_err());
+    }
+
+    #[test]
+    fn routing_lost_standard_reply_forces_the_old_mode_back_to_the_core() {
+        let h = routing_client();
+        *h.launcher.lose_apply_reply.lock().unwrap() = Some(RoutingMode::Global);
+        h.client
+            .runtime
+            .block_on(h.client.set_routing_mode(RoutingMode::Global))
+            .unwrap_err();
+        let modes: Vec<_> = h
+            .launcher
+            .core
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/v1/apply-profile")
+            .map(|(_, body)| body["routing_mode"].clone())
+            .collect();
+        assert_eq!(
+            modes,
+            vec![
+                serde_json::json!("rules"),
+                serde_json::json!("global"),
+                serde_json::json!("rules")
+            ]
+        );
+        assert_eq!(h.client.snapshot().routing_mode, RoutingMode::Rules);
+        assert_eq!(h.client.routing.get(), RoutingMode::Rules);
+        assert_eq!(h.client.snapshot().connection.phase, ConnectionPhase::On);
     }
 
     #[tokio::test]
@@ -4261,9 +5688,9 @@ mod tests {
                 let direct = if direct_down.load(Ordering::SeqCst) {
                     Err(service_unreachable("HEALTH_DIRECT_PATH_FAILED"))
                 } else {
-                    Ok(())
+                    Ok(HealthEndpoint::Healthy)
                 };
-                (direct, Ok(()))
+                Box::pin(async move { (direct, Ok(HealthEndpoint::Healthy)) })
             }
         }));
         h.enhanced.set_health_interval(Duration::from_millis(20));
@@ -4295,10 +5722,12 @@ mod tests {
         h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
         h.enhanced.enable().await.unwrap();
         h.enhanced.set_official_steps(Arc::new(|| {
-            (
-                Err(service_unreachable("HEALTH_DIRECT_PATH_FAILED")),
-                Err(health_error("HEALTH_PROXY_PATH_FAILED")),
-            )
+            Box::pin(async {
+                (
+                    Err(service_unreachable("HEALTH_DIRECT_PATH_FAILED")),
+                    Err(health_error("HEALTH_PROXY_PATH_FAILED")),
+                )
+            })
         }));
         h.enhanced.set_health_interval(Duration::from_millis(20));
         wait_connects_above(&h, 1, "recovered").await;
@@ -4308,21 +5737,309 @@ mod tests {
     fn official_verdicts() {
         let direct = || Err(service_unreachable("HEALTH_DIRECT_PATH_FAILED"));
         let proxied = || Err(health_error("HEALTH_PROXY_PATH_FAILED"));
-        assert_eq!(official_verdict(Ok(()), Ok(())), Ok(()));
-        let only_direct = official_verdict(direct(), Ok(())).unwrap_err();
+        let healthy = || Ok(HealthEndpoint::Healthy);
+        assert_eq!(official_verdict(healthy(), healthy()), Ok(()));
+        let only_direct = official_verdict(direct(), healthy()).unwrap_err();
         assert!(is_api_unreachable(&only_direct), "{only_direct:?}");
         assert_eq!(
             only_direct.detail,
             format!("{API_UNREACHABLE}: HEALTH_DIRECT_PATH_FAILED")
         );
-        assert_eq!(official_verdict(direct(), proxied()), direct());
-        assert_eq!(official_verdict(Ok(()), proxied()), proxied());
+        assert_eq!(official_verdict(direct(), proxied()), direct().map(|_| ()));
+        assert_eq!(
+            official_verdict(healthy(), proxied()),
+            proxied().map(|_| ())
+        );
         assert!(!is_api_unreachable(&direct().unwrap_err()));
         assert!(is_leak(&service_unreachable(
             "HEALTH_CAPTURE_PATH_FAILED: x"
         )));
         assert!(is_leak(&service_unreachable(TUN_ROUTING_BROKEN)));
         assert!(!is_leak(&only_direct));
+    }
+
+    #[test]
+    fn control_health_cadence_stretches_in_steady_state_and_snaps_back_on_reset() {
+        let mut cadence = ControlHealthCadence::default();
+        let due_ticks = |cadence: &mut ControlHealthCadence, bytes: Option<u64>| {
+            let mut ticks = 1u32;
+            while !cadence.due_on_tick() {
+                ticks += 1;
+            }
+            cadence.note_healthy(bytes);
+            ticks
+        };
+        // Active traffic (>= 64 KiB growth per round): 1x (30 s) -> 4x (120 s) -> 10x (300 s).
+        assert_eq!(cadence.active_skip_baseline(), None);
+        assert_eq!(due_ticks(&mut cadence, Some(100_000)), 1);
+        assert_eq!(cadence.active_skip_baseline(), Some(100_000));
+        assert!(has_active_traffic_delta(
+            100_000,
+            100_000 + ACTIVE_TRAFFIC_DELTA_BYTES
+        ));
+        assert!(!has_active_traffic_delta(
+            100_000,
+            100_000 + ACTIVE_TRAFFIC_DELTA_BYTES - 1
+        ));
+        assert!(!has_active_traffic_delta(100_000, 99_999));
+        assert_eq!(
+            due_ticks(&mut cadence, Some(100_000 + ACTIVE_TRAFFIC_DELTA_BYTES)),
+            4
+        );
+        assert_eq!(due_ticks(&mut cadence, Some(500_000)), 10);
+        assert_eq!(due_ticks(&mut cadence, Some(700_000)), 10);
+
+        // Tunnel goes idle (only probe bytes move): stretches to 20x (600 s).
+        assert_eq!(due_ticks(&mut cadence, Some(704_000)), 10);
+        assert_eq!(due_ticks(&mut cadence, Some(708_000)), 20);
+        assert_eq!(due_ticks(&mut cadence, Some(712_000)), 20);
+
+        // Active user traffic resumes: tightens back to 10x (300 s).
+        assert_eq!(due_ticks(&mut cadence, Some(900_000)), 20);
+        assert_eq!(due_ticks(&mut cadence, Some(1_100_000)), 10);
+
+        // Counter reset (< previous) counts as active rather than idle.
+        assert_eq!(due_ticks(&mut cadence, Some(1_104_000)), 10);
+        assert_eq!(due_ticks(&mut cadence, Some(8_000)), 20);
+        assert_eq!(due_ticks(&mut cadence, Some(200_000)), 10);
+
+        // A session that sits idle from connect enters 20x (600 s) right after warmup.
+        cadence.reset();
+        assert_eq!(cadence.active_skip_baseline(), None);
+        assert_eq!(due_ticks(&mut cadence, Some(10_000)), 1);
+        assert_eq!(due_ticks(&mut cadence, Some(14_000)), 4);
+        assert_eq!(due_ticks(&mut cadence, Some(18_000)), 20);
+
+        // Any anomaly, network change or config change resets immediately to 1x.
+        cadence.reset();
+        assert_eq!(cadence.active_skip_baseline(), None);
+        assert_eq!(due_ticks(&mut cadence, None), 1);
+        assert_eq!(cadence.active_skip_baseline(), None);
+        assert_eq!(due_ticks(&mut cadence, None), 4);
+        assert_eq!(due_ticks(&mut cadence, None), 10);
+    }
+
+    #[tokio::test]
+    async fn first_connect_succeeds_via_generate_204_without_touching_api_health() {
+        let h = harness(true);
+        let backend = crate::test_backend::Backend::new();
+        let _api = crate::test_backend::serve(backend.clone());
+        let primary = ProbeServer::start(503).await;
+        let secondary = ProbeServer::start(204).await;
+        let hits = secondary.hits.clone();
+        let base_ts = whole_ms_now();
+        *h.service.traffic_hook.lock().unwrap() = Some(Arc::new(move || {
+            let n = hits.load(Ordering::SeqCst) as u64;
+            traffic_json(1_000 + n * 512, Some(base_ts + Duration::from_secs(10 + n)))
+        }));
+        h.enhanced
+            .set_probe_targets(vec![primary.url.clone(), secondary.url.clone()]);
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+
+        // Primary fails (503) -> falls back to secondary (204) -> initial connect
+        // reaches On without ever requesting `/api/v1/health`.
+        h.enhanced.enable().await.unwrap();
+        assert_eq!(h.enhanced.state().phase, ConnectionPhase::On);
+        assert_eq!(primary.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary.hits.load(Ordering::SeqCst), 1);
+        assert!(backend.health_heads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn steady_state_skips_http_probe_on_active_traffic_and_probes_on_idle_or_events() {
+        let h = harness(true);
+        let probe = ProbeServer::start(204).await;
+        let hits = probe.hits.clone();
+        let extra_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let extra_c = extra_bytes.clone();
+        let base_ts = whole_ms_now();
+        *h.service.traffic_hook.lock().unwrap() = Some(Arc::new(move || {
+            let n = hits.load(Ordering::SeqCst) as u64;
+            let extra = extra_c.load(Ordering::SeqCst);
+            traffic_json(
+                1_000 + n * 512 + extra,
+                Some(base_ts + Duration::from_secs(10 + n)),
+            )
+        }));
+        h.enhanced.set_probe_targets(vec![probe.url.clone()]);
+        h.enhanced.set_health_interval(Duration::from_millis(20));
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+
+        // 1. Initial connect always runs a real HTTP probe (hit #1).
+        h.enhanced.enable().await.unwrap();
+        assert_eq!(probe.hits.load(Ordering::SeqCst), 1);
+
+        // 2. Even if user traffic surges immediately after connect, the first
+        //    periodic 1x RecoveryEpisode confirmation check MUST still run a
+        //    real HTTP probe (hit #2).
+        extra_bytes.fetch_add(ACTIVE_TRAFFIC_DELTA_BYTES * 2, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while probe.hits.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for post-connect 1x confirmation probe"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 3. In steady state (healthy_checks >= 1), continuous active TUN
+        //    traffic (>= 64 KiB) proves forwarding and skips HTTP probes.
+        let hits_at_steady = probe.hits.load(Ordering::SeqCst);
+        for _ in 0..8 {
+            extra_bytes.fetch_add(ACTIVE_TRAFFIC_DELTA_BYTES, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            probe.hits.load(Ordering::SeqCst),
+            hits_at_steady,
+            "active TUN traffic in steady state should skip HTTP probes"
+        );
+
+        // 4. Once traffic goes idle (no further byte growth), the next due
+        //    steady-state tick runs a real HTTP probe again.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while probe.hits.load(Ordering::SeqCst) <= hits_at_steady {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "idle steady state did not resume real HTTP probing"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 5. `network_changed()` resets cadence and immediately runs a real
+        //    HTTP probe even when active traffic is high.
+        h.enhanced.set_health_interval(Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        extra_bytes.fetch_add(ACTIVE_TRAFFIC_DELTA_BYTES * 4, Ordering::SeqCst);
+        let before_change = probe.hits.load(Ordering::SeqCst);
+        h.enhanced.network_changed();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while probe.hits.load(Ordering::SeqCst) <= before_change {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "network_changed did not immediately run a real HTTP probe"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn steady_state_throttles_control_health_without_delaying_entrance_failures_or_idle_phases(
+    ) {
+        let h = harness(true);
+        let control_checks = Arc::new(AtomicUsize::new(0));
+        h.enhanced.set_official_steps(Arc::new({
+            let control_checks = control_checks.clone();
+            move || {
+                control_checks.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { (Ok(HealthEndpoint::Healthy), Ok(HealthEndpoint::Healthy)) })
+            }
+        }));
+        h.enhanced.set_health_interval(Duration::from_millis(20));
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+
+        // Off: zero control health checks.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(control_checks.load(Ordering::SeqCst), 0);
+
+        // Connect runs 1 immediate check; periodic checks step 1x -> 4x -> 10x
+        // instead of firing on every 20 ms tick.
+        h.enhanced.enable().await.unwrap();
+        assert_eq!(control_checks.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let while_on = control_checks.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&while_on),
+            "expected throttled steady-state checks, got {while_on} in ~11 ticks"
+        );
+
+        // Even while `/api/v1/health` is in its 10x steady-state window, a
+        // lasting node entrance failure is still caught on the 1x local tick
+        // and recovered without waiting 10x * 3 rounds.
+        h.service.entrance_failures.store(3, Ordering::SeqCst);
+        wait_connects_above(&h, 1, "recovered promptly from entrance failure").await;
+        wait_phase(&h, ConnectionPhase::On).await;
+
+        // The 1x confirmation check after reconnect re-arms `RecoveryEpisode`
+        // without waiting for the 10x steady-state window, allowing a second
+        // episode to recover automatically as well.
+        let post_reconnect = control_checks.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while control_checks.load(Ordering::SeqCst) <= post_reconnect {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for post-reconnect 1x confirmation check"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.service.entrance_failures.store(3, Ordering::SeqCst);
+        wait_connects_above(
+            &h,
+            2,
+            "second episode recovered after 1x confirmation check",
+        )
+        .await;
+        wait_phase(&h, ConnectionPhase::On).await;
+
+        // Reach the steady-state countdown again, freeze the periodic timer,
+        // and confirm `network_changed()` wakes immediately to run a full
+        // `/api/v1/health` check rather than waiting for the steady-state timer.
+        let after_second = control_checks.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while control_checks.load(Ordering::SeqCst) < after_second + 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out reaching warmup check before network_changed test"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.enhanced.set_health_interval(Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let before_change = control_checks.load(Ordering::SeqCst);
+        h.enhanced.network_changed();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while control_checks.load(Ordering::SeqCst) <= before_change {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "network_changed did not immediately run a full health check"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.enhanced.set_health_interval(Duration::from_millis(20));
+
+        // Contended (session taken over): loops cancel at once, zero probes run.
+        let taken = h.enhanced.inner.with_data(|d| d.machine.generation);
+        h.enhanced.inner.transition(
+            taken,
+            ConnectionPhase::Contended,
+            Some(ClientErrorInfo::new(
+                ErrorCode::ServiceBusy,
+                "CONNECTION_OWNED_BY_ANOTHER_SESSION",
+            )),
+            true,
+        );
+        assert!(h.enhanced.inner.with_data(|d| d.loops.is_empty()));
+        let settled = control_checks.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            control_checks.load(Ordering::SeqCst),
+            settled,
+            "no control health probes while Contended"
+        );
+
+        // Error: zero probes run.
+        h.enhanced.inner.transition(
+            taken,
+            ConnectionPhase::Error,
+            Some(health_error("CORE_NOT_RUNNING")),
+            true,
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            control_checks.load(Ordering::SeqCst),
+            settled,
+            "no control health probes while Error"
+        );
     }
 
     /// Waits until the controller's state matches `done`.
@@ -4413,6 +6130,181 @@ mod tests {
         assert_eq!((state.phase, state.reason), (ConnectionPhase::On, None));
         assert_eq!(h.enhanced.inner.with_data(|d| d.machine.generation), 2);
         assert_eq!(h.service.connects.load(Ordering::SeqCst), 2, "no recovery");
+    }
+
+    #[tokio::test]
+    async fn a_health_check_spanning_a_live_profile_update_cannot_reconnect_it() {
+        let h = harness(true);
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+        // Set the period before the loop can schedule its first sleep.
+        h.enhanced.set_health_interval(Duration::from_millis(20));
+        h.enhanced.enable().await.unwrap();
+        let old = Arc::new(StatusGate::default());
+        *h.service.status_gate.lock().unwrap() = Some(old.clone());
+        old.entered().await;
+
+        // The in-flight check expects r1, but its status RPC will now see r2.
+        // Live apply keeps the same session and generation, and stays On.
+        h.enhanced.set_profile(PROFILE_R2, "r2").await.unwrap();
+        let next = Arc::new(StatusGate::default());
+        *h.service.status_gate.lock().unwrap() = Some(next.clone());
+        old.release.notify_one();
+        // Stop the following check before it judges anything. If the stale
+        // mismatch caused recovery, this is the new connection's first check.
+        next.entered().await;
+        assert_eq!(h.service.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(h.service.disconnects.load(Ordering::SeqCst), 0);
+        let state = h.enhanced.state();
+        assert_eq!((state.phase, state.reason), (ConnectionPhase::On, None));
+        assert_eq!(h.enhanced.inner.with_data(|d| d.machine.generation), 1);
+        assert_eq!(
+            h.enhanced
+                .inner
+                .with_data(|d| d.machine.revision.clone())
+                .as_deref(),
+            Some("r2")
+        );
+        h.enhanced.disable().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stale_success_after_same_revision_reapply_cannot_clear_new_recovery_strikes() {
+        let h = harness(true);
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+        // Set the period before the loop can schedule its first sleep.
+        h.enhanced.set_health_interval(Duration::from_millis(20));
+        h.enhanced.enable().await.unwrap();
+        let old = Arc::new(StatusGate {
+            after_snapshot: true,
+            ..StatusGate::default()
+        });
+        *h.service.status_gate.lock().unwrap() = Some(old.clone());
+        old.entered().await;
+        h.enhanced.reapply().await.unwrap();
+        let episode = h.enhanced.inner.with_data(|data| {
+            assert!(data.recovery.claim());
+            data.recovery.note_health_success();
+            data.recovery
+        });
+        let next = Arc::new(StatusGate::default());
+        *h.service.status_gate.lock().unwrap() = Some(next.clone());
+        old.release.notify_one();
+        next.entered().await;
+        assert_eq!(h.enhanced.inner.with_data(|d| d.recovery), episode);
+        assert_eq!(h.service.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(h.enhanced.state().phase, ConnectionPhase::On);
+        h.enhanced.disable().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_a_status_barrier_without_waiting_for_the_probe() {
+        let h = harness(true);
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+        // Set the period before the loop can schedule its first sleep.
+        h.enhanced.set_health_interval(Duration::from_millis(20));
+        h.enhanced.enable().await.unwrap();
+        let gate = Arc::new(StatusGate::default());
+        *h.service.status_gate.lock().unwrap() = Some(gate.clone());
+        gate.entered().await;
+        // Never release the RPC: disable must cancel the health task rather
+        // than wait for a network timeout while holding the operation lock.
+        tokio::time::timeout(Duration::from_secs(1), h.enhanced.disable())
+            .await
+            .expect("disconnect did not wait for the probe")
+            .unwrap();
+        assert_eq!(h.enhanced.state().phase, ConnectionPhase::Off);
+        assert_eq!(h.service.connects.load(Ordering::SeqCst), 1);
+        assert!(h.enhanced.inner.with_data(|d| d.loops.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_queued_health_recovery_is_discarded_after_a_live_update() {
+        let h = harness(true);
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+        h.enhanced.enable().await.unwrap();
+        let config = h.enhanced.inner.with_data(|d| d.health_config.clone());
+        let recovery = h.enhanced.inner.clone().recover_for_health(
+            1,
+            health_error("HEALTH_PROFILE_REVISION_MISMATCH"),
+            Some(config),
+        );
+        h.enhanced.set_profile(PROFILE_R2, "r2").await.unwrap();
+        recovery.await;
+        assert_eq!(h.service.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(h.service.disconnects.load(Ordering::SeqCst), 0);
+        assert_eq!(h.enhanced.state().phase, ConnectionPhase::On);
+        h.enhanced.disable().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discarding_a_queued_recovery_keeps_the_same_generations_health_monitor() {
+        let h = harness(true);
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+        // Set the period before the loop can schedule its first sleep.
+        h.enhanced.set_health_interval(Duration::from_millis(20));
+        h.enhanced.enable().await.unwrap();
+        // This operation wins the lock before the queued health recovery.
+        // The production profile updater holds it in exactly the same way.
+        let operation = h.enhanced.inner.operation.lock().await;
+        assert!(
+            h.enhanced
+                .inner
+                .on_health_result(1, Err(health_error("HEALTH_PROFILE_REVISION_MISMATCH"))),
+            "the monitor must continue while recovery is merely queued"
+        );
+        let machine = h.enhanced.inner.with_data(|data| data.machine.clone());
+        let profile = Arc::new(Profile {
+            value: serde_json::from_slice(PROFILE_R2).unwrap(),
+            revision: "r2".into(),
+        });
+        Enhanced::push_profile(&h.enhanced.inner, &machine, &profile)
+            .await
+            .unwrap();
+        let next = Arc::new(StatusGate::default());
+        *h.service.status_gate.lock().unwrap() = Some(next.clone());
+        drop(operation);
+        next.entered().await;
+        // The fresh probe itself holds no operation lock. Wait through any
+        // pending recovery and verify it did not stop the monitor or session.
+        let operation = h.enhanced.inner.operation.lock().await;
+        assert_eq!(h.service.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(h.service.disconnects.load(Ordering::SeqCst), 0);
+        assert_eq!(h.enhanced.state().phase, ConnectionPhase::On);
+        assert_eq!(h.enhanced.inner.with_data(|d| d.machine.generation), 1);
+        drop(operation);
+        h.enhanced.disable().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_profile_routing_selection_and_pin_changes_invalidate_health_snapshots() {
+        let h = harness(true);
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+        h.enhanced.enable().await.unwrap();
+        for change in 0..4 {
+            let before = h
+                .enhanced
+                .inner
+                .with_data(|data| data.health_config.clone());
+            match change {
+                0 => h.enhanced.set_profile(PROFILE_R2, "r2").await.unwrap(),
+                1 => h.enhanced.reapply().await.unwrap(),
+                2 => h.enhanced.select_node("n2").await.unwrap(),
+                _ => h.enhanced.pin_ingress_live("n1", Some("k1")).await,
+            }
+            let after = h
+                .enhanced
+                .inner
+                .with_data(|data| data.health_config.clone());
+            assert!(
+                !Arc::ptr_eq(&before, &after),
+                "unchanged health snapshot for mutation {change}"
+            );
+            assert_eq!(
+                h.enhanced.inner.with_data(|data| data.machine.generation),
+                1
+            );
+        }
+        h.enhanced.disable().await.unwrap();
     }
 
     // --- uninstall, service stop ------------------------------------------
@@ -5274,7 +7166,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_service_reports_service_busy_and_releases_the_session() {
+    async fn busy_service_reports_service_busy_without_disconnecting_unowned_session() {
         let h = harness(true);
         *h.service.connect_error.lock().unwrap() =
             Some("CONNECTION_OWNED_BY_ANOTHER_SESSION".into());
@@ -5285,13 +7177,162 @@ mod tests {
         assert_eq!(state.reason.unwrap().code, ErrorCode::ServiceBusy);
         assert!(state.retryable);
         assert!(state.can_take_over, "same user, another session");
-        assert_eq!(h.service.disconnects.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            h.service.disconnects.load(Ordering::SeqCst),
+            0,
+            "unowned session must not send Disconnect"
+        );
 
-        // Retry with the contention gone uses a new generation.
+        // Retry with the contention gone uses a new generation without
+        // disconnecting the unowned Contended attempt either.
         *h.service.connect_error.lock().unwrap() = None;
         h.enhanced.retry().await.unwrap();
+        assert_eq!(h.service.disconnects.load(Ordering::SeqCst), 0);
         assert_eq!(h.enhanced.state().phase, ConnectionPhase::On);
         assert_eq!(h.enhanced.inner.with_data(|d| d.machine.generation), 2);
+    }
+
+    #[tokio::test]
+    async fn transient_lease_timeouts_retry_in_place_and_sustained_timeouts_recover() {
+        let h = harness(true);
+        h.enhanced.set_lease_interval(Duration::from_millis(15));
+        h.enhanced.set_lease_retry_delay(Duration::from_millis(5));
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+        h.enhanced.enable().await.unwrap();
+        let phases_after_on = h.phases.lock().unwrap().len();
+
+        // Single and double transient timeouts succeed within the retry budget
+        // without tearing down or reconnecting the healthy TUN session.
+        for failures in [1usize, 2usize] {
+            let before = h.service.renew_calls.load(Ordering::SeqCst);
+            h.service
+                .renew_transient_failures
+                .store(failures, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while h.service.renew_calls.load(Ordering::SeqCst) <= before + failures {
+                assert!(Instant::now() < deadline, "lease retries did not complete");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(h.enhanced.state().phase, ConnectionPhase::On);
+            assert_eq!(h.service.connects.load(Ordering::SeqCst), 1);
+            assert_eq!(h.phases.lock().unwrap().len(), phases_after_on);
+        }
+
+        // Three consecutive timeouts (initial + 2 retries) trigger recovery.
+        h.service
+            .renew_transient_failures
+            .store(3, Ordering::SeqCst);
+        wait_connects_above(&h, 1, "sustained lease timeout triggered recovery").await;
+        wait_phase(&h, ConnectionPhase::On).await;
+        assert_eq!(h.enhanced.inner.with_data(|d| d.machine.generation), 2);
+        h.enhanced.disable().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lease_retry_exits_immediately_on_disconnect_and_does_not_retry_deterministic_errors() {
+        let h = harness(true);
+        h.enhanced.set_lease_interval(Duration::from_millis(10));
+        // A long retry delay proves both immediate cancellation on manual
+        // disconnect and zero retry delay on deterministic errors.
+        h.enhanced.set_lease_retry_delay(Duration::from_secs(30));
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+        h.enhanced.enable().await.unwrap();
+
+        h.service
+            .renew_transient_failures
+            .store(2, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while h.service.renew_calls.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "first renewal never ran");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Now parked inside the 30 s retry sleep: manual disconnect cancels at once.
+        let started = Instant::now();
+        h.enhanced.disable().await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(h.enhanced.state().phase, ConnectionPhase::Off);
+        assert!(h.enhanced.inner.with_data(|d| d.loops.is_empty()));
+
+        // Deterministic SERVICE_STOPPING enters Reconnecting without waiting on
+        // lease_retry_delay.
+        h.service
+            .renew_transient_failures
+            .store(0, Ordering::SeqCst);
+        h.enhanced.enable().await.unwrap();
+        let before = h.service.renew_calls.load(Ordering::SeqCst);
+        let failed_at = Instant::now();
+        *h.service.connect_error.lock().unwrap() = Some("SERVICE_STOPPING".into());
+        *h.service.renew_error.lock().unwrap() = Some("SERVICE_STOPPING".into());
+        wait_phase(&h, ConnectionPhase::Reconnecting).await;
+        assert!(failed_at.elapsed() < Duration::from_millis(500));
+        assert_eq!(h.service.renew_calls.load(Ordering::SeqCst), before + 1);
+        *h.service.connect_error.lock().unwrap() = None;
+        *h.service.renew_error.lock().unwrap() = None;
+        h.enhanced.disable().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_release_during_recovery_replaces_own_session_without_contended_self_lock()
+    {
+        let h = harness(true);
+        h.enhanced.set_lease_interval(Duration::from_millis(15));
+        h.enhanced.set_lease_retry_delay(Duration::from_millis(5));
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+        h.enhanced.enable().await.unwrap();
+        let first_session = h.enhanced.inner.with_data(|d| d.machine.session()).unwrap();
+
+        // Simulate high-load IPC saturation: `release_session`'s Disconnect
+        // times out without clearing `owner` on the service, and all 3 lease
+        // renewal attempts time out.
+        *h.service.disconnect_times_out.lock().unwrap() = Some(false);
+        h.service
+            .renew_transient_failures
+            .store(3, Ordering::SeqCst);
+
+        wait_connects_above(&h, 1, "recovery reconnected with replace_session").await;
+        let state = wait_phase(&h, ConnectionPhase::On).await;
+        assert_eq!(state.reason, None);
+        let second_session = h.enhanced.inner.with_data(|d| d.machine.session()).unwrap();
+        assert_eq!(second_session.generation, 2);
+        assert_eq!(
+            *h.service.replace_sessions.lock().unwrap(),
+            vec![None, Some(first_session)],
+            "recovery passed the unconfirmed session as replace_session"
+        );
+        assert!(
+            !h.phases
+                .lock()
+                .unwrap()
+                .contains(&ConnectionPhase::Contended),
+            "must never self-lock into Contended: {:?}",
+            *h.phases.lock().unwrap()
+        );
+
+        // If another session genuinely took over while our release timed out,
+        // `replace_session` does not match the foreign owner: the service
+        // refuses with ServiceBusy and no extra Disconnect is sent.
+        let disconnects_before = h.service.disconnects.load(Ordering::SeqCst);
+        let intruder = foreign_session();
+        h.service
+            .renew_transient_failures
+            .store(3, Ordering::SeqCst);
+        *h.service.owner.lock().unwrap() = None;
+        *h.service.foreign.lock().unwrap() = Some(intruder.clone());
+        let state = wait_phase(&h, ConnectionPhase::Contended).await;
+        assert_eq!(state.reason.unwrap().code, ErrorCode::ServiceBusy);
+        assert!(state.can_take_over);
+        assert_eq!(
+            h.service.replace_sessions.lock().unwrap().last(),
+            Some(&Some(second_session))
+        );
+        assert_eq!(
+            h.service.disconnects.load(Ordering::SeqCst),
+            disconnects_before + 1,
+            "only release_session called Disconnect; failed ServiceBusy connect did not"
+        );
+        assert_eq!(*h.service.foreign.lock().unwrap(), Some(intruder));
+        *h.service.disconnect_times_out.lock().unwrap() = None;
+        h.enhanced.disable().await.unwrap();
     }
 
     fn foreign_session() -> SessionRef {
@@ -5348,6 +7389,7 @@ mod tests {
         );
         assert!(!state.retryable);
         assert!(!state.can_take_over);
+        assert_eq!(h.service.disconnects.load(Ordering::SeqCst), 0);
         assert!(h.enhanced.take_over().await.is_err());
         assert!(h.service.foreign.lock().unwrap().is_some());
     }
