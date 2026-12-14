@@ -177,8 +177,10 @@ artifact `flutter-<os>` holds the screenshot. Nothing generated is committed
 
 `e2e/run.sh` runs the signed-in flow end to end on macOS and Windows (#401
 step 1). It covers device sign-in, choosing a node, connecting in standard
-mode, a request through the node, disconnecting and signing out. The
-setup is:
+mode, a request through the node, disconnecting and signing out. Pass the
+release bundle from `scripts/ci-build.sh` as the first argument, or omit it
+to use the standard release bundle for this platform. The test loads the
+bridge packaged with that app. The setup is:
 
 - the real client and core, against `e2e/mock_backend.py` (Python standard
   library, on loopback) and `test/fakenode` as the node;
