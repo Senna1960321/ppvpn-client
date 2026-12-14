@@ -800,21 +800,32 @@ fn signed_error(id: String, error: impl Into<String>, key: &[u8]) -> Result<Resp
 }
 
 /// Client access mask granted to `Authenticated Users` on the Windows named
-/// pipe: read/write framing bytes, read pipe attributes, and wait/synchronize.
-/// Excludes `FILE_CREATE_PIPE_INSTANCE` (`0x0004`, included in `GENERIC_WRITE`
-/// and `FILE_GENERIC_WRITE`), `WRITE_DAC`, and `WRITE_OWNER`.
+/// pipe: read/write framing bytes, read/write pipe attributes and extended
+/// attributes, read security descriptor (`READ_CONTROL`, required by client
+/// `GetSecurityInfo(..., OWNER_SECURITY_INFORMATION, ...)`), and
+/// wait/synchronize. Excludes `FILE_CREATE_PIPE_INSTANCE` (`0x0004`, included
+/// in `GENERIC_WRITE` and `FILE_GENERIC_WRITE`), `WRITE_DAC`, and `WRITE_OWNER`.
 #[cfg(any(windows, test))]
-const PIPE_CLIENT_ACCESS: u32 = 0x0001 | 0x0002 | 0x0080 | 0x0010_0000;
+const PIPE_CLIENT_ACCESS: u32 =
+    0x0001 | 0x0002 | 0x0008 | 0x0010 | 0x0080 | 0x0100 | 0x0002_0000 | 0x0010_0000;
 
 #[cfg(windows)]
 const _: () = {
     use winapi::um::winnt::{
-        FILE_CREATE_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA,
-        SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+        FILE_CREATE_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA,
+        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, SYNCHRONIZE,
+        WRITE_DAC, WRITE_OWNER,
     };
     assert!(
         PIPE_CLIENT_ACCESS
-            == (FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            == (FILE_READ_DATA
+                | FILE_WRITE_DATA
+                | FILE_READ_EA
+                | FILE_WRITE_EA
+                | FILE_READ_ATTRIBUTES
+                | FILE_WRITE_ATTRIBUTES
+                | READ_CONTROL
+                | SYNCHRONIZE)
     );
     assert!(PIPE_CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE == 0);
     assert!(PIPE_CLIENT_ACCESS & WRITE_DAC == 0);
@@ -859,6 +870,15 @@ impl Drop for PipeHandle {
 fn create_pipe_instance(
     pipe_name: &str,
     first_instance: bool,
+) -> std::result::Result<PipeHandle, u32> {
+    create_pipe_instance_with_client_access(pipe_name, first_instance, PIPE_CLIENT_ACCESS)
+}
+
+#[cfg(windows)]
+fn create_pipe_instance_with_client_access(
+    pipe_name: &str,
+    first_instance: bool,
+    client_access: u32,
 ) -> std::result::Result<PipeHandle, u32> {
     use std::ffi::OsStr;
     use std::mem;
@@ -995,7 +1015,7 @@ fn create_pipe_instance(
         let mut entries = [
             entry(system_sid.0, GENERIC_ALL),
             entry(admins_sid.0, GENERIC_ALL),
-            entry(auth_users_sid.0, PIPE_CLIENT_ACCESS),
+            entry(auth_users_sid.0, client_access),
         ];
 
         let mut acl: PACL = ptr::null_mut();
@@ -2922,14 +2942,25 @@ mod tests {
         const FILE_READ_DATA: u32 = 0x0001;
         const FILE_WRITE_DATA: u32 = 0x0002;
         const FILE_CREATE_PIPE_INSTANCE: u32 = 0x0004;
+        const FILE_READ_EA: u32 = 0x0008;
+        const FILE_WRITE_EA: u32 = 0x0010;
         const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const READ_CONTROL: u32 = 0x0002_0000;
         const WRITE_DAC: u32 = 0x0004_0000;
         const WRITE_OWNER: u32 = 0x0008_0000;
         const SYNCHRONIZE: u32 = 0x0010_0000;
 
         assert_eq!(
             super::PIPE_CLIENT_ACCESS,
-            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+            FILE_READ_DATA
+                | FILE_WRITE_DATA
+                | FILE_READ_EA
+                | FILE_WRITE_EA
+                | FILE_READ_ATTRIBUTES
+                | FILE_WRITE_ATTRIBUTES
+                | READ_CONTROL
+                | SYNCHRONIZE
         );
         assert_eq!(super::PIPE_CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0);
         assert_eq!(super::PIPE_CLIENT_ACCESS & WRITE_DAC, 0);
@@ -3013,6 +3044,303 @@ mod tests {
         drop(second);
         drop(first);
         assert!(saw_system && saw_admins && saw_auth_users);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uac_restricted_non_admin_token_allows_client_io_and_denies_instance_creation() {
+        use std::ffi::OsStr;
+        use std::fs::File;
+        use std::io::{Read, Write};
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use std::ptr;
+        use winapi::shared::winerror::{ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED, ERROR_SUCCESS};
+        use winapi::um::accctrl::SE_KERNEL_OBJECT;
+        use winapi::um::aclapi::GetSecurityInfo;
+        use winapi::um::errhandlingapi::GetLastError;
+        use winapi::um::fileapi::{CreateFileW, OPEN_EXISTING};
+        use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+        use winapi::um::namedpipeapi::{ConnectNamedPipe, CreateNamedPipeW};
+        use winapi::um::processthreadsapi::{GetCurrentProcess, OpenProcessToken};
+        use winapi::um::securitybaseapi::{
+            AllocateAndInitializeSid, CheckTokenMembership, CreateRestrictedToken, FreeSid,
+            ImpersonateLoggedOnUser, RevertToSelf,
+        };
+        use winapi::um::winbase::{
+            LocalFree, PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT,
+        };
+        use winapi::um::winnt::{
+            DISABLE_MAX_PRIVILEGE, DOMAIN_ALIAS_RID_ADMINS, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+            FILE_WRITE_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID, READ_CONTROL, SECURITY_BUILTIN_DOMAIN_RID,
+            SECURITY_LOCAL_SYSTEM_RID, SECURITY_NT_AUTHORITY, SID_AND_ATTRIBUTES,
+            SID_IDENTIFIER_AUTHORITY, SYNCHRONIZE, TOKEN_DUPLICATE, TOKEN_QUERY, WRITE_OWNER,
+        };
+
+        struct FreeSidGuard(PSID);
+        impl Drop for FreeSidGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        FreeSid(self.0);
+                    }
+                }
+            }
+        }
+
+        struct RevertGuard;
+        impl Drop for RevertGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    RevertToSelf();
+                }
+            }
+        }
+
+        // Legacy 0.7.8 client mask (lacked `READ_CONTROL`, `FILE_WRITE_ATTRIBUTES`,
+        // `FILE_READ_EA`, and `FILE_WRITE_EA`).
+        const LEGACY_0_7_8_CLIENT_ACCESS: u32 =
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let legacy_pipe_name = format!(r"\\.\pipe\ppvpn-svc-uac-078-{}", uuid::Uuid::new_v4());
+        let legacy_server = super::create_pipe_instance_with_client_access(
+            &legacy_pipe_name,
+            true,
+            LEGACY_0_7_8_CLIENT_ACCESS,
+        )
+        .expect("legacy 0.7.8 pipe instance");
+
+        let pipe_name = format!(r"\\.\pipe\ppvpn-svc-uac-test-{}", uuid::Uuid::new_v4());
+        let server = super::create_pipe_instance(&pipe_name, true).expect("first pipe instance");
+
+        // Build a restricted token that disables `Administrators` and `LocalSystem`
+        // (`SE_GROUP_USE_FOR_DENY_ONLY`), simulating a non-elevated Windows UAC
+        // split token even when the test runner executes as Administrator.
+        let (restricted_token, admins_sid_bytes) = unsafe {
+            let mut process_token: HANDLE = ptr::null_mut();
+            assert_ne!(
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_DUPLICATE | TOKEN_QUERY,
+                    &mut process_token,
+                ),
+                0
+            );
+            let process_token = super::PipeHandle(process_token);
+
+            let mut nt_authority = SID_IDENTIFIER_AUTHORITY {
+                Value: SECURITY_NT_AUTHORITY,
+            };
+            let mut admins_sid: PSID = ptr::null_mut();
+            assert_ne!(
+                AllocateAndInitializeSid(
+                    &mut nt_authority,
+                    2,
+                    SECURITY_BUILTIN_DOMAIN_RID,
+                    DOMAIN_ALIAS_RID_ADMINS,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &mut admins_sid,
+                ),
+                0
+            );
+            let admins_sid = FreeSidGuard(admins_sid);
+
+            let mut system_sid: PSID = ptr::null_mut();
+            assert_ne!(
+                AllocateAndInitializeSid(
+                    &mut nt_authority,
+                    1,
+                    SECURITY_LOCAL_SYSTEM_RID,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &mut system_sid,
+                ),
+                0
+            );
+            let system_sid = FreeSidGuard(system_sid);
+
+            let mut disable = [
+                SID_AND_ATTRIBUTES {
+                    Sid: admins_sid.0,
+                    Attributes: 0,
+                },
+                SID_AND_ATTRIBUTES {
+                    Sid: system_sid.0,
+                    Attributes: 0,
+                },
+            ];
+            let mut restricted: HANDLE = ptr::null_mut();
+            assert_ne!(
+                CreateRestrictedToken(
+                    process_token.0,
+                    DISABLE_MAX_PRIVILEGE,
+                    disable.len() as u32,
+                    disable.as_mut_ptr(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut restricted,
+                ),
+                0
+            );
+            let sid_len = winapi::um::securitybaseapi::GetLengthSid(admins_sid.0) as usize;
+            let sid_copy = std::slice::from_raw_parts(admins_sid.0.cast::<u8>(), sid_len).to_vec();
+            (super::PipeHandle(restricted), sid_copy)
+        };
+
+        let client_pid = std::process::id();
+        std::thread::scope(|scope| {
+            let server_job = scope.spawn(move || {
+                let connected = unsafe { ConnectNamedPipe(server.0, ptr::null_mut()) };
+                let err = unsafe { GetLastError() };
+                assert!(
+                    connected != 0 || err == ERROR_PIPE_CONNECTED,
+                    "ConnectNamedPipe failed: {err}"
+                );
+                let mut pipe = unsafe { File::from_raw_handle(server.into_raw() as _) };
+                super::serve_connection(&mut pipe, &test_caller(client_pid), None).unwrap();
+                // Keep the server pipe handle open until the client reads the response and closes.
+                let _ = pipe.read(&mut [0u8; 1]);
+            });
+
+            let client_job = scope.spawn(move || unsafe {
+                let token = restricted_token;
+                assert_ne!(ImpersonateLoggedOnUser(token.0), 0);
+                let _revert = RevertGuard;
+
+                let mut is_admin = 1;
+                assert_ne!(
+                    CheckTokenMembership(
+                        ptr::null_mut(),
+                        admins_sid_bytes.as_ptr() as PSID,
+                        &mut is_admin,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    is_admin, 0,
+                    "restricted thread must not match Administrators"
+                );
+
+                let legacy_wide: Vec<u16> = OsStr::new(&legacy_pipe_name)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let wide: Vec<u16> = OsStr::new(&pipe_name)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let qos = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+
+                // 1. Reproduce 0.7.8 UAC outage: `GENERIC_READ | GENERIC_WRITE`
+                //    against the 0.7.8 DACL fails with `ERROR_ACCESS_DENIED`.
+                let legacy = CreateFileW(
+                    legacy_wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    ptr::null_mut(),
+                    OPEN_EXISTING,
+                    qos,
+                    ptr::null_mut(),
+                );
+                assert_eq!(legacy, INVALID_HANDLE_VALUE);
+                assert_eq!(GetLastError(), ERROR_ACCESS_DENIED);
+
+                // 2. On the fixed 0.7.9 DACL, non-admin secondary instance creation
+                //    (`FILE_CREATE_PIPE_INSTANCE`) and `WRITE_OWNER` remain denied.
+                let hijack = CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_UNLIMITED_INSTANCES,
+                    4096,
+                    4096,
+                    0,
+                    ptr::null_mut(),
+                );
+                assert_eq!(hijack, INVALID_HANDLE_VALUE);
+                assert_eq!(GetLastError(), ERROR_ACCESS_DENIED);
+
+                let take_owner = CreateFileW(
+                    wide.as_ptr(),
+                    WRITE_OWNER,
+                    0,
+                    ptr::null_mut(),
+                    OPEN_EXISTING,
+                    qos,
+                    ptr::null_mut(),
+                );
+                assert_eq!(take_owner, INVALID_HANDLE_VALUE);
+                assert_eq!(GetLastError(), ERROR_ACCESS_DENIED);
+
+                // 3. Explicit client access mask succeeds, allows reading the
+                //    kernel owner SID (`READ_CONTROL`), and exchanges framed IPC.
+                let desired = FILE_READ_DATA
+                    | FILE_WRITE_DATA
+                    | FILE_READ_ATTRIBUTES
+                    | READ_CONTROL
+                    | SYNCHRONIZE;
+                let client_raw = CreateFileW(
+                    wide.as_ptr(),
+                    desired,
+                    0,
+                    ptr::null_mut(),
+                    OPEN_EXISTING,
+                    qos,
+                    ptr::null_mut(),
+                );
+                assert_ne!(
+                    client_raw,
+                    INVALID_HANDLE_VALUE,
+                    "explicit client open failed: {}",
+                    GetLastError()
+                );
+                let mut client = File::from_raw_handle(client_raw as _);
+
+                let mut owner: PSID = ptr::null_mut();
+                let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+                let status = GetSecurityInfo(
+                    client.as_raw_handle() as _,
+                    SE_KERNEL_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    &mut owner,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut sd,
+                );
+                if !sd.is_null() {
+                    LocalFree(sd);
+                }
+                assert_eq!(status, ERROR_SUCCESS);
+                assert!(!owner.is_null());
+
+                client.write_all(&handshake_frame()).unwrap();
+                let mut len_buf = [0u8; 4];
+                client.read_exact(&mut len_buf).unwrap();
+                let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+                client.read_exact(&mut body).unwrap();
+                let reply: crate::protocol::Response = serde_json::from_slice(&body).unwrap();
+                assert!(reply.success, "{reply:?}");
+            });
+
+            client_job.join().unwrap();
+            server_job.join().unwrap();
+        });
+        drop(legacy_server);
     }
 }
 

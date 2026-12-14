@@ -54,9 +54,11 @@ Profile 可能由宿主暂存以完成进程间交接，但这属于宿主责任
 - Windows 特权命名管道（`\\.\pipe\ppvpn-service`）：服务启动时使用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 独占创建首个管道实例，
   并在每次接纳连接后预创建下一个监听实例常驻接力，防止管道对象实例数归零产生抢注窗口；管道使用受保护 DACL（`SE_DACL_PROTECTED`），
   授予 `LocalSystem` 与 `Administrators` `GENERIC_ALL`，对 `Authenticated Users` 仅授予
-  `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE`（不含 `FILE_CREATE_PIPE_INSTANCE`、
-  `WRITE_DAC` 与 `WRITE_OWNER`）。客户端打开命名管道句柄后通过 `GetSecurityInfo`（`SE_KERNEL_OBJECT`）校验内核对象所有者
-  SID 必须为 `LocalSystem` 或 `Administrators`，不满足即拒绝发送业务载荷。
+  `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_EA | FILE_WRITE_EA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE`
+  （不含 `FILE_CREATE_PIPE_INSTANCE`、`WRITE_DAC` 与 `WRITE_OWNER`）。客户端以精确访问掩码
+  `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE`（及 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`）
+  打开命名管道句柄，不请求隐式包含 `FILE_CREATE_PIPE_INSTANCE` 的 `GENERIC_WRITE`，确保开启 UAC 的非提权标准用户令牌正常通信；
+  打开句柄后通过 `GetSecurityInfo`（`SE_KERNEL_OBJECT`）校验内核对象所有者 SID 必须为 `LocalSystem` 或 `Administrators`，不满足即拒绝发送业务载荷。
 - Linux 特权服务认客户端与服务沙箱（`crates/service/src/{ipc.rs,install.rs}`）：用 `SO_PEERCRED` 取连接端 PID 与 UID，
   要求对端挂载命名空间（`/proc/<pid>/ns/mnt`）与宿主机初始挂载命名空间（`/proc/1/ns/mnt`）或服务自身特权挂载命名空间一致，
   阻断非特权 `CLONE_NEWUSER | CLONE_NEWNS` 绑定挂载欺骗；执行路径必须为 `/usr/lib/ppvpn/ppvpn`，未替换时校核

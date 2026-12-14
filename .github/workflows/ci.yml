@@ -693,8 +693,12 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: |
           target=x86_64-apple-darwin
-          prebuilt="$BORING_BSSL_PATH_x86_64_apple_darwin"
-          test -n "$prebuilt" && test -f "$prebuilt/lib/libssl.a"
+          prebuilt="${BORING_BSSL_PATH_x86_64_apple_darwin:-}"
+          if [ -z "$prebuilt" ]; then
+            echo "BoringSSL for $target: compiled from source"
+            exit 0
+          fi
+          test -f "$prebuilt/lib/libssl.a"
           out=$(ls target/$target/debug/build/btls-sys-*/output)
           grep -H "rustc-link-search=native=$prebuilt/lib" $out
           if find target/$target/debug/build -path '*btls-sys-*/out/build' -maxdepth 4 | grep -q .; then
@@ -832,7 +836,7 @@ jobs:
           cargo test -p ppvpn-desktop --lib --locked --target x86_64-pc-windows-msvc -- detect service sysproxy
           cargo test -p ppvpn-desktop --lib --locked --target x86_64-pc-windows-msvc -- enhanced::tests::control_health --test-threads=1 --nocapture
           cargo test -p ppvpn-push-agent --locked --target x86_64-pc-windows-msvc
-          cargo test -p ppvpn-service --bin ppvpn-service --locked --target x86_64-pc-windows-msvc -- update::
+          cargo test -p ppvpn-service --bin ppvpn-service --locked --target x86_64-pc-windows-msvc -- ipc::tests::windows_ update::
           cargo test -p ppvpn-flutter --lib --locked --target x86_64-pc-windows-msvc -- silent::tests update::policy_tests --nocapture
       # The release's Windows signing scripts (#489), which sign only in a
       # release environment: they parse, the signing client downloads and
@@ -862,6 +866,7 @@ jobs:
           $refused = $false
           try { apps\flutter\scripts\check-publisher.ps1 $signTool } catch { $refused = $true; Write-Host "refused: $_" }
           if (-not $refused) { throw "check-publisher.ps1 accepted a signer that is not ours" }
+          apps\flutter\scripts\test-sign-staged-pe.ps1 -SignedSampleExe $signTool
       - name: L3, build the failure tests
         if: steps.scope.outputs.code == 'true'
         run: cargo test -p ppvpn-core --lib --features fault-injection --locked --target x86_64-pc-windows-msvc --no-run

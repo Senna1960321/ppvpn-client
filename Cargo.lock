@@ -484,19 +484,18 @@ dependencies = [
 
 [[package]]
 name = "bindgen"
-version = "0.72.1"
+version = "0.73.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
+checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
 dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools",
  "proc-macro2",
  "quote",
  "regex",
  "rustc-hash 2.1.3",
- "shlex 1.3.0",
+ "shlex",
  "syn 2.0.119",
 ]
 
@@ -602,7 +601,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/peakpassvpn/btls.git?rev=c0fb9dd9f610d0f76ae2b5afb30d65dce9b5e74c#c0fb9dd9f610d0f76ae2b5afb30d65dce9b5e74c"
+source = "git+https://github.com/peakpassvpn/btls.git?rev=fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5#fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5"
 dependencies = [
  "bitflags 2.13.2",
  "btls-sys",
@@ -614,7 +613,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/peakpassvpn/btls.git?rev=c0fb9dd9f610d0f76ae2b5afb30d65dce9b5e74c#c0fb9dd9f610d0f76ae2b5afb30d65dce9b5e74c"
+source = "git+https://github.com/peakpassvpn/btls.git?rev=fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5#fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5"
 dependencies = [
  "bindgen",
  "cmake",
@@ -700,7 +699,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54413ede23c2daf518f35156dfde027feb2374004d63bd497f983c8db9c0e313"
 dependencies = [
  "find-msvc-tools",
- "shlex 2.0.1",
+ "shlex",
 ]
 
 [[package]]
@@ -742,9 +741,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
- "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -1997,15 +1994,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
 
 [[package]]
-name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2355,15 +2343,16 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "netconfig-rs"
-version = "0.1.6"
-source = "git+https://github.com/peakpassvpn/netconfig-rs.git?rev=c4186a6416cce1b66ca65200b7a23b5e859181d7#c4186a6416cce1b66ca65200b7a23b5e859181d7"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62788570b3ed95a6f7dfbc5db10b8d4be60ca5a4da5c27a8de5326510aa32898"
 dependencies = [
  "cfg-if",
  "core-foundation 0.10.1",
  "ipnet",
  "libc",
  "netlink-packet-core",
- "netlink-packet-route",
+ "netlink-packet-route 0.33.0",
  "netlink-sys 0.9.0",
  "nix 0.30.1",
  "scopeguard",
@@ -2384,6 +2373,19 @@ name = "netlink-packet-route"
 version = "0.33.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59d48ffc8b73a506e1ff0878528c72668f2bfbc3d875b6be890a96be5d0d5576"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "log",
+ "netlink-packet-core",
+ "zerocopy",
+]
+
+[[package]]
+name = "netlink-packet-route"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3c407d8e95c0128ee5729728482a369f3ba9a0d9ba8335c20949a8d8989cf6b"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -2814,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-account"
-version = "0.7.8"
+version = "0.7.10"
 dependencies = [
  "base64",
  "hickory-proto",
@@ -2835,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-cli"
-version = "0.7.8"
+version = "0.7.10"
 dependencies = [
  "base64",
  "clap",
@@ -2855,7 +2857,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-core"
-version = "0.7.8"
+version = "0.7.10"
 dependencies = [
  "async-trait",
  "base64",
@@ -2872,7 +2874,7 @@ dependencies = [
  "libc",
  "miniz_oxide",
  "netlink-packet-core",
- "netlink-packet-route",
+ "netlink-packet-route 0.33.0",
  "netlink-sys 0.8.8",
  "ppvpn-core",
  "sail",
@@ -2891,7 +2893,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-core-lab"
-version = "0.7.8"
+version = "0.7.10"
 dependencies = [
  "base64",
  "bytes",
@@ -2910,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-desktop"
-version = "0.7.8"
+version = "0.7.10"
 dependencies = [
  "base64",
  "hex",
@@ -2938,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-engine-host"
-version = "0.7.8"
+version = "0.7.10"
 dependencies = [
  "ppvpn-core",
  "serde",
@@ -2948,7 +2950,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-flutter"
-version = "0.7.8"
+version = "0.7.10"
 dependencies = [
  "flutter_rust_bridge",
  "jni",
@@ -2965,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-push-agent"
-version = "0.7.8"
+version = "0.7.10"
 dependencies = [
  "ppvpn-desktop",
  "time",
@@ -2978,7 +2980,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-service"
-version = "0.7.8"
+version = "0.7.10"
 dependencies = [
  "anyhow",
  "base64",
@@ -3007,7 +3009,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-tunnel-host"
-version = "0.7.8"
+version = "0.7.10"
 dependencies = [
  "jni",
  "ppvpn-core",
@@ -3153,7 +3155,7 @@ checksum = "95067976aca6421a523e491fce939a3e65249bac4b977adee0ee9771568e8aa3"
 [[package]]
 name = "quinn"
 version = "0.11.12"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=f814623b47c3435cf71b7570780c1dcf136a9b5c#f814623b47c3435cf71b7570780c1dcf136a9b5c"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=9cd83d327a3b28c3aa7926e625f98f7a7148bd4e#9cd83d327a3b28c3aa7926e625f98f7a7148bd4e"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -3163,7 +3165,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.3",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3173,7 +3175,7 @@ dependencies = [
 [[package]]
 name = "quinn-btls"
 version = "0.1.0"
-source = "git+https://github.com/peakpassvpn/quinn-btls.git?rev=abf888f2bc1ff076df4ed6d652325de8cc231bc8#abf888f2bc1ff076df4ed6d652325de8cc231bc8"
+source = "git+https://github.com/peakpassvpn/quinn-btls.git?rev=c59381ff58da503f36d4b8c58c62eaa024cf0602#c59381ff58da503f36d4b8c58c62eaa024cf0602"
 dependencies = [
  "btls",
  "btls-sys",
@@ -3190,7 +3192,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=f814623b47c3435cf71b7570780c1dcf136a9b5c#f814623b47c3435cf71b7570780c1dcf136a9b5c"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=9cd83d327a3b28c3aa7926e625f98f7a7148bd4e#9cd83d327a3b28c3aa7926e625f98f7a7148bd4e"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -3211,14 +3213,14 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.16"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=f814623b47c3435cf71b7570780c1dcf136a9b5c#f814623b47c3435cf71b7570780c1dcf136a9b5c"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=9cd83d327a3b28c3aa7926e625f98f7a7148bd4e#9cd83d327a3b28c3aa7926e625f98f7a7148bd4e"
 dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3426,13 +3428,14 @@ dependencies = [
 
 [[package]]
 name = "route_manager"
-version = "0.2.16"
-source = "git+https://github.com/tun-rs/route_manager.git?rev=d0a6c5e3fbea1b4fba74bd2ad9739bc670936aaf#d0a6c5e3fbea1b4fba74bd2ad9739bc670936aaf"
+version = "0.2.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c827d70e9d1546bbdc7fda189a1727f277d1a6ffdc05954a8350002d0d9bc15a"
 dependencies = [
  "flume",
  "libc",
  "netlink-packet-core",
- "netlink-packet-route",
+ "netlink-packet-route 0.34.0",
  "netlink-sys 0.9.0",
  "windows-sys 0.61.2",
 ]
@@ -3569,8 +3572,8 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sail"
-version = "0.22.0"
-source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.22.0#7513c15139e3c8cddb59952d93a8f8b59ec934f1"
+version = "0.25.0"
+source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.25.0#d728d55bafe2ca0dc1c495fedf00c4e4c3e054d3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3588,7 +3591,6 @@ dependencies = [
  "btls-sys",
  "bytes",
  "cc",
- "chrono",
  "cidr",
  "crc32fast",
  "fancy-regex",
@@ -3640,7 +3642,9 @@ dependencies = [
  "sha2",
  "sha3",
  "socket2 0.5.10",
+ "subtle",
  "thiserror 1.0.69",
+ "time",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -3660,7 +3664,7 @@ dependencies = [
 [[package]]
 name = "sail-netstack"
 version = "0.1.0"
-source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.22.0#7513c15139e3c8cddb59952d93a8f8b59ec934f1"
+source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.25.0#d728d55bafe2ca0dc1c495fedf00c4e4c3e054d3"
 dependencies = [
  "foldhash",
 ]
@@ -3912,12 +3916,6 @@ checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
 ]
-
-[[package]]
-name = "shlex"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "shlex"
