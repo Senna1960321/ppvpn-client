@@ -596,13 +596,14 @@ class _Advanced extends StatelessWidget {
           title: s('service'),
           description: s('laterStep'),
           divider: true,
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
+          trailing: Wrap(
+            spacing: 10,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Container(
-                height: 22,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                alignment: Alignment.center,
+                constraints: const BoxConstraints(minHeight: 22),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
                   color: installed ? t.okSoft : t.sunk,
                   borderRadius: BorderRadius.circular(11),
@@ -612,7 +613,6 @@ class _Advanced extends StatelessWidget {
                   style: t.note.copyWith(fontWeight: FontWeight.w500, color: installed ? t.ok : t.t3),
                 ),
               ),
-              const SizedBox(width: 10),
               // Enhanced mode is a later step: shown, not pressable.
               Button(
                 kind: ButtonKind.secondary,
