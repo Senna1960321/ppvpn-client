@@ -148,6 +148,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
                     return Padding(
                       padding: const EdgeInsets.only(bottom: 8),
                       child: Pressable(
+                        key: ValueKey(message.id),
                         label: message.title,
                         onPress: () => _open(message),
                         radius: Tokens.phoneCardRadius,
