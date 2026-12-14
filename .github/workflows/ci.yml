@@ -1028,7 +1028,7 @@ jobs:
       - name: End to end, signed in
         if: steps.scope.outputs.flutter == 'true' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 20
-        run: apps/flutter/e2e/run.sh
+        run: apps/flutter/e2e/run.sh "${{ steps.build.outputs.bundle }}"
       - name: Smoke test
         if: steps.scope.outputs.flutter == 'true' && matrix.os != 'ubuntu-latest'
         run: |
