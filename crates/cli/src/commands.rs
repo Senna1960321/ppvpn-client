@@ -260,7 +260,7 @@ pub(crate) fn output_error(err: std::io::Error) -> CliError {
 /// build only, read from the absolute path in `PPVPN_PROFILE_FILE`.
 async fn load_profile(env: &Env, hooks: &Hooks, config: &BuildConfig) -> Result<Vec<u8>> {
     if config.profile == Profile::Dev {
-        if let Some(path) = env.var("PPVPN_PROFILE_FILE") {
+        if let Some(path) = env.checked_var("PPVPN_PROFILE_FILE")? {
             if !path.starts_with('/') {
                 return Err(CliError::argument(
                     "PPVPN_PROFILE_FILE must be an absolute path",

@@ -71,6 +71,41 @@ fn run(args: &[&str]) -> Outcome {
 }
 
 #[test]
+fn the_binary_only_requires_unicode_for_environment_values_it_uses() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Command;
+
+    let home = tempfile::tempdir().unwrap();
+    let binary = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ppvpn"));
+        command.env_clear().env("HOME", home.path()).arg("--json");
+        command
+    };
+    let invalid = OsStr::from_bytes(b"demo-\xff");
+    for (name, value) in [
+        (OsStr::new("LABEL"), invalid),
+        (invalid, OsStr::new("value")),
+    ] {
+        let out = binary().env(name, value).arg("version").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty());
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["cli_version"], buildinfo::version());
+    }
+
+    // A path that is actually needed must not silently select a fallback.
+    let out = binary().env("HOME", invalid).arg("mode").output().unwrap();
+    assert_eq!(out.status.code(), Some(8), "{out:?}");
+    assert!(out.stderr.is_empty());
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["code"], "ENVIRONMENT_INVALID");
+    assert!(json["message"].as_str().unwrap().contains("HOME"));
+    assert!(!json["message"].as_str().unwrap().contains("demo"));
+}
+
+#[test]
 fn version_text_and_json() {
     let out = run(&["version"]);
     assert_eq!(
