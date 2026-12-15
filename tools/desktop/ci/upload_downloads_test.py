@@ -137,6 +137,13 @@ class UploadDownloads(unittest.TestCase):
         self.assertIn(f"pointer  {POINTERS}/release-meta-macos-arm64.json", lines)
         self.assertEqual(self.calls("head-object"), [])
 
+    def test_plan_refuses_a_consistent_release_from_a_previous_build(self):
+        # All three installers agree on build 117. The current run expects 118.
+        result = self.run_script("--plan", BUILD="118")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("build is 0.6.0.117, not 0.6.0.118", result.stderr)
+        self.assertFalse((self.bucket / ".calls").exists())
+
     def test_upload_puts_the_release_objects_then_the_pointers(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)

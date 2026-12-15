@@ -102,6 +102,31 @@ test("APK signing requires stable approval and a pin; release publication tolera
   for (const job of ["android-apk", "release-files"]) assert.equal(enabled(job, values(), true), false, job);
 });
 
+test("stable releases and rehearsals check the website's download plan before publication", () => {
+  const job = jobs["release-files"];
+  const collect = job.steps.findIndex(step => step.name === "Collect");
+  const plan = job.steps.findIndex(step => step.run?.includes("upload-downloads.sh"));
+  const sums = job.steps.findIndex(step => step.name === "SHA256SUMS");
+  assert.ok(collect >= 0 && collect < plan && plan < sums, "check collected files before sealing the release");
+  const step = job.steps[plan];
+  assert.equal(step.run.trim(), "tools/desktop/ci/upload-downloads.sh --plan release");
+  assert.equal(step.if, undefined);
+  assert.equal(step["continue-on-error"], undefined);
+  const env = { ...job.env, ...step.env };
+  for (const key of ["VERSION", "BUILD", "CHANNEL"]) {
+    assert.ok(env[key], key);
+    assert.equal(env[key], jobs["downloads-deploy"].env[key]);
+    assert.equal(env[key], jobs["downloads-check"].env[key]);
+  }
+  for (const channel of ["stable", "dev", "site", ""]) {
+    for (const rehearsal of [false, true]) {
+      const context = values();
+      context.inputs = { channel, rehearsal };
+      assert.equal(enabled("release-files", context), channel === "stable");
+    }
+  }
+});
+
 function transitiveDependencies(job, seen = new Set()) {
   const raw = jobs[job].needs ?? [];
   const direct = Array.isArray(raw) ? raw : [raw];
