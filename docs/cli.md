@@ -68,6 +68,10 @@ control channel:
   channel is gone, it sends SIGTERM to the verified process;
 - if `start` launched a daemon and then failed to apply or start, it stops that daemon again.
 
+`start` and `restart` release the settings lock before printing the startup result. A slow reader can
+still block the command's output, but other commands can edit the settings. If that write fails in
+foreground mode, the CLI shuts the daemon down before returning the output error.
+
 Errors from core keep their code; `--json` also includes core's `field` when there is one. Core's runtime codes
 map to exits 2 (`NODE_NOT_FOUND`, `INGRESS_NOT_FOUND`, `PINS_INVALID`, `ROUTING_MODE_INVALID`), 5
 (`PROFILE_NOT_APPLIED`, `CORE_*`, `ENGINE_*`, `NO_DEFAULT_INTERFACE`), 6 (proxy or TUN features unavailable)
