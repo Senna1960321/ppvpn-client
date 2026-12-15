@@ -47,7 +47,7 @@ class AppState with WidgetsBindingObserver {
     : fixed = false,
       _useSystemVpn = useSystemVpn ?? mobile,
       snapshot = ValueNotifier(initial) {
-    _listenForTeamChanges();
+    _listenForAccountChanges();
     _refreshNodes(initial);
     if (Platform.isIOS) {
       WidgetsBinding.instance.addObserver(this);
@@ -79,7 +79,7 @@ class AppState with WidgetsBindingObserver {
       _useSystemVpn = useSystemVpn ?? mobile,
       snapshot = ValueNotifier(initial) {
     _stopped = true;
-    _listenForTeamChanges();
+    _listenForAccountChanges();
   }
 
   /// Made by [AppState.fixed]: sample data, no client.
@@ -129,7 +129,7 @@ class AppState with WidgetsBindingObserver {
     teams.value = const [];
   }
 
-  void _listenForTeamChanges() {
+  void _listenForAccountChanges() {
     var previous = snapshot.value;
     snapshot.addListener(() {
       final before = previous;
@@ -138,8 +138,14 @@ class AppState with WidgetsBindingObserver {
       // Initial account metadata and switching teams keep the same choices.
       if (before.auth != next.auth || (before.accountName != null && before.accountName != next.accountName)) {
         _clearTeams();
+        if (before.auth == rust.UiAuth.signedIn) _clearInbox();
       }
     });
+  }
+
+  void _clearInbox() {
+    if (pageRequests.value?.page == WindowPage.messages) pageRequests.value = null;
+    messages.reset();
   }
 
   /// The message center's list.
@@ -170,7 +176,9 @@ class AppState with WidgetsBindingObserver {
   /// False when the window need not show (the link opened).
   Future<bool> openPush(int pushId) async {
     if (fixed) return true;
+    final session = messages.session.value;
     await _restored();
+    if (session != messages.session.value) return true;
     rust.UiPush? push;
     try {
       push = rust.shownPush(pushId: pushId);
@@ -384,6 +392,7 @@ class AppState with WidgetsBindingObserver {
     // The event pump can coalesce logout and a same-name login. Discard the old
     // account's choices synchronously, before waiting for Rust or the network.
     _clearTeams();
+    _clearInbox();
     return _run(rust.signOut);
   }
 

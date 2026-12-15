@@ -25,11 +25,14 @@ class PhoneMessagesPage extends StatefulWidget {
 
 class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   MessagesState get messages => widget.app.messages;
+  late final int _session;
+
   @override
   void initState() {
     super.initState();
     if (!messages.view.value.loaded) unawaited(messages.reload());
     messages.openRequests.addListener(_requested);
+    _session = messages.session.value;
     WidgetsBinding.instance.addPostFrameCallback((_) => _requested());
   }
 
@@ -41,12 +44,13 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
 
   void _requested() => unawaited(_openRequested());
   Future<void> _openRequested() async {
+    if (!mounted || _session != messages.session.value) return;
     final request = messages.takeOpen();
     if (request == null) return;
     final index = request.messageId == null
         ? null
         : await messages.locate(request.messageId!);
-    if (!mounted) return;
+    if (!mounted || _session != messages.session.value) return;
     _open(
       index == null ? request.push : messages.view.value.items[index],
       readOnly: index == null,
@@ -54,6 +58,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   }
 
   void _open(rust.UiMessage message, {bool readOnly = false}) {
+    if (!mounted || _session != messages.session.value) return;
     if (!readOnly) unawaited(messages.setRead(message, true));
     unawaited(
       pushPhonePage<void>(
@@ -63,6 +68,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
           messages: messages,
           readOnly: readOnly,
         ),
+        session: messages.session,
       ),
     );
   }

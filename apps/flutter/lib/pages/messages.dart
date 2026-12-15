@@ -51,6 +51,8 @@ class _MessagesPageState extends State<MessagesPage> {
   Timer? _tick;
 
   MessagesState get messages => widget.app.messages;
+  late final int _session = messages.session.value;
+  bool get _current => mounted && _session == messages.session.value;
 
   @override
   void initState() {
@@ -72,12 +74,13 @@ class _MessagesPageState extends State<MessagesPage> {
   }
 
   void _nearEnd() {
-    if (_scroll.hasClients && _scroll.position.extentAfter <= Tokens.loadMoreDistance) {
+    if (_current && _scroll.hasClients && _scroll.position.extentAfter <= Tokens.loadMoreDistance) {
       unawaited(messages.loadMore());
     }
   }
 
   void _show(int index) {
+    if (!_current) return;
     final items = messages.view.value.items;
     if (index < 0 || index >= items.length) return;
     setState(() {
@@ -99,6 +102,7 @@ class _MessagesPageState extends State<MessagesPage> {
   /// A notification click's message: found in the list (loading pages as
   /// needed), else its push, read-only.
   Future<void> _openRequested() async {
+    if (!_current) return;
     final request = messages.takeOpen();
     if (request == null) return;
     final id = request.messageId;
@@ -106,7 +110,7 @@ class _MessagesPageState extends State<MessagesPage> {
     if (!mounted) return;
     if (index != null) {
       _show(index);
-    } else {
+    } else if (_current) {
       setState(() {
         _open = null;
         _push = request.push;
@@ -120,6 +124,8 @@ class _MessagesPageState extends State<MessagesPage> {
     builder: (context, snapshot, _) => ValueListenableBuilder(
       valueListenable: messages.view,
       builder: (context, view, _) {
+        // A previous page can still be fading out when a new login arrives.
+        if (!_current) return const SizedBox.shrink();
         // A short list does not scroll: load on until it does or ends.
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _nearEnd();
