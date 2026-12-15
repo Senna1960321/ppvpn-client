@@ -111,19 +111,7 @@ class _PhoneNodesState extends State<PhoneNodes> {
       valueListenable: app.nodes,
       builder: (context, nodes, _) {
         if (nodes.isEmpty) {
-          return snapshot.profile == rust.UiProfile.invalid
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(Tokens.phonePadding),
-                    child: ConfigWarning(previous: snapshot.profilePrevious),
-                  ),
-                )
-              : LoadingNodes(
-                  error: snapshot.profile == rust.UiProfile.loading
-                      ? snapshot.error
-                      : null,
-                  onRetry: app.refreshNodes,
-                );
+          return LoadingNodes(snapshot: snapshot, onRetry: app.refreshNodes);
         }
         final regions = <String>{
           for (final node in nodes)

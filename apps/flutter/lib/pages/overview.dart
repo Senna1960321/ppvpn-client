@@ -127,13 +127,14 @@ class OverviewPage extends StatelessWidget {
     builder: (context, snapshot, _) {
       final limited = LimitedAccess.of(snapshot);
       final loading = snapshot.profile == rust.UiProfile.loading;
+      final needsNodes = loading || LoadingNodes.needsRecovery(snapshot);
       return Swap(
-        id: limited != null || loading ? snapshot.profile : null,
+        id: limited != null || needsNodes ? snapshot.profile : null,
         expand: true,
         child:
             limited ??
-            (loading
-                ? LoadingNodes(error: snapshot.error, onRetry: app.refreshNodes)
+            (needsNodes
+                ? LoadingNodes(snapshot: snapshot, onRetry: app.refreshNodes)
                 : _page(snapshot)),
       );
     },
@@ -1535,10 +1536,22 @@ class LimitedAccess extends StatelessWidget {
 }
 
 class LoadingNodes extends StatefulWidget {
-  const LoadingNodes({super.key, this.error, this.onRetry});
+  const LoadingNodes({
+    super.key,
+    required this.snapshot,
+    required this.onRetry,
+  });
 
-  final rust.UiError? error;
-  final Future<void> Function()? onRetry;
+  final rust.UiSnapshot snapshot;
+  final Future<bool> Function() onRetry;
+
+  // A rejected first profile leaves nothing to connect with. Keep live
+  // connections, their error actions and any usable fallback on Overview.
+  static bool needsRecovery(rust.UiSnapshot snapshot) =>
+      _noFallback(snapshot) && snapshot.phase == rust.UiPhase.off;
+
+  static bool _noFallback(rust.UiSnapshot snapshot) =>
+      snapshot.profile == rust.UiProfile.invalid && !snapshot.profilePrevious;
 
   @override
   State<LoadingNodes> createState() => _LoadingNodesState();
@@ -1546,15 +1559,24 @@ class LoadingNodes extends StatefulWidget {
 
 class _LoadingNodesState extends State<LoadingNodes> {
   bool _retrying = false;
+  bool _failed = false;
 
   Future<void> _retry() async {
-    final action = widget.onRetry;
-    if (action == null || _retrying) return;
-    setState(() => _retrying = true);
+    if (_retrying) return;
+    setState(() {
+      _retrying = true;
+      _failed = false;
+    });
+    var ok = false;
     try {
-      await action();
+      ok = await widget.onRetry();
     } finally {
-      if (mounted) setState(() => _retrying = false);
+      if (mounted) {
+        setState(() {
+          _retrying = false;
+          _failed = !ok;
+        });
+      }
     }
   }
 
@@ -1581,8 +1603,12 @@ class _LoadingNodesState extends State<LoadingNodes> {
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
     final s = S.current;
-    final error = widget.error;
-    if (error == null) {
+    final snapshot = widget.snapshot;
+    final invalid = LoadingNodes._noFallback(snapshot);
+    final error = snapshot.profile == rust.UiProfile.loading
+        ? snapshot.error
+        : null;
+    if (!invalid && error == null) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1596,10 +1622,15 @@ class _LoadingNodesState extends State<LoadingNodes> {
         ),
       );
     }
-    final (title, description, network) = _copy(error);
-    final warn = error.code == 'NetworkUnreachable';
-    return Center(
-      child: Padding(
+    final (title, description, network) = invalid
+        ? (s('invalidT'), s('invalidD'), false)
+        : _copy(error!);
+    final warn = error?.code == 'NetworkUnreachable';
+    final label = invalid
+        ? s(_retrying ? 'refreshingNodes' : 'refreshNodes')
+        : s(_retrying ? 'retrying' : 'retry');
+    final page = Center(
+      child: SingleChildScrollView(
         padding: Tokens.pagePadding,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 360),
@@ -1622,6 +1653,16 @@ class _LoadingNodesState extends State<LoadingNodes> {
               ),
               const SizedBox(height: 6),
               Text(description, style: t.sub, textAlign: TextAlign.center),
+              if (invalid && _failed) ...[
+                const SizedBox(height: 8),
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    s('refreshFailed'),
+                    style: t.sub.copyWith(color: t.bad),
+                  ),
+                ),
+              ],
               const SizedBox(height: 16),
               Wrap(
                 alignment: WrapAlignment.center,
@@ -1632,11 +1673,9 @@ class _LoadingNodesState extends State<LoadingNodes> {
                   Button(
                     key: const ValueKey('loading-nodes-retry'),
                     kind: ButtonKind.primary,
-                    height: Tokens.controlHeight,
-                    label: _retrying ? s('retrying') : s('retry'),
-                    onPress: _retrying || widget.onRetry == null
-                        ? null
-                        : () => unawaited(_retry()),
+                    height: invalid ? 44 : Tokens.controlHeight,
+                    label: label,
+                    onPress: _retrying ? null : () => unawaited(_retry()),
                   ),
                   if (network) const DiagnosticsButton(),
                 ],
@@ -1646,6 +1685,7 @@ class _LoadingNodesState extends State<LoadingNodes> {
         ),
       ),
     );
+    return SafeArea(top: false, child: page);
   }
 }
 

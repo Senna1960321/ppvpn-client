@@ -44,6 +44,7 @@ class PhoneOverview extends StatelessWidget {
       final t = Tokens.of(context);
       final limited = LimitedAccess.of(snapshot);
       final loading = snapshot.profile == rust.UiProfile.loading;
+      final needsNodes = loading || LoadingNodes.needsRecovery(snapshot);
       // The top of the page in the status colour, fading into the
       // background (spec: 状态铺色).
       final tint = Color.alphaBlend(
@@ -63,15 +64,12 @@ class PhoneOverview extends StatelessWidget {
           ),
         ),
         child: Swap(
-          id: limited != null || loading ? snapshot.profile : null,
+          id: limited != null || needsNodes ? snapshot.profile : null,
           expand: true,
           child:
               limited ??
-              (loading
-                  ? LoadingNodes(
-                      error: snapshot.error,
-                      onRetry: app.refreshNodes,
-                    )
+              (needsNodes
+                  ? LoadingNodes(snapshot: snapshot, onRetry: app.refreshNodes)
                   : _page(context, snapshot)),
         ),
       );
