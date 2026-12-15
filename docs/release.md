@@ -148,6 +148,9 @@ max-age=31536000, immutable`，其余 `no-cache`；bucket 里已有、内容不�
 | `PPVPN_PKG_R2_ACCESS_KEY_ID` | secret | 环境 `desktop-release-stable` | 只对该 bucket 有读写权限的 R2 API token |
 | `PPVPN_PKG_R2_SECRET_ACCESS_KEY` | secret | 环境 `desktop-release-stable` | 同上 |
 
+`update_site.py build` 在写入文件前检查 `--site-base` 和 `--download-base`。两个地址都需要 HTTPS 和主机名，可带端口和路径前缀，
+不能含用户信息、空白、查询串或片段。纯桌面发行也执行这项检查。
+
 `DESKTOP_SITE_BASE`（仓库变量，`https://pkg.peakpassvpn.com`）保持不变。不再需要 GitHub Pages 和
 `github-pages` 环境。
 

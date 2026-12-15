@@ -271,6 +271,37 @@ class Build(unittest.TestCase):
             with self.subTest(tag=tag, channel=channel), self.assertRaises(site.Refused):
                 self.build(tag=tag, channel=channel)
 
+    def test_desktop_only_rejects_unusable_bases_before_writing(self):
+        release(self.assets.name, packages="signed")
+        for bad in (SITE + "?source=web", SITE + "#latest", SITE + "/?", SITE + "/#",
+                    "https:///prefix", "https://updates example.com", SITE + ":bad",
+                    SITE + ":65536", SITE + ":0", "https://[bad"):
+            for download, origin in ((bad, SITE), (DOWNLOAD, bad)):
+                with self.subTest(download=download, origin=origin), tempfile.TemporaryDirectory() as out:
+                    current = os.path.join(out, "desktop", "channels", "stable.json")
+                    os.makedirs(os.path.dirname(current))
+                    with open(current, "w", encoding="utf-8") as f:
+                        f.write("previous pointer")
+                    with self.assertRaises(site.Refused):
+                        site.build(self.assets.name, "v0.4.0", "stable", download, origin, out,
+                                   installers_on_site=True)
+                    with open(current, encoding="utf-8") as f:
+                        self.assertEqual(f.read(), "previous pointer")
+                    self.assertEqual(os.listdir(out), ["desktop"])
+
+    def test_desktop_base_with_port_and_path_prefix(self):
+        release(self.assets.name, packages="signed")
+        origin = SITE + ":8443/files"
+        site.build(self.assets.name, "v0.4.0", "stable", DOWNLOAD + "/", origin + "/",
+                   self.out.name, installers_on_site=True)
+        pointer = self.pointer()
+        self.assertEqual(pointer["sha256sums_url"], DOWNLOAD + "/v0.4.0/SHA256SUMS")
+        for entry in pointer["platforms"].values():
+            for key in ("url", "appcast_url", "install_url"):
+                if key in entry:
+                    self.assertTrue(entry[key].startswith(origin + "/desktop/"))
+                    self.assertIn(entry[key][len(origin) + 1:], self.written())
+
     def test_bases_must_be_https(self):
         release(self.assets.name)
         with self.assertRaises(site.Refused):

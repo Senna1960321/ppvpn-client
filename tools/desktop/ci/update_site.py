@@ -65,6 +65,7 @@ import re
 import shutil
 import sys
 from email.utils import format_datetime
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
 import android_release
@@ -333,9 +334,17 @@ def build(assets, tag, channel, download_base, site_base, out, current=None, all
           installers_on_site=False):
     """Writes the pointer and the feeds (and with installers_on_site the Sparkle
     installers); nothing is written unless all of it can be."""
+    # Paths are appended to the base. Even an empty query or fragment
+    # delimiter would make the appended path part of the wrong component.
     for name, url in (("download-base", download_base), ("site-base", site_base)):
-        if not url.startswith("https://"):
-            raise Refused(f"--{name} is not an https URL")
+        try:
+            base = urlsplit(url)
+            port = base.port  # urlsplit validates the port only on access.
+        except ValueError:
+            raise Refused(f"--{name} has an invalid host or port") from None
+        if (not url.startswith("https://") or not base.hostname or base.username is not None
+                or port == 0 or "?" in url or "#" in url or any(c.isspace() for c in url)):
+            raise Refused(f"--{name} must be an HTTPS base URL without a query or fragment")
     metas = load_release(assets)
     pointer = build_pointer(metas, tag, channel, download_base, site_base, installers_on_site)
     copies = {}
