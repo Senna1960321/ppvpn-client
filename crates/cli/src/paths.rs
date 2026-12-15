@@ -90,11 +90,19 @@ impl Paths {
         if socket.as_os_str().len() > max_socket_path(env.os) {
             // A hash of the runtime directory keeps the name stable and
             // distinct per directory; the parent is checked as private.
-            socket_dir = temp_dir(env).join(format!("{APP_DIR}-{}", unsafe { libc::getuid() }));
-            socket = socket_dir.join(format!(
+            let private = format!("{APP_DIR}-{}", unsafe { libc::getuid() });
+            let name = format!(
                 "{:016x}.sock",
                 fnv1a(runtime_dir.as_os_str().as_encoded_bytes())
-            ));
+            );
+            socket_dir = temp_dir(env).join(&private);
+            socket = socket_dir.join(&name);
+            // TMPDIR itself can be too long. Use the same private location
+            // as an unset TMPDIR, keeping the runtime-specific socket name.
+            if socket.as_os_str().len() > max_socket_path(env.os) {
+                socket_dir = Path::new("/tmp").join(private);
+                socket = socket_dir.join(name);
+            }
         }
         Paths {
             settings: config_dir.join("settings.json"),
@@ -319,6 +327,29 @@ mod tests {
         let meta = fs::symlink_metadata(&paths.socket_dir).unwrap();
         assert!(meta.is_dir());
         assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_long_tmpdir_cannot_overflow_the_short_socket_path() {
+        for os in [Os::Macos, Os::Linux] {
+            let home = format!("/{}", "h".repeat(120));
+            let resolve = |tmp: &str| {
+                Paths::resolve(&Env::with_vars(os, &[("HOME", &home), ("TMPDIR", tmp)])).unwrap()
+            };
+            let fallback = resolve("");
+            let sample = resolve("/t");
+            let spare = max_socket_path(os) - sample.socket.as_os_str().len();
+            let exact = format!("/t{}", "a".repeat(spare));
+            let fits = resolve(&exact);
+            assert!(fits.socket.starts_with(&exact));
+            assert_eq!(fits.socket.as_os_str().len(), max_socket_path(os));
+
+            let longer = format!("{exact}x");
+            assert_eq!(resolve(&longer), fallback);
+            // One more byte with the same character count.
+            assert_eq!(resolve(&exact.replacen('a', "é", 1)), fallback);
+            assert!(fallback.socket.as_os_str().len() <= max_socket_path(os));
+        }
     }
 
     #[test]
