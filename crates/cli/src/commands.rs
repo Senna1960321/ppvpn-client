@@ -16,7 +16,7 @@ use crate::error::{CliError, Exit, Result};
 use crate::output::Printer;
 use crate::paths::Paths;
 use crate::queries;
-use crate::settings::{RoutingMode, Settings};
+use crate::settings::{RoutingMode, Settings, SettingsLock};
 use crate::Hooks;
 
 fn build_config(env: &Env, hooks: &Hooks) -> Result<BuildConfig> {
@@ -419,7 +419,7 @@ fn start(
 fn print_started(
     status: Value,
     pid: Option<u32>,
-    lock: std::fs::File,
+    lock: SettingsLock,
     out: &mut Printer<'_>,
 ) -> Result<()> {
     // The settings are committed. A full output pipe must not block edits.
@@ -432,7 +432,7 @@ async fn start_foreground(
     (daemon, listener): (Daemon, tokio::net::UnixListener),
     paths: &Paths,
     request: ppvpn_core::ApplyRequest,
-    lock: std::fs::File,
+    lock: SettingsLock,
     out: &mut Printer<'_>,
 ) -> Result<()> {
     let serve = tokio::spawn(daemon.serve(listener));
