@@ -229,6 +229,9 @@ impl Command {
         let timeout = parse_duration(timeout)
             .filter(|t| *t >= Duration::from_millis(1) && *t <= Duration::from_secs(120))
             .ok_or_else(|| CliError::argument("probe timeout must be between 1ms and 2m"))?;
+        if let Some(id) = node_id {
+            non_empty(id, "probe node ID cannot be blank")?;
+        }
         match probe_type.as_str() {
             "entrance" => {
                 if *all == node_id.is_some() {
@@ -281,7 +284,7 @@ pub fn parse_duration(text: &str) -> Option<Duration> {
             "h" => value * 3600.0,
             _ => return None,
         };
-        total += Duration::try_from_secs_f64(seconds).ok()?;
+        total = total.checked_add(Duration::try_from_secs_f64(seconds).ok()?)?;
         rest = &rest[unit_end..];
     }
     Some(total)
@@ -297,6 +300,11 @@ mod tests {
         assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
         assert_eq!(parse_duration("1m30s"), Some(Duration::from_secs(90)));
         assert_eq!(parse_duration("1.5s"), Some(Duration::from_millis(1500)));
+        // Each component fits in Duration, but the sum exceeds u64::MAX seconds.
+        assert_eq!(
+            parse_duration("10000000000000000000s10000000000000000000s"),
+            None
+        );
         for bad in ["", "5", "5x", "s", "-1s"] {
             assert_eq!(parse_duration(bad), None, "{bad}");
         }
