@@ -191,6 +191,28 @@ fn json_help_preserves_the_requested_command_and_output_contract() {
 }
 
 #[test]
+fn ingress_commands_accept_global_options_after_the_parent() {
+    for command in ["pin", "auto"] {
+        let help = run(&["ingress", "--json", command, "-h"]);
+        assert_eq!(help.code, 0);
+        assert_eq!(help.json()["help"], run(&["ingress", command, "-h"]).stdout);
+        let missing = run(&["ingress", "--json", command]);
+        assert_eq!(missing.code, 2);
+        assert_eq!(missing.json()["code"], "INVALID_ARGUMENT");
+
+        // The end-of-options marker still allows a literal node ID.
+        let query = run(&["ingress", "--json", "--", command]);
+        assert_eq!(query.json()["code"], "CORE_NOT_RUNNING");
+    }
+    for args in [
+        &["ingress", "node", "pin", "other", "9001"][..],
+        &["ingress", "--json", "node", "auto", "other"],
+    ] {
+        assert_eq!(run(args).code, 2, "{args:?}");
+    }
+}
+
+#[test]
 fn arguments_are_checked_before_anything_else() {
     let cases: &[&[&str]] = &[
         &["use"],

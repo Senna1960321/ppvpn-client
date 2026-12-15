@@ -152,6 +152,10 @@ ppvpn [--json] [--no-color] <command>
 | `doctor [--network]` | privacy-safe diagnostics; `--network` also checks reaching the API host: the system resolver's and AliDNS's and DNSPod's DoH answers, and TCP and TLS to each address (#521) |
 | `version` / `completion <bash\|zsh\|fish>` | version; shell completion script |
 
+Global flags can appear before or after a command, including between a parent and its subcommand
+(e.g. `ppvpn ingress --json pin <node-id> <endpoint-key>`). Use `ppvpn ingress -- pin` or
+`ppvpn ingress -- auto` to query a node whose ID matches a subcommand.
+
 Argument values are checked before any file, keychain, network or core access. For example, `probe` needs
 either one node ID or `--all` for entrance probes and exactly one node ID for availability probes, a timeout
 between 1 ms and 2 minutes, and a concurrency between 1 and 32. Each ingress gets its own timeout;

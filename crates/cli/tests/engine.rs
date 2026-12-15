@@ -256,7 +256,7 @@ fn ingress_pins_follow_core_and_are_saved() {
     assert_eq!(pinned(&session), Value::Null);
 
     assert_eq!(
-        session.ok(&["ingress", "pin", TOKYO, "9002"]),
+        session.ok(&["ingress", "--no-color", "pin", TOKYO, "9002"]),
         json!({"ok": true, "node_id": TOKYO, "pinned_endpoint_key": "9002"})
     );
     assert_eq!(pinned(&session), "9002");
@@ -274,7 +274,7 @@ fn ingress_pins_follow_core_and_are_saved() {
     assert_eq!(std::fs::read(session.paths().settings).unwrap(), before);
 
     assert_eq!(
-        session.ok(&["ingress", "auto", TOKYO]),
+        session.ok(&["ingress", "--no-color", "auto", TOKYO]),
         json!({"ok": true, "node_id": TOKYO, "pinned_endpoint_key": null})
     );
     assert_eq!(pinned(&session), Value::Null);
