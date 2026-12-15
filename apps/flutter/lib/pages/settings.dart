@@ -12,6 +12,7 @@ import '../icons.dart';
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' show max;
 
 import 'package:flutter/widgets.dart';
 import 'package:forui/forui.dart';
@@ -480,28 +481,34 @@ class ConfirmContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    return Padding(
+    // This route can inherit a larger scale than the page underneath it.
+    final line = MediaQuery.textScalerOf(context).scale(t.control.fontSize!) * t.control.height!;
+    final height = max(Tokens.controlHeight, line.ceilToDouble() + 2);
+    return SingleChildScrollView(
       padding: Tokens.dialogPadding,
       child: Column(
         mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Semantics(header: true, child: Text(title, style: t.bodyStrong.copyWith(fontSize: 15))),
           const SizedBox(height: 6),
           Text(body, style: t.sub),
           const SizedBox(height: 20),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
+          OverflowBar(
+            alignment: MainAxisAlignment.end,
+            overflowAlignment: OverflowBarAlignment.end,
+            spacing: 8,
+            overflowSpacing: 8,
             children: [
               Button(
                 kind: ButtonKind.secondary,
+                height: height,
                 label: S.current('cancel'),
                 onPress: () => Navigator.of(context).pop(false),
               ),
-              const SizedBox(width: 8),
               Button(
                 kind: ButtonKind.primary,
-                height: Tokens.controlHeight,
+                height: height,
                 label: confirm,
                 onPress: () => Navigator.of(context).pop(true),
               ),
