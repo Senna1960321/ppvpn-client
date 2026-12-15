@@ -246,6 +246,19 @@ class UploadDownloads(unittest.TestCase):
                 for name, text in originals.items():
                     (self.release / name).write_text(text)
 
+    def test_invalid_release_time_stops_before_any_bucket_request(self):
+        path = self.release / "release-meta-macos-arm64.json"
+        metadata = json.loads(path.read_text())
+        del metadata["published_at"]
+        for value in (None, "", "yesterday", "2026-10-12", "2026-02-30T12:00:00Z"):
+            with self.subTest(value=value):
+                candidate = metadata if value is None else {**metadata, "published_at": value}
+                path.write_text(json.dumps(candidate))
+                result = self.run_script()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("published_at", result.stderr)
+                self.assertFalse((self.bucket / ".calls").exists())
+
     def add_packages(self, signed=False):
         """The first-install packages of a release from 0.6.2 on, in both macOS metas;
         signed: with their EdDSA signatures, as releases from #548 on."""

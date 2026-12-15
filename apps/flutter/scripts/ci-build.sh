@@ -159,9 +159,11 @@ case $os in
     sed -i.orig -e '/title=/s/APP_NAME/PPVPN/g' -e '/title=/s/ppvpn_flutter/PPVPN/g' "$xib"
     rm "$xib.orig"
     plist=macos/Runner/Info.plist
-    for key in CFBundleDisplayName LSApplicationCategoryType LSUIElement CFBundleLocalizations; do
+    for key in CFBundleDisplayName LSApplicationCategoryType LSUIElement CFBundleLocalizations FLTEnableImpeller; do
       /usr/libexec/PlistBuddy -c "Delete :$key" "$plist" 2>/dev/null || true
     done
+    # Disable Impeller on macOS (Flutter 3.47.7) and fall back to Skia to avoid
+    # Metal glyph-atlas missing glyphs and page-switch stutter.
     /usr/libexec/PlistBuddy \
       -c 'Add :CFBundleDisplayName string PPVPN' \
       -c 'Add :LSApplicationCategoryType string public.app-category.utilities' \
@@ -169,6 +171,7 @@ case $os in
       -c 'Add :CFBundleLocalizations array' \
       -c 'Add :CFBundleLocalizations:0 string zh-Hans' \
       -c 'Add :CFBundleLocalizations:1 string en' \
+      -c 'Add :FLTEnableImpeller bool false' \
       -c 'Set :CFBundleVersion $(FLUTTER_BUILD_NAME).$(FLUTTER_BUILD_NUMBER)' \
       "$plist"
     # The prototype writes the system proxy and its own files: no App Sandbox
@@ -626,7 +629,8 @@ case $os in
     test -x "$bundle/Contents/MacOS/PPVPN"
     # What the edits above should have given the bundle.
     for kv in CFBundleIdentifier=com.peakpassvpn.ppvpn.desktop LSMinimumSystemVersion=13.0 \
-        CFBundleShortVersionString="$version" CFBundleVersion="$version.$build"; do
+        CFBundleShortVersionString="$version" CFBundleVersion="$version.$build" \
+        FLTEnableImpeller=false; do
       got=$(/usr/libexec/PlistBuddy -c "Print :${kv%%=*}" "$bundle/Contents/Info.plist")
       [ "$got" = "${kv#*=}" ] || { echo "${kv%%=*} is '$got', not '${kv#*=}'" >&2; exit 1; }
     done

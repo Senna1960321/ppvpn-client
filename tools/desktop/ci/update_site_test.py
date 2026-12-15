@@ -216,6 +216,20 @@ class Build(unittest.TestCase):
                     site.build(assets, "v0.4.0", "stable", DOWNLOAD, SITE, out)
                 self.assertEqual(os.listdir(out), [])
 
+    def test_padded_build_copies_to_the_directory_named_in_the_feeds(self):
+        release(self.assets.name, build="0012", packages="signed")
+        written = site.build(self.assets.name, "v0.4.0", "stable", DOWNLOAD, SITE, self.out.name,
+                             installers_on_site=True)
+        pointer = self.pointer()
+        self.assertEqual(pointer["build"], 12)
+        for platform, entry in pointer["platforms"].items():
+            feed = os.path.join(self.out.name, "desktop", "stable", f"appcast-{platform}.xml")
+            self.assertEqual(ET.parse(feed).find("channel/item/enclosure").get("url"), entry["url"])
+            for key in ("url", "install_url") if platform in site.SILENT else ("url",):
+                relative = entry[key].removeprefix(SITE + "/")
+                self.assertIn(relative, written)
+                self.assertTrue(os.path.isfile(os.path.join(self.out.name, relative)))
+
     def test_installers_on_site_need_the_installers(self):
         release(self.assets.name)
         os.remove(os.path.join(self.assets.name, FILES["windows-x64"]))

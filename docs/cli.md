@@ -100,7 +100,8 @@ report core's `PROFILE_NOT_APPLIED`.
 - `use <node-id>` selects the node of new connections; open connections stay where they are. `ingress pin`
   takes effect at once and turns failover off for that node; `ingress auto` turns it back on. Core does not
   persist these choices: the CLI saves them to `settings.json` only after core accepted them, and passes them
-  with the next apply.
+  with the next apply. Concurrent mode, node and ingress changes are serialized with their settings writes,
+  including when a start or restart reapplies the profile.
 - `mode <rules|global>` applies the profile the daemon holds again with the new mode, then saves it; `--json`
   reports `"applied": true`. With nothing running, the mode is saved for the next start (`"applied": false`).
   When the held profile has expired, the CLI downloads a new one and applies that with the new mode. When
@@ -149,7 +150,8 @@ ppvpn [--json] [--no-color] <command>
 
 Argument values are checked before any file, keychain, network or core access. For example, `probe` needs
 either one node ID or `--all` for entrance probes and exactly one node ID for availability probes, a timeout
-between 1 ms and 2 minutes, and a concurrency between 1 and 32.
+between 1 ms and 2 minutes, and a concurrency between 1 and 32. Each ingress gets its own timeout;
+the CLI allows enough time for the selected ingresses to run in batches of that concurrency.
 
 ## Output
 
@@ -157,6 +159,8 @@ between 1 ms and 2 minutes, and a concurrency between 1 and 32.
 - With `--json`, stdout carries exactly one JSON value per invocation, for errors too:
   `{"ok": false, "code": "<CODE>", "message": "<text>", "retryable": <bool>}`. Progress and warnings go to
   stderr.
+- `--json` combined with `-h` or `--help` returns `{"ok": true, "help": "<text>"}` for the requested
+  command. The text is the same as the corresponding plain help, including line breaks.
 - `code` is stable and upper-case; `message` is for people and may change.
 - Byte counts in text output use decimal units, as the backend counts traffic: 1 KB = 1000 bytes, 1 MB = 10⁶,
   1 GB = 10⁹, 1 TB = 10¹² (`traffic` prints `400.0 GB (400000000000 bytes)`). JSON always has the exact byte count.
@@ -217,6 +221,8 @@ apply ([host integration](host-integration.md), section 4.1):
 ```
 
 Unknown fields are ignored and an unknown `routing_mode` falls back to `rules`.
+The settings file is limited to 64 KiB. If the formatted JSON would exceed that limit, the CLI tries compact
+JSON. If it still does not fit, the CLI reports `SETTINGS_UNAVAILABLE` (exit 8) and keeps the previous file.
 
 ## Build
 

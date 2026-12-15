@@ -866,6 +866,7 @@ jobs:
           $refused = $false
           try { apps\flutter\scripts\check-publisher.ps1 $signTool } catch { $refused = $true; Write-Host "refused: $_" }
           if (-not $refused) { throw "check-publisher.ps1 accepted a signer that is not ours" }
+          apps\flutter\scripts\test-sign-staged-pe.ps1 -SignedSampleExe $signTool
       - name: L3, build the failure tests
         if: steps.scope.outputs.code == 'true'
         run: cargo test -p ppvpn-core --lib --features fault-injection --locked --target x86_64-pc-windows-msvc --no-run

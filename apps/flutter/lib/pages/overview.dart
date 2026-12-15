@@ -25,6 +25,7 @@ import '../strings.dart';
 import '../theme.dart';
 import '../update_notices.dart';
 import '../widgets.dart';
+import 'diagnostics.dart';
 
 /// Busy phases: the switch shows its in-between state.
 bool isBusy(rust.UiPhase phase) => switch (phase) {
@@ -129,7 +130,11 @@ class OverviewPage extends StatelessWidget {
       return Swap(
         id: limited != null || loading ? snapshot.profile : null,
         expand: true,
-        child: limited ?? (loading ? const LoadingNodes() : _page(snapshot)),
+        child:
+            limited ??
+            (loading
+                ? LoadingNodes(error: snapshot.error, onRetry: app.refreshNodes)
+                : _page(snapshot)),
       );
     },
   );
@@ -1464,22 +1469,116 @@ class LimitedAccess extends StatelessWidget {
   }
 }
 
-class LoadingNodes extends StatelessWidget {
-  const LoadingNodes({super.key});
+class LoadingNodes extends StatefulWidget {
+  const LoadingNodes({super.key, this.error, this.onRetry});
+
+  final rust.UiError? error;
+  final Future<void> Function()? onRetry;
+
+  @override
+  State<LoadingNodes> createState() => _LoadingNodesState();
+}
+
+class _LoadingNodesState extends State<LoadingNodes> {
+  bool _retrying = false;
+
+  Future<void> _retry() async {
+    final action = widget.onRetry;
+    if (action == null || _retrying) return;
+    setState(() => _retrying = true);
+    try {
+      await action();
+    } finally {
+      if (mounted) setState(() => _retrying = false);
+    }
+  }
+
+  static (String title, String description, bool network) _copy(
+    rust.UiError error,
+  ) {
+    final s = S.current;
+    final forbidden =
+        error.code == 'RequestRejected' ||
+        (error.code == 'ProfileFetchFailed' &&
+            error.detail.contains('HTTP 403'));
+    if (forbidden) {
+      return (s('loadNodesErrT'), s('loadNodesForbiddenD'), false);
+    }
+    return switch (error.code) {
+      'NetworkUnreachable' => (s('errNetT'), s('errNetD'), true),
+      'ServerUnavailable' => (s('loadNodesErrT'), s('loadNodesServerD'), true),
+      'RateLimited' => (s('loadNodesErrT'), s('loadNodesRateLimitD'), false),
+      _ => (s('loadNodesErrT'), s('loadNodesErrD'), false),
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
+    final s = S.current;
+    final error = widget.error;
+    if (error == null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Spinner(color: t.accent, size: 24),
+            const SizedBox(height: 12),
+            Text(s('loadingT'), style: t.sectionTitle),
+            const SizedBox(height: 4),
+            Text(s('loadingD'), style: t.sub),
+          ],
+        ),
+      );
+    }
+    final (title, description, network) = _copy(error);
+    final warn = error.code == 'NetworkUnreachable';
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Spinner(color: t.accent, size: 24),
-          const SizedBox(height: 12),
-          Text(S.current('loadingT'), style: t.sectionTitle),
-          const SizedBox(height: 4),
-          Text(S.current('loadingD'), style: t.sub),
-        ],
+      child: Padding(
+        padding: Tokens.pagePadding,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                AppIcons.circleAlert,
+                size: 44,
+                color: warn ? t.warn : t.bad,
+              ),
+              const SizedBox(height: 12),
+              Semantics(
+                header: true,
+                child: Text(
+                  title,
+                  style: t.heroTitle,
+                  textAlign: TextAlign.center,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(description, style: t.sub, textAlign: TextAlign.center),
+              const SizedBox(height: 16),
+              Wrap(
+                alignment: WrapAlignment.center,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  Button(
+                    key: const ValueKey('loading-nodes-retry'),
+                    kind: ButtonKind.primary,
+                    height: Tokens.controlHeight,
+                    label: _retrying ? s('retrying') : s('retry'),
+                    onPress: _retrying || widget.onRetry == null
+                        ? null
+                        : () => unawaited(_retry()),
+                  ),
+                  if (network) const DiagnosticsButton(),
+                ],
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

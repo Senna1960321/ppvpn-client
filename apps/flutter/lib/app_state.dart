@@ -370,11 +370,13 @@ class AppState with WidgetsBindingObserver {
     return null;
   }
 
-  Future<void> _run(Future<void> Function() action) async {
+  Future<bool> _run(Future<void> Function() action) async {
     try {
       await action();
+      return true;
     } catch (error) {
       actionError.value = '$error';
+      return false;
     }
   }
 
@@ -416,7 +418,7 @@ class AppState with WidgetsBindingObserver {
 
   /// Installs the privileged service without connecting (the admin prompt).
   Future<void> installService() => _run(rust.serviceInstall);
-  Future<void> refreshNodes() => _run(rust.refreshNodes);
+  Future<bool> refreshNodes() => _run(rust.refreshNodes);
   Future<void> selectNode(String id) => _run(() => rust.selectNode(nodeId: id));
   Future<void> refreshTeams() async {
     if (fixed || _stopped || snapshot.value.auth != rust.UiAuth.signedIn)
