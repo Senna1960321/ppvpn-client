@@ -326,6 +326,7 @@ class _Table extends StatelessWidget {
                 final isCurrent = node.id == current;
                 final isSelected = node.id == selected;
                 return Pressable(
+                  key: ValueKey(node.id),
                   radius: 0,
                   selected: isSelected,
                   label: nodeTitle(node),
