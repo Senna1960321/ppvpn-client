@@ -12,7 +12,7 @@ import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart'
-    show defaultTargetPlatform, TargetPlatform;
+    show defaultTargetPlatform, TargetPlatform, ValueListenable;
 import 'package:flutter/cupertino.dart' show CupertinoPageRoute;
 import 'package:flutter/widgets.dart';
 import 'package:forui/forui.dart';
@@ -105,9 +105,12 @@ class _PhoneShellState extends State<PhoneShell> {
         );
       }
       final s = S.current;
+      final session = app.messages.session.value;
       final bell = PhoneBell(
         unread: snapshot.unread,
-        onPress: () => openMessages(context, app),
+        onPress: () {
+          if (session == app.messages.session.value) openMessages(context, app);
+        },
       );
       final page = switch (_tab) {
         _Tab.overview => PhoneOverview(
@@ -668,19 +671,32 @@ class _PhonePageRoute<T> extends CupertinoPageRoute<T> {
 /// goes back with a swipe from the screen's left edge (#535). Elsewhere it
 /// slides in from the end over [Tokens.motionPage]. Routes sit beside the
 /// app's home, so the page gets forui's theme and the body text style here.
-Future<T?> pushPhonePage<T>(BuildContext context, Widget page) {
+Future<T?> pushPhonePage<T>(
+  BuildContext context,
+  Widget page, {
+  ValueListenable<int>? session,
+}) {
+  final openedIn = session?.value;
   Widget themed(BuildContext context) {
     final t = Tokens.of(context);
-    return FTheme(
+    final content = FTheme(
       data: t.forui,
       child: DefaultTextStyle(style: t.body, child: page),
     );
+    if (session == null) return content;
+    // A popped route can still paint while animating out.
+    return ValueListenableBuilder(
+      valueListenable: session,
+      child: content,
+      builder: (_, current, child) => current == openedIn ? child! : const SizedBox.shrink(),
+    );
   }
 
-  if (defaultTargetPlatform == TargetPlatform.iOS)
-    return Navigator.of(context).push<T>(_PhonePageRoute<T>(builder: themed));
-  return Navigator.of(context).push<T>(
-    PageRouteBuilder<T>(
+  final Route<T> route;
+  if (defaultTargetPlatform == TargetPlatform.iOS) {
+    route = _PhonePageRoute<T>(builder: themed);
+  } else {
+    route = PageRouteBuilder<T>(
       transitionDuration: Tokens.motion(context, Tokens.motionPage),
       reverseTransitionDuration: Tokens.motion(context, Tokens.motionFast),
       pageBuilder: (context, _, _) => themed(context),
@@ -693,8 +709,29 @@ Future<T?> pushPhonePage<T>(BuildContext context, Widget page) {
         ),
         child: child,
       ),
-    ),
-  );
+    );
+  }
+  final navigator = Navigator.of(context);
+  final result = navigator.push<T>(route);
+  if (session == null) return result;
+
+  // The list and detail live above PhoneShell. Let Cupertino finish any
+  // interactive pop first: disposing its controller during a cancelled
+  // swipe would leave the navigator waiting for the gesture to end.
+  final gesture = navigator.userGestureInProgressNotifier;
+  void dismiss() {
+    if (session.value == openedIn || gesture.value) return;
+    scheduleMicrotask(() {
+      if (route.isActive && !gesture.value) navigator.removeRoute(route);
+    });
+  }
+
+  session.addListener(dismiss);
+  gesture.addListener(dismiss);
+  return result.whenComplete(() {
+    session.removeListener(dismiss);
+    gesture.removeListener(dismiss);
+  });
 }
 
 /// Pushes the choices of a row: one 50 row each, the current one checked;
@@ -866,5 +903,6 @@ void openMessages(BuildContext context, AppState app) => unawaited(
       back: true,
       child: PhoneMessagesPage(app: app),
     ),
+    session: app.messages.session,
   ),
 );

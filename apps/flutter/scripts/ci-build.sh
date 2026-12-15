@@ -325,7 +325,7 @@ if [ "${PPVPN_SKIP_ANALYZE:-}" != 1 ]; then
   if [ "$os" = checks ]; then
     flutter test checks/vpn_connection_test.dart --no-pub
     flutter test checks/team_cache_test.dart --no-pub
-    flutter test checks/probe_batch_test.dart --no-pub
+    flutter test checks/probe_batch_test.dart checks/inbox_session_test.dart --no-pub
     flutter test checks/phone_region_test.dart --no-pub
     flutter test checks/messages_read_test.dart --no-pub
     # Loopback update-feed checks need neither native bindings nor a GUI.

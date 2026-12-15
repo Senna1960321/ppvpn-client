@@ -158,7 +158,10 @@ class _ShellState extends State<Shell> {
                       _Page.overview => OverviewPage(app: widget.app),
                       _Page.nodes => NodesPage(app: widget.app),
                       _Page.logs => const LogsPage(),
-                      _Page.messages => MessagesPage(app: widget.app),
+                      _Page.messages => MessagesPage(
+                        key: ValueKey(widget.app.messages.session.value),
+                        app: widget.app,
+                      ),
                       _Page.settings => SettingsPage(app: widget.app),
                     },
                   ),

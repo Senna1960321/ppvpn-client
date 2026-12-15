@@ -89,6 +89,23 @@ class MessagesState {
 
   int _pages = 0;
 
+  // A reload replaces pages within a session. Ending the session must
+  // also retire pushed routes, read callbacks and notification lookups.
+  final _session = ValueNotifier(0);
+  ValueListenable<int> get session => _session;
+
+  void reset() {
+    _generation++;
+    _pages = 0;
+    _failedMore = false;
+    _reloading = null;
+    _loadingMore = null;
+    _openRequest = null;
+    _readChanges = Expando<_ReadChanges>();
+    _session.value++;
+    view.value = const MessagesView();
+  }
+
   /// Bumped by [reload]: answers to an older load are dropped.
   int _generation = 0;
 
@@ -128,9 +145,11 @@ class MessagesState {
   /// Null when it is not there or a load fails.
   Future<int?> locate(int id) async {
     if (fixed) return null;
+    final account = session.value;
     final reloading = _reloading;
     await (view.value.loading && reloading != null ? reloading : reload());
     for (var pages = 1; ; pages++) {
+      if (account != session.value) return null;
       final current = view.value;
       final index = current.items.indexWhere((message) => message.id == id);
       if (index >= 0) return index;
@@ -231,6 +250,7 @@ class MessagesState {
 
   Future<void> setRead(rust.UiMessage message, bool read) async {
     if (message.read == read) return;
+    final account = session.value;
     final operation = _beginRead(read, id: message.id);
     try {
       if (!fixed) {
@@ -240,19 +260,22 @@ class MessagesState {
           await rust.markNotificationUnread(id: message.id);
         }
       }
-      _finishRead(operation, succeeded: true);
+      if (account == session.value) _finishRead(operation, succeeded: true);
     } catch (error) {
+      if (account != session.value) return;
       _finishRead(operation, succeeded: false);
       onError('$error');
     }
   }
 
   Future<void> markAllRead() async {
+    final account = session.value;
     final operation = _beginRead(true);
     try {
       if (!fixed) await rust.markAllNotificationsRead();
-      _finishRead(operation, succeeded: true);
+      if (account == session.value) _finishRead(operation, succeeded: true);
     } catch (error) {
+      if (account != session.value) return;
       _finishRead(operation, succeeded: false);
       onError('$error');
     }
