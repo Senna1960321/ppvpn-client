@@ -219,6 +219,8 @@ Go 内核的构建、移动端产物和 Go 时代的发布流程见 tag `v0.5.21
 - 发行提交的 PR 上 `ci.yml` 全部通过，没有只改文档而跳过的步骤。
 - 源码归档包含 `LICENSE`、`THIRD_PARTY_NOTICES.md` 和对应版本的依赖清单。
 - 发行构建不含测试专用 feature（`tools/release-features-check.sh`）。
+- `release-files` 收集时检查当前版本的 Linux x86_64、Linux aarch64 和 macOS universal CLI 归档。
+  每个平台的程序包和符号包都要存在且非空，不能混入其他版本的 CLI 归档。
 - Profile golden 变化已人工审阅，文档示例与公开 API（`docs/host-integration.md`）同步。
 - 上层产品完成平台签名、公证/发布签名、权限声明和升级演练。
 - 发布环境不包含 Profile、会话密钥、本地代理状态或开发日志。

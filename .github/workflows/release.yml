@@ -1068,6 +1068,16 @@ jobs:
             [ ! -e "release/$name" ] || { echo "two artifacts carry $name" >&2; exit 1; }
             mv "$file" "release/$name"
           done
+          # A pattern download can return only some CLI artifacts. Both
+          # archives for each target must be in this tag's release.
+          for platform in linux-x86_64 linux-aarch64 macos-universal; do
+            for suffix in .tar.gz .symbols.tar.gz; do
+              file="release/ppvpn-cli-${TAG#v}-$platform$suffix"
+              [ -s "$file" ] || { echo "$file is missing or empty" >&2; exit 1; }
+            done
+          done
+          set -- release/ppvpn-cli-*.tar.gz
+          [ "$#" -eq 6 ] || { echo "unexpected CLI archive in release" >&2; exit 1; }
           ls -l release
       # A GitHub Release is immutable. Check the website's installer
       # requirements against this run before publishing the tag.
