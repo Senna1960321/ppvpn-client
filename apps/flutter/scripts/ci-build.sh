@@ -481,6 +481,9 @@ PY
   ruby -e 'require "xcodeproj"' 2>/dev/null || gem install --user-install --no-document xcodeproj -v 1.27.0
   ruby scripts/ios-tunnel-target.rb ios/Runner.xcodeproj "$version" "$build"
 elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
+  # Match the Runner project and build-apple.sh. A different minimum
+  # when building the bridge invalidates the Swift client's native deps.
+  export MACOSX_DEPLOYMENT_TARGET=13.0
   # Flutter's release app is universal; package-app.sh thins each DMG's copy.
   slices=()
   for arch in $MACOS_ARCHS; do
