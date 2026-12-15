@@ -248,6 +248,21 @@ class MessagesState {
     return reload();
   }
 
+  /// A linked system notification opens outside the app. Its inbox ID
+  /// can be outside the loaded pages or differ from the push payload ID.
+  /// Keep the usual rollback ordering but let the caller log failures quietly.
+  Future<void> markLinkedPushRead(int id) async {
+    if (fixed) return;
+    final operation = _beginRead(true, id: id);
+    var succeeded = false;
+    try {
+      await rust.markNotificationRead(id: id);
+      succeeded = true;
+    } finally {
+      _finishRead(operation, succeeded: succeeded);
+    }
+  }
+
   Future<void> setRead(rust.UiMessage message, bool read) async {
     if (message.read == read) return;
     final account = session.value;
