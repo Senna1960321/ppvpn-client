@@ -394,33 +394,17 @@ fn start(
             stop_daemon(&paths).await?;
         }
         if foreground {
-            let (daemon, listener) = Daemon::bind(&paths, env.os).await?;
-            let pid = std::process::id();
-            let serve = tokio::spawn(daemon.serve(listener));
-            let client = Client::new(&paths)?;
-            match apply_and_start(&client, request, &paths, out).await {
-                Ok(status) => {
-                    let (value, human) = status_output(status, Some(pid));
-                    out.success(&value, &human).map_err(output_error)?;
-                }
-                Err(err) => {
-                    let _ = client.call(Call::Shutdown).await;
-                    let _ = serve.await;
-                    return Err(err);
-                }
-            }
-            drop(lock); // Foreground serving may last until the user stops the daemon.
-            return serve
-                .await
-                .map_err(|e| CliError::new(Exit::Other, "INTERNAL_ERROR", e.to_string()))?;
+            let bound = Daemon::bind(&paths, env.os).await?;
+            return start_foreground(bound, &paths, request, lock, out).await;
         }
         let (client, launched) = client::connect_or_launch(&paths).await?;
         match apply_and_start(&client, request, &paths, out).await {
-            Ok(status) => {
-                let (value, human) =
-                    status_output(status, client::running_daemon(&paths).map(|r| r.pid));
-                out.success(&value, &human).map_err(output_error)
-            }
+            Ok(status) => print_started(
+                status,
+                client::running_daemon(&paths).map(|r| r.pid),
+                lock,
+                out,
+            ),
             Err(err) => {
                 // Do not leave a daemon behind that this call started.
                 if launched {
@@ -430,6 +414,43 @@ fn start(
             }
         }
     })
+}
+
+fn print_started(
+    status: Value,
+    pid: Option<u32>,
+    lock: std::fs::File,
+    out: &mut Printer<'_>,
+) -> Result<()> {
+    // The settings are committed. A full output pipe must not block edits.
+    drop(lock);
+    let (value, human) = status_output(status, pid);
+    out.success(&value, &human).map_err(output_error)
+}
+
+async fn start_foreground(
+    (daemon, listener): (Daemon, tokio::net::UnixListener),
+    paths: &Paths,
+    request: ppvpn_core::ApplyRequest,
+    lock: std::fs::File,
+    out: &mut Printer<'_>,
+) -> Result<()> {
+    let serve = tokio::spawn(daemon.serve(listener));
+    let client = Client::new(paths)?;
+    let result = match apply_and_start(&client, request, paths, out).await {
+        Ok(status) => print_started(status, Some(std::process::id()), lock, out),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = result {
+        // A failed result write also ends this foreground process. Let the
+        // daemon shut down and clean up before returning the original error.
+        let _ = client.call(Call::Shutdown).await;
+        let _ = serve.await;
+        return Err(err);
+    }
+    serve
+        .await
+        .map_err(|e| CliError::new(Exit::Other, "INTERNAL_ERROR", e.to_string()))?
 }
 
 /// Stops the recorded daemon; returns whether one was running.
@@ -704,6 +725,70 @@ fn logout(env: &Env, hooks: &Hooks, out: &mut Printer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_foreground_output_releases_settings_and_cleans_up_the_daemon() {
+        struct ClosedPipe {
+            lock: std::fs::File,
+            unlocked: bool,
+        }
+        impl std::io::Write for ClosedPipe {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.unlocked = self.lock.try_lock().is_ok();
+                if self.unlocked {
+                    self.lock.unlock()?;
+                }
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let env = Env::with_vars(Os::current(), &[("HOME", home.path().to_str().unwrap())]);
+        let paths = Paths::resolve(&env).unwrap();
+        paths.ensure().unwrap();
+        let lock = Settings::lock(&paths.config_dir).unwrap();
+        let mut pipe = ClosedPipe {
+            lock: std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(paths.config_dir.join("settings.lock"))
+                .unwrap(),
+            unlocked: false,
+        };
+        let engine = ppvpn_core::internal::engine_on_fake_runtime(
+            ppvpn_core::EngineConfig::new(
+                ppvpn_core::Role::Standard,
+                ppvpn_core::Platform::Linux,
+                &paths.state_dir,
+            )
+            .with_local_proxy(ppvpn_core::LocalProxyConfig::new().with_preferred_port(0)),
+        );
+        let bound = Daemon::bind_engine(&paths, engine).unwrap();
+        let request = ppvpn_core::ApplyRequest::new(
+            include_bytes!("../../../testdata/profiles/multi-ingress.json").to_vec(),
+        );
+        let mut out = Printer {
+            json: true,
+            stdout: &mut pipe,
+            stderr: &mut Vec::new(),
+        };
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            start_foreground(bound, &paths, request, lock, &mut out),
+        )
+        .await
+        .expect("foreground daemon did not exit after the output error")
+        .unwrap_err();
+        assert_eq!(error.code, "OUTPUT_FAILED");
+        assert_eq!(error.exit_code(), 1);
+        assert!(!paths.process_record.exists());
+        assert!(!paths.socket.exists());
+        assert!(pipe.unlocked, "settings lock still held during stdout");
+    }
 
     #[test]
     fn status_text_shows_the_local_proxy_and_a_credential_reset() {
