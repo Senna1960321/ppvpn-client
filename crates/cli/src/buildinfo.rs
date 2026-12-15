@@ -61,7 +61,7 @@ pub fn resolve_with(
     let raw = match (profile, default_base) {
         (Profile::Prod, Some(base)) => base,
         _ => env
-            .var("PPVPN_API_BASE")
+            .checked_var("PPVPN_API_BASE")?
             .or(default_base)
             .ok_or_else(|| invalid("a dev build needs PPVPN_API_BASE"))?,
     };

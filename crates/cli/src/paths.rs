@@ -49,16 +49,16 @@ pub struct Paths {
 impl Paths {
     pub fn resolve(env: &Env) -> Result<Paths> {
         let home = env
-            .var("HOME")
+            .checked_var("HOME")?
             .filter(|h| h.starts_with('/'))
             .map(PathBuf::from)
             .ok_or_else(|| {
                 CliError::environment("HOME_UNAVAILABLE", "HOME is not set to an absolute path")
             })?;
-        let xdg = |name: &str, fallback: &[&str]| -> PathBuf {
-            match env.var(name).filter(|v| v.starts_with('/')) {
-                Some(dir) => PathBuf::from(dir),
-                None => fallback.iter().fold(home.clone(), |p, c| p.join(c)),
+        let xdg = |name: &str, fallback: &[&str]| -> Result<PathBuf> {
+            match env.checked_var(name)?.filter(|v| v.starts_with('/')) {
+                Some(dir) => Ok(PathBuf::from(dir)),
+                None => Ok(fallback.iter().fold(home.clone(), |p, c| p.join(c))),
             }
         };
         let (config_dir, base) = match env.os {
@@ -67,8 +67,8 @@ impl Paths {
                 (dir.clone(), dir)
             }
             Os::Linux => (
-                xdg("XDG_CONFIG_HOME", &[".config"]).join(APP_DIR),
-                xdg("XDG_STATE_HOME", &[".local", "state"]).join(APP_DIR),
+                xdg("XDG_CONFIG_HOME", &[".config"])?.join(APP_DIR),
+                xdg("XDG_STATE_HOME", &[".local", "state"])?.join(APP_DIR),
             ),
         };
         Ok(Paths::from_dirs(
@@ -147,8 +147,8 @@ fn max_socket_path(os: Os) -> usize {
 }
 
 fn temp_dir(env: &Env) -> PathBuf {
-    env.var("TMPDIR")
-        .filter(|d| d.starts_with('/'))
+    env.var_os("TMPDIR")
+        .filter(|d| Path::new(d).is_absolute())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
