@@ -318,7 +318,7 @@ grep -q '^mod frb_generated;' rust/src/lib.rs || echo 'mod frb_generated;' >> ru
 # others set PPVPN_SKIP_ANALYZE=1 (#459).
 if [ "${PPVPN_SKIP_ANALYZE:-}" != 1 ]; then
   if [ "$os" = checks ]; then
-    flutter test checks/vpn_connection_test.dart --no-pub
+    flutter test checks/ios_engine_lifecycle_test.dart checks/vpn_connection_test.dart --no-pub
     flutter test checks/team_cache_test.dart --no-pub
     flutter test checks/probe_batch_test.dart --no-pub
     flutter test checks/phone_region_test.dart --no-pub

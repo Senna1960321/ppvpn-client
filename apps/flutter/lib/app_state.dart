@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 
 import 'links.dart';
 import 'haptics.dart';
+import 'ios_engine_lifecycle.dart';
 import 'messages_state.dart';
 import 'mobile.dart';
 import 'src/rust/api.dart' as rust;
@@ -42,7 +43,7 @@ class LatencyFailed extends Latency {
 /// The window's pages the tray opens.
 enum WindowPage { messages, settings }
 
-class AppState with WidgetsBindingObserver {
+class AppState {
   AppState(rust.UiSnapshot initial, {bool? useSystemVpn})
     : fixed = false,
       _useSystemVpn = useSystemVpn ?? mobile,
@@ -50,8 +51,7 @@ class AppState with WidgetsBindingObserver {
     _listenForTeamChanges();
     _refreshNodes(initial);
     if (Platform.isIOS) {
-      WidgetsBinding.instance.addObserver(this);
-      _observingLifecycle = true;
+      _iosLifecycle = IosEngineLifecycle(rust.setAppForeground);
       _network = const EventChannel('com.peakpassvpn.ppvpn/network-state')
           .receiveBroadcastStream()
           .listen(
@@ -213,37 +213,9 @@ class AppState with WidgetsBindingObserver {
     }
   }
 
-  bool _observingLifecycle = false;
+  IosEngineLifecycle? _iosLifecycle;
   StreamSubscription<dynamic>? _network;
   Future<void> _networkUpdates = Future.value();
-  Future<void> _lifecycle = Future.value();
-  static const _native = MethodChannel('com.peakpassvpn.ppvpn/app');
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (fixed || !Platform.isIOS) return;
-    if (state != AppLifecycleState.paused && state != AppLifecycleState.resumed)
-      return;
-    final active = state == AppLifecycleState.resumed;
-    // Begin the system background assertion immediately, before queuing Rust
-    // work; release it only once the engine has dropped its file locks.
-    final task = active
-        ? Future<int?>.value()
-        : _native.invokeMethod<int>('beginBackgroundTask');
-    _lifecycle = _lifecycle
-        .then((_) async {
-          final id = await task;
-          try {
-            await rust.setAppForeground(active: active);
-          } finally {
-            if (id != null)
-              await _native.invokeMethod<void>('endBackgroundTask', id);
-          }
-        })
-        .catchError((Object error) {
-          debugPrint('app lifecycle: $error');
-        });
-  }
 
   /// Set once [stop] runs: the event loop ends.
   bool _stopped = false;
@@ -475,10 +447,7 @@ class AppState with WidgetsBindingObserver {
     _stopped = true;
     _proxyGeneration = null;
     proxies.value = const {};
-    if (_observingLifecycle) {
-      _observingLifecycle = false;
-      WidgetsBinding.instance.removeObserver(this);
-    }
+    _iosLifecycle?.dispose();
     unawaited(_network?.cancel());
     rust.shutdown();
   }

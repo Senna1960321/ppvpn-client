@@ -32,6 +32,7 @@
 - **Android 的 TunnelService（`apps/flutter/runner/android`）：** 按 `settings` 用 `VpnService.Builder` 建 TUN，把非 VPN 的最佳网络作为 NetworkState 推给宿主（启动前先推第一份，和 iOS 一样），先创建 `filesDir/data` 再在 TUN 的 fd 上启动宿主，socket 是 `filesDir/data/tunnel.sock`（与 Flutter `ClientConfig.data_dir/tunnel.sock` 对齐），状态目录是 `filesDir/tunnel-state`。宿主开始服务后报告 on。`apps/flutter/scripts/ci-build.sh` 把两个 ABI 的 `libppvpn_tunnel.so` 放进 APK。
 - **iOS 的 PacketTunnelProvider：** 与 Flutter 客户端约定使用 App Group 的 `data/tunnel.sock`（`ClientConfig.data_dir/tunnel.sock`）；扩展先创建 `data` 目录，状态目录仍为 App Group 的 `tunnel-state`。
 - **iOS 界面内测速引擎：** App 自己的 `NWPathMonitor` 也推送初始网络与后续变化；与扩展共用 `Shared/NetworkState.swift`，避免将 utun 当作物理网络。标准引擎保留最近网络并在重建时恢复，iOS 探测与出站 socket 在连接前绑定物理接口，避免被自己的 VPN 捕获。
+- iOS 界面进程收到 `paused` 事件，或启动时注册监听器发现应用已处于 `paused` 状态，都会立即申请后台任务。Rust 停止界面进程的标准引擎并释放文件锁后，应用结束后台任务。即使系统未授予后台时间，也会尝试停止引擎。返回前台时再恢复，独立运行的 PacketTunnel 扩展不受影响。
 - **CI：** iOS、Android 的构建和 Linux 上的测试；Android 模拟器上的冒烟测试明确选择 `apk` flavor，会拉起系统 VPN，经 `tunnel.sock` 调用宿主，再断开。另有真实更新插件的 Robolectric 测试、APK 签名工具测试和 Flutter 更新页面测试，范围见[测试分层](testing.md#android-分发与更新测试)。
 - **商店发布（`release.yml`）：** 合入 main 时，`ios` 和 `android` 两个任务都只构建，不上传，用来提前发现构建问题。stable 渠道（正式发布和演练都算）在批准后才使用发布密钥并上传：iOS 传到 TestFlight，Android 的 `play` flavor App Bundle 用 Play 上传密钥签名后传到 Google Play 的内部测试轨道（`tools/desktop/ci/play_upload.py`）。versionCode 用发布的构建号。
   - Android 用 `desktop-release-stable` 里的这几个 secret：
