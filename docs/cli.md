@@ -160,7 +160,8 @@ the CLI allows enough time for the selected ingresses to run in batches of that 
   `{"ok": false, "code": "<CODE>", "message": "<text>", "retryable": <bool>}`. Progress and warnings go to
   stderr.
 - `--json` combined with `-h` or `--help` returns `{"ok": true, "help": "<text>"}` for the requested
-  command. The text is the same as the corresponding plain help, including line breaks.
+  command. The text is the same as the corresponding plain help, including line breaks. If stdout
+  fails while writing help, the exit code is 1. A failed JSON write is not followed by a second document.
 - `code` is stable and upper-case; `message` is for people and may change.
 - Byte counts in text output use decimal units, as the backend counts traffic: 1 KB = 1000 bytes, 1 MB = 10⁶,
   1 GB = 10⁹, 1 TB = 10¹² (`traffic` prints `400.0 GB (400000000000 bytes)`). JSON always has the exact byte count.

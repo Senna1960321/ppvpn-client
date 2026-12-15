@@ -216,10 +216,11 @@ fn completion_scripts_for_each_shell() {
 }
 
 #[test]
-fn completion_reports_a_closed_output_stream() {
-    struct ClosedPipe;
+fn help_and_completion_report_a_closed_output_stream() {
+    struct ClosedPipe(usize);
     impl std::io::Write for ClosedPipe {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0 += 1;
             Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "output closed",
@@ -231,12 +232,27 @@ fn completion_reports_a_closed_output_stream() {
         }
     }
 
-    for shell in ["bash", "zsh", "fish"] {
-        let args = ["ppvpn", "completion", shell].map(std::ffi::OsString::from);
+    for args in [
+        &["ppvpn", "completion", "bash"][..],
+        &["ppvpn", "completion", "zsh"],
+        &["ppvpn", "completion", "fish"],
+        &["ppvpn", "--help"],
+        &["ppvpn", "team", "use", "-h"],
+        &["ppvpn", "--json", "-h"],
+        &["ppvpn", "team", "use", "--help", "--json"],
+    ] {
+        let argv: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let mut pipe = ClosedPipe(0);
         let mut stderr = Vec::new();
-        let code = ppvpn_cli::run(&args, &Home::new().env(), &mut ClosedPipe, &mut stderr);
-        assert_eq!(code, 1, "{shell}");
-        assert_eq!(stderr, b"Error: output closed\n", "{shell}");
+        let code = ppvpn_cli::run(&argv, &Home::new().env(), &mut pipe, &mut stderr);
+        assert_eq!(code, 1, "{args:?}");
+        // Do not try to append a JSON error to a failed JSON write.
+        assert_eq!(pipe.0, 1, "{args:?}");
+        if args.contains(&"--json") {
+            assert!(stderr.is_empty(), "{args:?}");
+        } else {
+            assert_eq!(stderr, b"Error: output closed\n", "{args:?}");
+        }
     }
 }
 
