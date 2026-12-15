@@ -222,7 +222,10 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: scripts
         if: steps.scope.outputs.code == 'true'
-        run: bash -n tools/*.sh test/netns/*.sh
+        run: |
+          for script in tools/*.sh test/netns/*.sh; do
+            bash -n "$script"
+          done
 
   # cargo-deny against Cargo.lock (deny.toml): the RustSec advisories, then
   # where the dependencies come from. A new advisory can appear on any day:
@@ -595,7 +598,9 @@ jobs:
       - name: Check scripts
         if: steps.scope.outputs.code == 'true'
         run: |
-          bash -n tools/desktop/*.sh tools/desktop/ci/*.sh
+          for script in tools/desktop/*.sh tools/desktop/ci/*.sh; do
+            bash -n "$script"
+          done
           python3 -m unittest discover -s tools/desktop/ci -p '*_test.py' -v
           npm --prefix tools/desktop/ci/android-update-tests ci --ignore-scripts
           npm --prefix tools/desktop/ci/android-update-tests test
