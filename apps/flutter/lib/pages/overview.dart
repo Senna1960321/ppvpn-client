@@ -708,6 +708,7 @@ class NodePicker extends StatelessWidget {
               children: [
                 for (final node in nodes)
                   FItem(
+                    key: ValueKey(node.id),
                     selected: node.id == selectedId,
                     prefix: Flag(countryCode: node.exitCountryCode),
                     title: NodeInlineName(node: node),
