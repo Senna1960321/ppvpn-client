@@ -98,7 +98,6 @@ pub enum Command {
     /// Show or set the routing mode (rules or global).
     Mode { mode: Option<String> },
     /// Show node ingresses, their health and pins.
-    #[command(args_conflicts_with_subcommands = true)]
     Ingress {
         node_id: Option<String>,
         #[command(subcommand)]
@@ -172,6 +171,14 @@ impl Command {
             Command::Mode { mode: Some(mode) } => RoutingMode::parse(mode)
                 .map(|_| ())
                 .ok_or_else(|| CliError::argument("mode must be rules or global")),
+            // Only a positional node ID conflicts with a subcommand. Clap's
+            // args_conflicts_with_subcommands also counts global flags.
+            Command::Ingress {
+                node_id: Some(_),
+                command: Some(_),
+            } => Err(CliError::argument(
+                "ingress accepts a node ID or a subcommand, not both",
+            )),
             Command::Ingress {
                 node_id: Some(id), ..
             } => non_empty(id, "ingress accepts at most one node ID"),
