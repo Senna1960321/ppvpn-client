@@ -63,10 +63,20 @@ fn lenient_mode<'de, D: serde::Deserializer<'de>>(
 
 const MAX_SIZE: u64 = 64 << 10;
 
+pub(crate) struct SettingsLock(fs::File);
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        // A concurrent fork can inherit the descriptor until exec. Closing
+        // our copy alone would keep the flock held until the last close.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Settings {
     /// Serializes a live change and its saved choices across CLI processes.
     /// The lock file stays in place while settings.json is atomically replaced.
-    pub(crate) fn lock(dir: &Path) -> Result<fs::File> {
+    pub(crate) fn lock(dir: &Path) -> Result<SettingsLock> {
         use std::os::unix::fs::OpenOptionsExt;
         let acquire = || -> io::Result<fs::File> {
             ensure_private_dir(dir, true)?;
@@ -81,7 +91,7 @@ impl Settings {
             file.lock()?;
             Ok(file)
         };
-        acquire().map_err(|err| {
+        acquire().map(SettingsLock).map_err(|err| {
             CliError::environment(
                 "SETTINGS_UNAVAILABLE",
                 format!("could not lock settings: {err}"),
@@ -151,6 +161,26 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releasing_settings_does_not_wait_for_an_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let lock = Settings::lock(&config).unwrap();
+        // Share the open file description without racing a real fork.
+        let _inherited = lock.0.try_clone().unwrap();
+        let other = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(config.join("settings.lock"))
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(lock);
+        other.try_lock().expect("another command can edit settings");
+    }
 
     #[test]
     fn missing_file_means_rules_and_no_choices() {
