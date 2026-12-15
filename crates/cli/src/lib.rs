@@ -67,21 +67,30 @@ pub fn run_with(
                 err.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             ) {
-                if json {
+                let mut printer = Printer {
+                    json,
+                    stdout,
+                    stderr,
+                };
+                let result = if json {
                     let value = match err.kind() {
                         ErrorKind::DisplayHelp => {
                             serde_json::json!({"ok": true, "help": err.render().to_string()})
                         }
                         _ => serde_json::json!({"ok": true, "cli_version": buildinfo::version()}),
                     };
-                    let _ = Printer {
-                        json,
-                        stdout,
-                        stderr,
-                    }
-                    .success(&value, "");
+                    printer.success(&value, "")
                 } else {
-                    let _ = write!(stdout, "{}", err.render());
+                    write!(printer.stdout, "{}", err.render())
+                };
+                if let Err(err) = result {
+                    let error = commands::output_error(err);
+                    // The JSON writer may already have emitted a prefix.
+                    // Never append another document to that stream.
+                    if !json {
+                        let _ = printer.failure(&error);
+                    }
+                    return error.exit_code();
                 }
                 return 0;
             }

@@ -168,7 +168,8 @@ the CLI allows enough time for the selected ingresses to run in batches of that 
   `{"ok": false, "code": "<CODE>", "message": "<text>", "retryable": <bool>}`. Progress and warnings go to
   stderr.
 - `--json` combined with `-h` or `--help` returns `{"ok": true, "help": "<text>"}` for the requested
-  command. The text is the same as the corresponding plain help, including line breaks.
+  command. The text is the same as the corresponding plain help, including line breaks. If stdout
+  fails while writing help, the exit code is 1. A failed JSON write is not followed by a second document.
 - `code` is stable and upper-case; `message` is for people and may change.
 - Unrelated Unix environment entries may contain arbitrary bytes. If a command needs a text setting
   such as `HOME` and the supplied value is not UTF-8, it reports `ENVIRONMENT_INVALID` (exit 8) and
