@@ -1065,6 +1065,13 @@ jobs:
             mv "$file" "release/$name"
           done
           ls -l release
+      # A GitHub Release is immutable. Check the website's installer
+      # requirements against this run before publishing the tag.
+      - name: Check website downloads
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.build_number }}
+        run: tools/desktop/ci/upload-downloads.sh --plan release
       - name: The channel's published pointer
         id: current
         run: |

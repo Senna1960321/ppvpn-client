@@ -163,6 +163,10 @@ macOS 从 0.6.2 起另有首次安装用的 `PPVPN-<版本>-macos-<架构>.pkg`�
 指针 503（下载和旧版更新源一起停），所以 `upload-downloads.sh` 在 `--plan` 阶段就按同样的规则拒绝，演练和 PR 的测试
 都能发现。有这四项时 `/download` 给 `.pkg`，后端的旧版更新源仍指向 DMG。
 
+正式发布和演练都会在 `release-files` 收齐文件后、创建 GitHub Release 前运行
+`tools/desktop/ci/upload-downloads.sh --plan release`。这一步只检查本地文件，按本次准备的版本和构建号核对
+官网安装包与各平台元数据，检查失败就停止发布。
+
 `downloads-deploy`（`tools/desktop/ci/upload-downloads.sh`）在 GitHub Release 发出之后，用同一批文件（artifact
 `release-files`）上传：先按 release-meta 核对每个安装包（长度、SHA-256 与 `ed_signature`），
 桶里已有而内容不同的发布文件直接拒绝、内容相同的保留（失败后可以重跑），全部传完才移动三个桌面平台指针。指针一动，
