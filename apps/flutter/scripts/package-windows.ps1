@@ -22,7 +22,9 @@
        data\), the agent, the service binaries, wintun.dll (pinned release, sha256-checked),
        WinSparkle.dll (the updater, rust/src/update.rs: the pinned WinSparkle package), the Visual C++ runtime (app-local; every import is then checked to be
        staged or part of Windows), Assets\AppLogo.png (the notifications' icon, the native app's) and LICENSE.txt
-    5. optional Authenticode signing (apps/flutter/scripts/sign-file.ps1, the same environment)
+    5. optional Authenticode signing (apps/flutter/scripts/sign-staged-pe.ps1 and sign-file.ps1:
+       signs our binaries and every unsigned staged .exe/.dll while preserving valid third-party
+       signatures, then verifies that all staged .exe/.dll files carry a Valid signature)
     6. install-files.txt, makensis (solid LZMA, or zlib with -FastCompression)
     7. EdDSA signature for the update feed (winsparkle-tool, as the native app's feed is
        WinSparkle's) + release-meta-windows-x64.json
@@ -97,6 +99,7 @@ $flutterDir = Join-Path $repo "apps\flutter"
 $windowsDir = Join-Path $flutterDir "packaging\windows"
 $nsi = Join-Path $windowsDir "ppvpn.nsi"
 $signScript = Join-Path $PSScriptRoot "sign-file.ps1"
+$signStagedScript = Join-Path $PSScriptRoot "sign-staged-pe.ps1"
 $target = "x86_64-pc-windows-msvc"
 if (-not $Bundle) { $Bundle = Join-Path $flutterDir "build\windows\x64\runner\Release" }
 if (-not $OutDir) { $OutDir = Join-Path $repo $(if ($ServiceOnly) { "build\windows-service" } else { "dist\windows" }) }
@@ -142,10 +145,6 @@ $installerName = "PPVPN-$version-windows-x64-setup.exe"
 
 # --- signing configuration (as package.ps1) -----------------------------------------
 $signing = [bool]$env:WINDOWS_SIGN_COMMAND
-function Invoke-Sign([string] $Path) {
-  if (-not $signing) { return }
-  Invoke-Native "powershell" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $signScript, $Path)
-}
 
 if (-not $env:PPVPN_WINDOWS_ALLOW_UNSIGNED_CLIENT) {
   # Without the signing configuration a service-only build cannot tell.
@@ -312,15 +311,18 @@ if ($missing) { throw "imports neither staged nor part of Windows:`n  $($missing
 Write-Host "imports: every DLL is staged or part of Windows"
 
 # --- 5. Authenticode (optional) --------------------------------------------------------
-# Ours: the app, the bridge, the plugins built with it, the agent, the service.
+# Sign our own binaries and any staged .exe/.dll without an existing Valid
+# third-party signature (preserving valid signatures such as wintun.dll and the
+# Visual C++ runtime), then verify every staged PE file is Valid before NSIS.
 $ownBinaries = @("ppvpn.exe", "ppvpn_flutter.dll", "ppvpn-push-agent.exe", "ppvpn-service.exe",
-  "ppvpn-service-install.exe", "ppvpn-service-uninstall.exe") +
-  @(Get-ChildItem -LiteralPath $stage -File -Filter *_plugin.dll | ForEach-Object { $_.Name })
-foreach ($name in $ownBinaries) { Invoke-Sign (Join-Path $stage $name) }
-# The signer, as the service will check it (and its identity EKU, for the pin).
+  "ppvpn-service-install.exe", "ppvpn-service-uninstall.exe")
 if ($signing) {
+  & $signStagedScript -StageDir $stage -SignScript $signScript -AlwaysSign $ownBinaries
+  # The signer, as the service will check it (and its identity EKU, for the pin).
   Invoke-Native "powershell" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
     (Join-Path $PSScriptRoot "check-publisher.ps1"), (Join-Path $stage "ppvpn.exe"))
+} else {
+  Write-Host "skipping Authenticode signing for staged binaries (no WINDOWS_SIGN_COMMAND)"
 }
 
 # The GPL text, as package.ps1 (CRLF, for the installer's text box and Notepad).

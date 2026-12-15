@@ -132,4 +132,6 @@ done
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
   "$contents/Library/LoginItems/PPVPN Agent.app/Contents/Info.plist")" = com.peakpassvpn.ppvpn.desktop.agent ] ||
   { echo "the push agent is not com.peakpassvpn.ppvpn.desktop.agent" >&2; exit 1; }
+[ "$(/usr/libexec/PlistBuddy -c 'Print :FLTEnableImpeller' "$contents/Info.plist")" = false ] ||
+  { echo "FLTEnableImpeller is not false in $contents/Info.plist" >&2; exit 1; }
 echo "app=$app" >> "${GITHUB_OUTPUT:-/dev/stdout}"

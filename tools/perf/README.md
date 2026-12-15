@@ -9,6 +9,8 @@ By hand on the test host (no workflow runs it since the Go core left main; see `
 
 `report.py compare` compares them with an earlier run and with the Go 0.5.21 baseline in `testdata/perf/`; the Go engine to measure against is the v0.5.21 release file.
 
+A result exactly at a limit passes. With a measured idle CPU baseline of zero, the report shows the change in percentage points and flags any increase. Run `python3 tools/perf/report_test.py` to check the comparison rules without collecting new measurements.
+
 | File | Role |
 | --- | --- |
 | `measure.py` | Drives an engine that serves Core API v1 on a Unix socket with the `ppvpn-core serve` command line and log format: `ppvpn-core` today, the Rust engine's lab binary later. It starts the engine, drives it over the API, and reads `/proc` and the engine's log. It runs on Linux only. The TUN instance needs root and runs in its own network namespace. |

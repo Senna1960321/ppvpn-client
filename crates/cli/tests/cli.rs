@@ -126,6 +126,36 @@ fn help_exits_zero_on_stdout() {
 }
 
 #[test]
+fn json_help_preserves_the_requested_command_and_output_contract() {
+    // A literal argument after the end-of-options marker is not a flag.
+    assert_eq!(
+        run(&["--help", "--", "--json"]).stdout,
+        run(&["--help"]).stdout
+    );
+    for (args, plain) in [
+        (&["--json", "--help"][..], &["--help"][..]),
+        (&["mode", "--json", "-h"], &["mode", "-h"]),
+        (
+            &["--json", "team", "use", "--help"],
+            &["team", "use", "--help"],
+        ),
+        (&["team", "use", "-h", "--json"], &["team", "use", "-h"]),
+    ] {
+        let text = run(plain);
+        assert_eq!(text.code, 0);
+        assert!(text.stdout.contains("Usage:"));
+        let response = run(args);
+        assert_eq!(response.code, 0, "{args:?}");
+        assert!(response.stderr.is_empty());
+        assert_eq!(
+            response.json(),
+            serde_json::json!({"ok": true, "help": text.stdout}),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn arguments_are_checked_before_anything_else() {
     let cases: &[&[&str]] = &[
         &["use"],
@@ -140,6 +170,7 @@ fn arguments_are_checked_before_anything_else() {
         &["probe", "node", "--type", "ping"],
         &["probe", "--all", "--timeout", "3m"],
         &["probe", "--all", "--timeout", "0s"],
+        &["probe", "--all", "--timeout", "0.5ms"],
         &["probe", "--all", "--timeout", "soon"],
         &["probe", "--all", "--concurrency", "0"],
         &["probe", "--all", "--concurrency", "33"],
@@ -185,6 +216,31 @@ fn completion_scripts_for_each_shell() {
 }
 
 #[test]
+fn completion_reports_a_closed_output_stream() {
+    struct ClosedPipe;
+    impl std::io::Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "output closed",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for shell in ["bash", "zsh", "fish"] {
+        let args = ["ppvpn", "completion", shell].map(std::ffi::OsString::from);
+        let mut stderr = Vec::new();
+        let code = ppvpn_cli::run(&args, &Home::new().env(), &mut ClosedPipe, &mut stderr);
+        assert_eq!(code, 1, "{shell}");
+        assert_eq!(stderr, b"Error: output closed\n", "{shell}");
+    }
+}
+
+#[test]
 fn mode_defaults_to_rules_and_persists() {
     let home = Home::new();
     let out = home.run(&["mode"]);
@@ -217,6 +273,34 @@ fn mode_defaults_to_rules_and_persists() {
     );
 
     assert_eq!(home.run(&["mode", "rules"]).stdout, "Routing mode: rules\n");
+}
+
+#[test]
+fn a_mode_edit_must_not_make_the_next_settings_read_fail() {
+    use ppvpn_cli::settings::{RoutingMode, Settings};
+
+    let home = Home::new();
+    let path = ppvpn_cli::paths::Paths::resolve(&home.env())
+        .unwrap()
+        .settings;
+    // A rules file at exactly 64 KiB, using ordinary IDs and endpoint keys.
+    // "global" needs one more byte.
+    let mut settings = Settings::default();
+    for n in 0..1169 {
+        let id = format!("00000000-0000-4000-8000-{n:012}-101");
+        let key = if n < 18 { "10001" } else { "9001" };
+        settings.ingress_pins.insert(id, key.into());
+    }
+    settings.save(&path).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 64 * 1024);
+    assert_eq!(Settings::load(&path).unwrap(), settings);
+    let changed = home.run(&["--json", "mode", "global"]);
+    assert_eq!(changed.code, 0, "{}", changed.stdout);
+    let next = home.run(&["--json", "mode"]);
+    assert_eq!(next.code, 0, "{}", next.stdout);
+    assert_eq!(next.json()["routing_mode"], "global");
+    settings.routing_mode = RoutingMode::Global;
+    assert_eq!(Settings::load(&path).unwrap(), settings);
 }
 
 #[test]

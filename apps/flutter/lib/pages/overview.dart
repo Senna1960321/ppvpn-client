@@ -25,6 +25,7 @@ import '../strings.dart';
 import '../theme.dart';
 import '../update_notices.dart';
 import '../widgets.dart';
+import 'diagnostics.dart';
 
 /// Busy phases: the switch shows its in-between state.
 bool isBusy(rust.UiPhase phase) => switch (phase) {
@@ -129,7 +130,11 @@ class OverviewPage extends StatelessWidget {
       return Swap(
         id: limited != null || loading ? snapshot.profile : null,
         expand: true,
-        child: limited ?? (loading ? const LoadingNodes() : _page(snapshot)),
+        child:
+            limited ??
+            (loading
+                ? LoadingNodes(error: snapshot.error, onRetry: app.refreshNodes)
+                : _page(snapshot)),
       );
     },
   );
@@ -1329,8 +1334,8 @@ class _LocalProxy extends StatelessWidget {
   }
 }
 
-/// HTTP and SOCKS5 with copy buttons, then the user name and the masked
-/// password: 28-high sunk rows. The copied URL carries the credentials.
+/// HTTP, SOCKS5, user name and masked password with copy buttons: 28-high
+/// sunk rows. The copied URL carries the credentials.
 class ProxyRows extends StatelessWidget {
   const ProxyRows({super.key, required this.proxy});
 
@@ -1345,7 +1350,14 @@ class ProxyRows extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    Widget row(String key, String value, Widget trailing) => Container(
+    final s = S.current;
+    final labelWidth = s.locale.languageCode == 'zh' ? 54.0 : 68.0;
+    Widget row(
+      String key,
+      String value,
+      Widget trailing, {
+      Color? valueColor,
+    }) => Container(
       height: 28,
       margin: const EdgeInsets.only(top: 9),
       padding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
@@ -1355,9 +1367,9 @@ class ProxyRows extends StatelessWidget {
       ),
       child: Row(
         children: [
-          // 54 in the design (Chinese); no wrapping for longer labels.
+          // 54 in the design (Chinese); wider in English so labels align without wrapping.
           ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 54),
+            constraints: BoxConstraints(minWidth: labelWidth),
             child: Text(key, maxLines: 1, softWrap: false, style: t.note),
           ),
           const SizedBox(width: 8),
@@ -1366,7 +1378,7 @@ class ProxyRows extends StatelessWidget {
               value,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: t.monoText(12),
+              style: t.monoText(12, color: valueColor),
             ),
           ),
           trailing,
@@ -1382,16 +1394,12 @@ class ProxyRows extends StatelessWidget {
           'socks5://$endpoint',
           CopyButton(text: url(proxy, 'socks5h')),
         ),
+        row(s('authUser'), proxy.username, CopyButton(text: proxy.username)),
         row(
-          S.current('authUser'),
-          proxy.username,
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: Text(
-              '${S.current('authPass')} ••••••',
-              style: t.monoText(12, color: t.t3),
-            ),
-          ),
+          s('authPass'),
+          '••••••',
+          CopyButton(text: proxy.password),
+          valueColor: t.t3,
         ),
       ],
     );
@@ -1483,22 +1491,116 @@ class LimitedAccess extends StatelessWidget {
   }
 }
 
-class LoadingNodes extends StatelessWidget {
-  const LoadingNodes({super.key});
+class LoadingNodes extends StatefulWidget {
+  const LoadingNodes({super.key, this.error, this.onRetry});
+
+  final rust.UiError? error;
+  final Future<void> Function()? onRetry;
+
+  @override
+  State<LoadingNodes> createState() => _LoadingNodesState();
+}
+
+class _LoadingNodesState extends State<LoadingNodes> {
+  bool _retrying = false;
+
+  Future<void> _retry() async {
+    final action = widget.onRetry;
+    if (action == null || _retrying) return;
+    setState(() => _retrying = true);
+    try {
+      await action();
+    } finally {
+      if (mounted) setState(() => _retrying = false);
+    }
+  }
+
+  static (String title, String description, bool network) _copy(
+    rust.UiError error,
+  ) {
+    final s = S.current;
+    final forbidden =
+        error.code == 'RequestRejected' ||
+        (error.code == 'ProfileFetchFailed' &&
+            error.detail.contains('HTTP 403'));
+    if (forbidden) {
+      return (s('loadNodesErrT'), s('loadNodesForbiddenD'), false);
+    }
+    return switch (error.code) {
+      'NetworkUnreachable' => (s('errNetT'), s('errNetD'), true),
+      'ServerUnavailable' => (s('loadNodesErrT'), s('loadNodesServerD'), true),
+      'RateLimited' => (s('loadNodesErrT'), s('loadNodesRateLimitD'), false),
+      _ => (s('loadNodesErrT'), s('loadNodesErrD'), false),
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
+    final s = S.current;
+    final error = widget.error;
+    if (error == null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Spinner(color: t.accent, size: 24),
+            const SizedBox(height: 12),
+            Text(s('loadingT'), style: t.sectionTitle),
+            const SizedBox(height: 4),
+            Text(s('loadingD'), style: t.sub),
+          ],
+        ),
+      );
+    }
+    final (title, description, network) = _copy(error);
+    final warn = error.code == 'NetworkUnreachable';
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Spinner(color: t.accent, size: 24),
-          const SizedBox(height: 12),
-          Text(S.current('loadingT'), style: t.sectionTitle),
-          const SizedBox(height: 4),
-          Text(S.current('loadingD'), style: t.sub),
-        ],
+      child: Padding(
+        padding: Tokens.pagePadding,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                AppIcons.circleAlert,
+                size: 44,
+                color: warn ? t.warn : t.bad,
+              ),
+              const SizedBox(height: 12),
+              Semantics(
+                header: true,
+                child: Text(
+                  title,
+                  style: t.heroTitle,
+                  textAlign: TextAlign.center,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(description, style: t.sub, textAlign: TextAlign.center),
+              const SizedBox(height: 16),
+              Wrap(
+                alignment: WrapAlignment.center,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  Button(
+                    key: const ValueKey('loading-nodes-retry'),
+                    kind: ButtonKind.primary,
+                    height: Tokens.controlHeight,
+                    label: _retrying ? s('retrying') : s('retry'),
+                    onPress: _retrying || widget.onRetry == null
+                        ? null
+                        : () => unawaited(_retry()),
+                  ),
+                  if (network) const DiagnosticsButton(),
+                ],
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

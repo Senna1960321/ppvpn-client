@@ -111,7 +111,12 @@ class _PhoneNodesState extends State<PhoneNodes> {
                     child: ConfigWarning(previous: snapshot.profilePrevious),
                   ),
                 )
-              : const LoadingNodes();
+              : LoadingNodes(
+                  error: snapshot.profile == rust.UiProfile.loading
+                      ? snapshot.error
+                      : null,
+                  onRetry: app.refreshNodes,
+                );
         }
         final regions = <String>{
           for (final node in nodes)

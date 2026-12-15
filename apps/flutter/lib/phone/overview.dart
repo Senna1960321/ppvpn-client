@@ -66,7 +66,12 @@ class PhoneOverview extends StatelessWidget {
           expand: true,
           child:
               limited ??
-              (loading ? const LoadingNodes() : _page(context, snapshot)),
+              (loading
+                  ? LoadingNodes(
+                      error: snapshot.error,
+                      onRetry: app.refreshNodes,
+                    )
+                  : _page(context, snapshot)),
         ),
       );
     },

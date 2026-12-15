@@ -644,7 +644,8 @@ class _WaitingApp extends AppState {
   int refreshes = 0;
 
   @override
-  Future<void> refreshNodes() async {
+  Future<bool> refreshNodes() async {
     refreshes++;
+    return true;
   }
 }

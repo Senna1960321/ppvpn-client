@@ -5,6 +5,8 @@
 // the current node. Not in the prototype: the search field and the row
 // context menu.
 
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 
 import '../app_state.dart';
@@ -24,17 +26,50 @@ class NodesPage extends StatefulWidget {
   State<NodesPage> createState() => _NodesPageState();
 }
 
+enum _RefreshFeedback { none, done, failed }
+
 class _NodesPageState extends State<NodesPage> {
   rust.UiProbeMethod _method = rust.UiProbeMethod.icmp;
+  rust.UiProbeMethod? _lastTestMethod;
   String? _selectedRow;
   bool _testing = false;
+  bool _refreshing = false;
+  _RefreshFeedback _refreshFeedback = _RefreshFeedback.none;
+  Timer? _refreshReset;
 
   AppState get app => widget.app;
 
+  @override
+  void dispose() {
+    _refreshReset?.cancel();
+    super.dispose();
+  }
+
   Future<void> _testAll() async {
-    setState(() => _testing = true);
+    setState(() {
+      _testing = true;
+      _lastTestMethod = _method;
+    });
     await app.testAll(_method);
     if (mounted) setState(() => _testing = false);
+  }
+
+  Future<void> _refreshNodes() async {
+    if (_refreshing) return;
+    _refreshReset?.cancel();
+    setState(() {
+      _refreshing = true;
+      _refreshFeedback = _RefreshFeedback.none;
+    });
+    final ok = await app.refreshNodes();
+    if (!mounted) return;
+    setState(() {
+      _refreshing = false;
+      _refreshFeedback = ok ? _RefreshFeedback.done : _RefreshFeedback.failed;
+    });
+    _refreshReset = Timer(const Duration(milliseconds: 1600), () {
+      if (mounted) setState(() => _refreshFeedback = _RefreshFeedback.none);
+    });
   }
 
   @override
@@ -49,7 +84,12 @@ class _NodesPageState extends State<NodesPage> {
           if (nodes.isEmpty) {
             return snapshot.profile == rust.UiProfile.invalid
                 ? const _InvalidEmpty()
-                : const LoadingNodes();
+                : LoadingNodes(
+                    error: snapshot.profile == rust.UiProfile.loading
+                        ? snapshot.error
+                        : null,
+                    onRetry: app.refreshNodes,
+                  );
           }
           final selectedRow = _selectedRow ?? snapshot.selectedNodeId;
           return Column(
@@ -57,12 +97,21 @@ class _NodesPageState extends State<NodesPage> {
             children: [
               _Tools(
                 method: _method,
-                onMethod: (method) => setState(() => _method = method),
+                onMethod: (method) => setState(() {
+                  _method = method;
+                  _lastTestMethod = null;
+                }),
                 testing: _testing,
                 canTest: snapshot.standardReady,
                 onTestAll: _testAll,
-                onRefresh: app.refreshNodes,
+                refreshing: _refreshing,
+                refreshFeedback: _refreshFeedback,
+                onRefresh: _refreshNodes,
               ),
+              if (_method == rust.UiProbeMethod.icmp &&
+                  _lastTestMethod == rust.UiProbeMethod.icmp &&
+                  !_testing)
+                _IcmpTimeoutHint(app: app, nodes: nodes),
               Expanded(
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
@@ -98,6 +147,8 @@ class _Tools extends StatelessWidget {
     required this.testing,
     required this.canTest,
     required this.onTestAll,
+    required this.refreshing,
+    required this.refreshFeedback,
     required this.onRefresh,
   });
 
@@ -106,11 +157,20 @@ class _Tools extends StatelessWidget {
   final bool testing;
   final bool canTest;
   final VoidCallback onTestAll;
+  final bool refreshing;
+  final _RefreshFeedback refreshFeedback;
   final VoidCallback onRefresh;
 
   @override
   Widget build(BuildContext context) {
     final s = S.current;
+    final refreshLabel = refreshing
+        ? s('refreshingNodes')
+        : switch (refreshFeedback) {
+            _RefreshFeedback.none => s('refreshNodes'),
+            _RefreshFeedback.done => '✓ ${s('refreshedNodes')}',
+            _RefreshFeedback.failed => s('refreshFailed'),
+          };
     return Padding(
       padding: const EdgeInsets.fromLTRB(
         Tokens.pageInset,
@@ -133,8 +193,8 @@ class _Tools extends StatelessWidget {
           const Spacer(),
           Button(
             kind: ButtonKind.secondary,
-            label: s('refreshNodes'),
-            onPress: onRefresh,
+            label: refreshLabel,
+            onPress: refreshing ? null : onRefresh,
           ),
           const SizedBox(width: 8),
           Button(
@@ -147,6 +207,45 @@ class _Tools extends StatelessWidget {
       ),
     );
   }
+}
+
+class _IcmpTimeoutHint extends StatelessWidget {
+  const _IcmpTimeoutHint({required this.app, required this.nodes});
+
+  final AppState app;
+  final List<rust.UiNode> nodes;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: app.latency,
+    builder: (context, latency, _) {
+      if (nodes.isEmpty ||
+          !nodes.every((node) => latency[node.id] is LatencyTimeout)) {
+        return const SizedBox.shrink();
+      }
+      final t = Tokens.of(context);
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(
+          Tokens.pageInset,
+          0,
+          Tokens.pageInset,
+          10,
+        ),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: t.warnSoft,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: t.warn.withValues(alpha: 0.25)),
+          ),
+          child: Text(
+            S.current('icmpAllTimeoutHint'),
+            style: t.note.copyWith(color: t.t2),
+          ),
+        ),
+      );
+    },
+  );
 }
 
 class _Table extends StatelessWidget {
@@ -214,88 +313,140 @@ class _Table extends StatelessWidget {
             ]),
           ),
           Expanded(
-            child: ValueListenableBuilder(
-              valueListenable: app.latency,
-              builder: (context, latency, _) => ListView.builder(
-                itemCount: nodes.length,
-                itemExtent: Tokens.tableRowHeight,
-                itemBuilder: (context, index) {
-                  final node = nodes[index];
-                  final isCurrent = node.id == current;
-                  final isSelected = node.id == selected;
-                  return Pressable(
-                    radius: 0,
-                    selected: isSelected,
-                    label: nodeTitle(node),
-                    onPress: () => onSelect(node.id),
-                    onDoublePress: () => app.selectNode(node.id),
-                    builder: (context, hovered) => AnimatedContainer(
-                      duration: Tokens.motion(context, Tokens.motionFast),
-                      curve: Tokens.motionFastCurve,
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      decoration: BoxDecoration(
-                        color: isSelected
-                            ? t.accentSoft
-                            : (hovered ? t.sunk : null),
-                        border: Border(
-                          top: index == 0
-                              ? BorderSide.none
-                              : BorderSide(color: t.hair),
-                          left: isSelected
-                              ? BorderSide(color: t.accent, width: 3)
-                              : BorderSide.none,
-                        ),
+            child: ListView.builder(
+              itemCount: nodes.length,
+              itemExtent: Tokens.tableRowHeight,
+              itemBuilder: (context, index) {
+                final node = nodes[index];
+                final isCurrent = node.id == current;
+                final isSelected = node.id == selected;
+                return Pressable(
+                  radius: 0,
+                  selected: isSelected,
+                  label: nodeTitle(node),
+                  onPress: () => onSelect(node.id),
+                  onDoublePress: () => app.selectNode(node.id),
+                  builder: (context, hovered) => AnimatedContainer(
+                    duration: Tokens.motion(context, Tokens.motionFast),
+                    curve: Tokens.motionFastCurve,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    decoration: BoxDecoration(
+                      color: isSelected
+                          ? t.accentSoft
+                          : (hovered ? t.sunk : null),
+                      border: Border(
+                        top: index == 0
+                            ? BorderSide.none
+                            : BorderSide(color: t.hair),
+                        left: isSelected
+                            ? BorderSide(color: t.accent, width: 3)
+                            : BorderSide.none,
                       ),
-                      child: _cells([
-                        AnimatedOpacity(
-                          opacity: isCurrent ? 1 : 0,
-                          duration: Tokens.motion(context, Tokens.motionBase),
-                          curve: Tokens.motionCurve,
-                          child: Text(
-                            '✓',
-                            style: t.bodyStrong.copyWith(
-                              color: t.accent,
-                              fontSize: 13,
-                            ),
+                    ),
+                    child: _cells([
+                      AnimatedOpacity(
+                        opacity: isCurrent ? 1 : 0,
+                        duration: Tokens.motion(context, Tokens.motionBase),
+                        curve: Tokens.motionCurve,
+                        child: Text(
+                          '✓',
+                          style: t.bodyStrong.copyWith(
+                            color: t.accent,
+                            fontSize: 13,
                           ),
                         ),
-                        Row(
-                          children: [
-                            Flag(countryCode: node.exitCountryCode),
-                            const SizedBox(width: 10),
-                            Flexible(
-                              child: NodeIdentity(
-                                node: node,
-                                strong: isCurrent,
-                              ),
+                      ),
+                      Row(
+                        children: [
+                          Flag(countryCode: node.exitCountryCode),
+                          const SizedBox(width: 10),
+                          Flexible(
+                            child: NodeIdentity(
+                              node: node,
+                              strong: isCurrent,
                             ),
-                          ],
-                        ),
-                        NodeInfoTag(node: node, type: false),
-                        Text(
-                          node.exitRegion ?? '',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: t.body.copyWith(fontSize: 13, color: t.t2),
-                        ),
-                        Text(
-                          linesText(node),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: t.monoText(12, color: t.t2),
-                        ),
-                        LatencyPill(latency: latency[node.id]),
-                      ]),
-                    ),
-                  );
-                },
-              ),
+                          ),
+                        ],
+                      ),
+                      NodeInfoTag(node: node, type: false),
+                      Text(
+                        node.exitRegion ?? '',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: t.body.copyWith(fontSize: 13, color: t.t2),
+                      ),
+                      Text(
+                        linesText(node),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: t.monoText(12, color: t.t2),
+                      ),
+                      _NodeLatencyCell(
+                        latency: app.latency,
+                        nodeId: node.id,
+                      ),
+                    ]),
+                  ),
+                );
+              },
             ),
           ),
         ],
       ),
     );
   }
+}
+
+class _NodeLatencyCell extends StatefulWidget {
+  const _NodeLatencyCell({required this.latency, required this.nodeId});
+
+  final ValueNotifier<Map<String, Latency>> latency;
+  final String nodeId;
+
+  @override
+  State<_NodeLatencyCell> createState() => _NodeLatencyCellState();
+}
+
+class _NodeLatencyCellState extends State<_NodeLatencyCell> {
+  Latency? _current;
+
+  @override
+  void initState() {
+    super.initState();
+    _current = widget.latency.value[widget.nodeId];
+    widget.latency.addListener(_onChanged);
+  }
+
+  @override
+  void didUpdateWidget(_NodeLatencyCell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.latency != widget.latency) {
+      oldWidget.latency.removeListener(_onChanged);
+      widget.latency.addListener(_onChanged);
+    }
+    if (oldWidget.latency != widget.latency ||
+        oldWidget.nodeId != widget.nodeId) {
+      _current = widget.latency.value[widget.nodeId];
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.latency.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  void _onChanged() {
+    final next = widget.latency.value[widget.nodeId];
+    if (_sameLatency(next, _current)) return;
+    setState(() => _current = next);
+  }
+
+  static bool _sameLatency(Latency? a, Latency? b) =>
+      identical(a, b) || (a is LatencyMs && b is LatencyMs && a.ms == b.ms);
+
+  @override
+  Widget build(BuildContext context) => LatencyPill(latency: _current);
 }
 
 /// The entry tier tag (20 high, 11/600): optimised entries teal, the rest
