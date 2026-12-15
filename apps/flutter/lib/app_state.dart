@@ -184,7 +184,7 @@ class AppState with WidgetsBindingObserver {
       unawaited(openUrl(link));
       if (messageId != null && signedIn) {
         try {
-          await rust.markNotificationRead(id: messageId);
+          await messages.markLinkedPushRead(messageId);
         } catch (error) {
           debugPrint('mark_notification_read: $error');
         }
