@@ -19,6 +19,7 @@ class _Server {
   final requests = <String>[];
   final closed = <Completer<void>>[];
   final timers = <Timer>[];
+  final timedOut = <Socket>{};
 
   Uri get uri => Uri.parse('http://127.0.0.1:${listener.port}/latest.json');
 
@@ -35,6 +36,26 @@ class _Server {
       server.closed.add(closed);
       var head = '';
       var answered = false;
+      void peerClosed() {
+        if (!closed.isCompleted) closed.complete();
+      }
+
+      void socketError(Object error, StackTrace stack) {
+        // The client force-closes a timed-out response. Bytes already in
+        // flight can race that close (EPIPE, ECONNRESET or WSAECONNRESET).
+        const peerErrors = {32, 54, 104, 10054};
+        if (answered &&
+            server.timedOut.contains(socket) &&
+            error is SocketException &&
+            peerErrors.contains(error.osError?.errorCode)) {
+          peerClosed();
+          return;
+        }
+        Error.throwWithStackTrace(error, stack);
+      }
+
+      // Socket.done reports write errors independently of the read stream.
+      unawaited(socket.done.then<void>((_) {}, onError: socketError));
       socket.listen(
         (bytes) {
           head += ascii.decode(bytes);
@@ -44,12 +65,8 @@ class _Server {
             respond(server, socket, index);
           }
         },
-        onError: (Object _) {
-          if (!closed.isCompleted) closed.complete();
-        },
-        onDone: () {
-          if (!closed.isCompleted) closed.complete();
-        },
+        onError: socketError,
+        onDone: peerClosed,
       );
     });
     addTearDown(() async {
@@ -71,12 +88,25 @@ void _headers(Socket socket, {int? length}) {
   );
 }
 
-Future<Object?> _fetch(_Server server, {Duration timeout = _timeout}) =>
-    fetchUpdateFeed(
+Future<Object?> _fetch(_Server server, {Duration timeout = _timeout}) async {
+  // Requests to one fixture are sequential. A retry owns a fresh socket.
+  final index = server.connections.length;
+  try {
+    return await fetchUpdateFeed(
       server.uri,
       userAgent: 'PPVPN/0.7.4.1 (linux)',
       timeout: timeout,
     );
+  } on TimeoutException {
+    if (index < server.connections.length) {
+      server.timedOut.add(server.connections[index]);
+    }
+    for (final timer in server.timers) {
+      timer.cancel();
+    }
+    rethrow;
+  }
+}
 
 /// The outer watchdog must fail distinctly from the production deadline.
 Future<Object?> _bounded(Future<Object?> request) => request.timeout(
@@ -171,6 +201,7 @@ void main() {
         throwsA(isA<TimeoutException>()),
       );
       expect(chunks, greaterThan(1));
+      expect(server.timers.single.isActive, isFalse);
       await server.closed.single.future.timeout(_guard);
     },
   );
@@ -193,6 +224,7 @@ void main() {
       throwsA(isA<TimeoutException>()),
     );
     expect(headersSent, isTrue);
+    expect(server.timers.last.isActive, isFalse);
     await server.closed.single.future.timeout(_guard);
   });
 }
