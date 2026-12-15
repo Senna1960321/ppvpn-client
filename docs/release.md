@@ -82,6 +82,9 @@ versionCode，产出 `PPVPN-<版本>-<构建号>-android.apk` 与 `release-meta-
 一起进入 Release、SHA256SUMS 和构建 provenance；演练只生成草稿和站点 artifact。手机上的权限授权和安装确认
 由用户操作，流程见[Android 分发与更新](mobile.md#android-分发与更新)。
 
+`android-apk` 任务仅收集本次构建的 APK 和对应元数据。若发行目录里还有其他 `*-android.apk`，站点构建会在写入前拒绝，
+以免旧包随当前版本一同发布。
+
 ## Windows 签名（Azure Artifact Signing）
 
 `windows` job 在发布环境（`desktop-release-dev`、`desktop-release-stable`）里、下表的变量都在时用

@@ -139,6 +139,20 @@ function transitiveDependencies(job, seen = new Set()) {
   return seen;
 }
 
+test("only the current website APK and its metadata enter the artifact", () => {
+  const output = jobs["android-apk"].steps.find(step => step.with?.name === "android-apk");
+  const env = { PPVPN_VERSION: "0.7.12", PPVPN_BUILD_NUMBER: "311" };
+  const context = JSON.parse(JSON.stringify({ env }), data.reviver);
+  const paths = output.with.path.trim().replace(/\$\{\{([^}]+)\}\}/g, (_, source) => {
+    const expression = new Parser(new Lexer(source.trim()).lex().tokens, ["env"], []).parse();
+    return new Evaluator(expression, context).evaluate().value;
+  });
+  assert.deepEqual(paths.split("\n").sort(), [
+    "dist/android/PPVPN-0.7.12-311-android.apk",
+    "dist/android/release-meta-android-apk.json",
+  ]);
+});
+
 function runsInActions(job, context, cancelled = false) {
   // GitHub Actions injects `success() && (...)` whenever `if:` is omitted or
   // calls no status check function; `success()` is false when any direct or
