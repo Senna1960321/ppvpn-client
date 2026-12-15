@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ppvpn_flutter/app_state.dart';
@@ -9,13 +10,33 @@ import 'package:ppvpn_flutter/pages/nodes.dart';
 import 'package:ppvpn_flutter/pages/overview.dart';
 import 'package:ppvpn_flutter/phone/nodes.dart';
 import 'package:ppvpn_flutter/phone/overview.dart';
+import 'package:ppvpn_flutter/sample.dart';
 import 'package:ppvpn_flutter/settings.dart';
 import 'package:ppvpn_flutter/src/rust/api.dart' as rust;
 import 'package:ppvpn_flutter/src/rust/frb_generated.dart';
 import 'package:ppvpn_flutter/strings.dart';
+import 'package:ppvpn_flutter/theme.dart';
 import 'package:ppvpn_flutter/widgets.dart';
 
 class _RefreshApi implements RustLibApi {
+  late Completer<rust.UiEvents> _events;
+
+  @override
+  Future<rust.UiEvents> crateApiNextEvents() {
+    _events = Completer<rust.UiEvents>();
+    return _events.future;
+  }
+
+  void publish(rust.UiSnapshot snapshot) =>
+      _events.complete(rust.UiEvents(snapshot: snapshot, probes: const []));
+
+  @override
+  void crateApiShutdown() => _events.complete(const rust.UiEvents(probes: []));
+
+  @override
+  List<rust.UiNode> crateApiNodes() =>
+      sampleState().nodes.value.take(2).toList();
+
   int refreshCalls = 0;
   Completer<void>? pendingRefresh;
 
@@ -32,12 +53,15 @@ class _RefreshApi implements RustLibApi {
 
 rust.UiSnapshot _snapshot({
   rust.UiProfile profile = rust.UiProfile.loading,
+  bool previous = false,
+  rust.UiPhase phase = rust.UiPhase.off,
   rust.UiError? error,
 }) => rust.UiSnapshot(
   auth: rust.UiAuth.signedIn,
   profile: profile,
-  profilePrevious: false,
-  phase: rust.UiPhase.off,
+  profilePrevious: previous,
+  profileRevision: previous || profile == rust.UiProfile.ready ? 'valid' : null,
+  phase: phase,
   standardReady: false,
   unread: 0,
   routingMode: rust.UiRoutingMode.rules,
@@ -63,8 +87,49 @@ Widget _page(String name, AppState app) => switch (name) {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async {
+    await (FontLoader(Tokens.sans)..addFont(
+          rootBundle.load('packages/forui/assets/fonts/inter/Inter.ttf'),
+        ))
+        .load();
+  });
   final api = _RefreshApi();
   RustLib.initMock(api: api);
+
+  testWidgets(
+    'invalid configuration refresh stays reachable above the tab bar',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 568);
+      tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
+      tester.platformDispatcher.textScaleFactorTestValue = Tokens.phoneTextMax;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      Settings.language.value = rust.UiLanguage.english;
+      api.refreshCalls = 0;
+      api.pendingRefresh = null;
+      final app = AppState.fixed(_snapshot(profile: rust.UiProfile.invalid));
+      await tester.pumpWidget(PrototypeApp(app: app));
+      await tester.pumpAndSettle();
+      final button = find.text(S.current('refreshNodes'));
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .getBottomRight(
+              find.widgetWithText(Button, S.current('refreshNodes')),
+            )
+            .dy,
+        lessThanOrEqualTo(568 - 34 - Tokens.phoneTabBar),
+      );
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(api.refreshCalls, 1);
+      // Completing the request alone does not turn the profile into a valid one.
+      expect(find.text(S.current('invalidD')), findsOneWidget);
+      expect(button, findsOneWidget);
+    },
+  );
 
   for (final target in [
     ('desktop-overview', const Size(1000, 760)),
@@ -73,6 +138,98 @@ void main() {
     ('phone-nodes', const Size(320, 844)),
   ]) {
     final (name, size) = target;
+
+    for (final language in [rust.UiLanguage.chinese, rust.UiLanguage.english]) {
+      testWidgets('$name can refresh an invalid first profile ($language)', (
+        tester,
+      ) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        Settings.language.value = language;
+        api.refreshCalls = 0;
+        api.pendingRefresh = Completer<void>();
+
+        final app = AppState(_snapshot());
+        addTearDown(app.stop);
+        await tester.pumpWidget(PrototypeApp(notice: _page(name, app)));
+        await tester.pump();
+        expect(find.byType(Spinner), findsOneWidget);
+        api.publish(_snapshot(profile: rust.UiProfile.invalid));
+        await tester.pumpAndSettle();
+
+        final refresh = find.text(S.current('refreshNodes'));
+        expect(
+          find.textContaining(S.current('invalidD'), findRichText: true),
+          findsOneWidget,
+        );
+        expect(refresh, findsOneWidget);
+        await tester.ensureVisible(refresh);
+        await tester.tap(refresh);
+        await tester.pump();
+        expect(api.refreshCalls, 1);
+        await tester.tap(find.text(S.current('refreshingNodes')));
+        await tester.pump();
+        expect(api.refreshCalls, 1);
+
+        api.pendingRefresh!.completeError(StateError('internal detail'));
+        await tester.pumpAndSettle();
+        expect(find.text(S.current('refreshFailed')), findsOneWidget);
+        expect(find.textContaining('internal detail'), findsNothing);
+        expect(refresh, findsOneWidget);
+        api.pendingRefresh = Completer<void>();
+        await tester.ensureVisible(refresh);
+        await tester.tap(refresh);
+        await tester.pump();
+        expect(api.refreshCalls, 2);
+        expect(find.text(S.current('refreshFailed')), findsNothing);
+
+        // A valid snapshot can replace the panel before the request returns.
+        api.publish(_snapshot(profile: rust.UiProfile.ready));
+        await tester.pumpAndSettle();
+        api.pendingRefresh!.complete();
+        await tester.pumpAndSettle();
+        expect(app.nodes.value, isNotEmpty);
+        expect(find.byType(LoadingNodes), findsNothing);
+        expect(find.byType(ConfigWarning), findsNothing);
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    if (name.endsWith('overview')) {
+      testWidgets('$name retains the fallback and connection failure actions', (
+        tester,
+      ) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        Settings.language.value = rust.UiLanguage.chinese;
+        final app = AppState(
+          _snapshot(profile: rust.UiProfile.invalid, previous: true),
+        );
+        addTearDown(app.stop);
+        await tester.pumpWidget(PrototypeApp(notice: _page(name, app)));
+        await tester.pumpAndSettle();
+        expect(app.nodes.value, isNotEmpty);
+        expect(
+          find.textContaining(S.current('cfgD'), findRichText: true),
+          findsOneWidget,
+        );
+        expect(find.byType(LoadingNodes), findsNothing);
+
+        api.publish(
+          _snapshot(
+            profile: rust.UiProfile.invalid,
+            phase: rust.UiPhase.error,
+            error: const rust.UiError(code: 'ProfileInvalid', detail: 'hidden'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(ProblemCard), findsOneWidget);
+        expect(find.text(S.current('refreshNodes')), findsOneWidget);
+        expect(find.text(S.current('retry')), findsOneWidget);
+      });
+    }
 
     testWidgets('$name shows spinner when loading without error', (
       tester,

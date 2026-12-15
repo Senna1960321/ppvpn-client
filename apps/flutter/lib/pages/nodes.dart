@@ -82,14 +82,7 @@ class _NodesPageState extends State<NodesPage> {
         valueListenable: app.nodes,
         builder: (context, nodes, _) {
           if (nodes.isEmpty) {
-            return snapshot.profile == rust.UiProfile.invalid
-                ? const _InvalidEmpty()
-                : LoadingNodes(
-                    error: snapshot.profile == rust.UiProfile.loading
-                        ? snapshot.error
-                        : null,
-                    onRetry: app.refreshNodes,
-                  );
+            return LoadingNodes(snapshot: snapshot, onRetry: app.refreshNodes);
           }
           final selectedRow = _selectedRow ?? snapshot.selectedNodeId;
           return Column(
@@ -570,32 +563,6 @@ class _Footer extends StatelessWidget {
               ],
             );
           },
-        ),
-      ),
-    );
-  }
-}
-
-class _InvalidEmpty extends StatelessWidget {
-  const _InvalidEmpty();
-
-  @override
-  Widget build(BuildContext context) {
-    final t = Tokens.of(context);
-    return Center(
-      child: Padding(
-        padding: Tokens.pagePadding,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(S.current('invalidT'), style: t.heroTitle),
-            const SizedBox(height: 6),
-            Text(
-              S.current('invalidD'),
-              style: t.sub,
-              textAlign: TextAlign.center,
-            ),
-          ],
         ),
       ),
     );
