@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ppvpn_flutter/app_state.dart';
@@ -82,6 +84,27 @@ AppState _makeApp() {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async {
+    await (FontLoader(
+      'PPVPN Material',
+    )..addFont(rootBundle.load('assets/fonts/MaterialSymbols.ttf'))).load();
+    await (FontLoader('PPVPN Material Filled')
+          ..addFont(rootBundle.load('assets/fonts/MaterialSymbolsFilled.ttf')))
+        .load();
+    final inter = FontLoader(Tokens.sans)
+      ..addFont(rootBundle.load('packages/forui/assets/fonts/inter/Inter.ttf'));
+    final mono = FontLoader(Tokens.mono)
+      ..addFont(rootBundle.load('assets/fonts/JetBrainsMono-Regular.ttf'));
+    final icons = FontLoader('packages/forui_lucide/ForuiLucideIcons')
+      ..addFont(rootBundle.load('packages/forui_lucide/assets/lucide.ttf'));
+    final path = Platform.environment['PPVPN_UI_TEST_CJK_FONT'];
+    if (path == null || !File(path).existsSync()) {
+      throw StateError('PPVPN_UI_TEST_CJK_FONT must point to a real CJK font.');
+    }
+    final cjk = FontLoader('PingFang SC')
+      ..addFont(File(path).readAsBytes().then(ByteData.sublistView));
+    await Future.wait([inter.load(), mono.load(), icons.load(), cjk.load()]);
+  });
   late _NodesUxApi api;
 
   setUp(() {
@@ -125,6 +148,7 @@ void main() {
 
         refresh.complete();
         await tester.pump();
+        await tester.pump();
         expect(find.text('✓ ${S.current('refreshedNodes')}'), findsOneWidget);
 
         await tester.pump(const Duration(milliseconds: 1700));
@@ -153,6 +177,7 @@ void main() {
         await tester.pump();
         first.completeError(StateError('refresh failed'));
         await tester.pump();
+        await tester.pump();
 
         expect(app.actionError.value, contains('refresh failed'));
         expect(find.text(S.current('refreshFailed')), findsOneWidget);
@@ -160,6 +185,7 @@ void main() {
         // Retry works immediately without waiting for the reset timer.
         api.pendingRefresh = null;
         await tester.tap(find.text(S.current('refreshFailed')));
+        await tester.pump();
         await tester.pump();
         expect(api.refreshCalls, 2);
         expect(find.text('✓ ${S.current('refreshedNodes')}'), findsOneWidget);
