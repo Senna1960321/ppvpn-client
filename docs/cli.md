@@ -211,7 +211,9 @@ into other applications, so they must not change.
 
 When the runtime directory is too long for a Unix socket address (`sun_path`: 104 bytes on macOS, 108 on
 Linux), the control socket moves to a private, owner-checked `0700` directory `ppvpn-cli-<uid>/` under the
-system temporary directory, named after a hash of the runtime directory.
+system temporary directory, named after a hash of the runtime directory. An absolute `TMPDIR` is used
+when the complete socket path fits there. Otherwise the same private directory and name are used under
+`/tmp`.
 
 The process record survives reboots, so a recorded process counts as the CLI's daemon only when its PID is
 alive, runs the recorded executable, and is the process that was recorded: on Linux the same boot (the
