@@ -35,7 +35,8 @@
     SHA256SUMS 和构建 provenance），`site` 按 Release 重建更新站点，`site-deploy` 把它上传到 R2。
     `channel=dev` 在 main 上、`desktop-release-dev` 里构建，从不发布。`channel=site` 经同一审批，只按已发布的
     Release 重建并上传更新站点。
-  - 构建号是 `DESKTOP_BUILD_OFFSET` 加 `release.yml` 的 run number，只增不减。
+  - 构建号是 `DESKTOP_BUILD_OFFSET` 加 `release.yml` 的 run number，只增不减。偏移量按十进制读取，
+    可以有前导零。构建号超过 65535 时，准备步骤会报错并停止。
 
 ## 后端地址
 
