@@ -211,6 +211,24 @@ class AndroidRelease(unittest.TestCase):
             site.build(str(self.out), "v0.4.0", "stable", DOWNLOAD, SITE, str(web), installers_on_site=True)
         self.assertFalse(web.exists())
 
+    def test_an_older_apk_beside_the_verified_one_prevents_site_writes(self):
+        self.config["version-code"] = "1233"
+        self.package(code=1233)
+        previous = self.out / self.metadata()["file"]
+        self.config["version-code"] = "1234"
+        self.package()
+        release(self.out)
+        web = self.root / "site"
+        with self.assertRaisesRegex(ValueError, "no release metadata"):
+            site.build(str(self.out), "v0.4.0", "stable", DOWNLOAD, SITE, str(web),
+                       installers_on_site=True)
+        self.assertFalse(web.exists())
+        self.assertEqual(previous.read_bytes(), self.input.read_bytes())
+        previous.unlink()
+        files = site.build(str(self.out), "v0.4.0", "stable", DOWNLOAD, SITE, str(web),
+                           installers_on_site=True)
+        self.assertIn("android/stable/latest.json", files)
+
     def test_historical_release_without_apk_and_orphan_apk(self):
         self.out.mkdir()
         self.assertEqual(apk.site_files(self.out, SITE, "stable", "0.4.0", 1234), ({}, {}))

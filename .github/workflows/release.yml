@@ -903,7 +903,9 @@ jobs:
           name: android-apk
           if-no-files-found: error
           retention-days: 1
-          path: dist/android/*
+          path: |
+            dist/android/PPVPN-${{ env.PPVPN_VERSION }}-${{ env.PPVPN_BUILD_NUMBER }}-android.apk
+            dist/android/release-meta-android-apk.json
 
   # The CLI (crates/cli, the binary ppvpn) as tar.gz archives, built by
   # tools/cli/build-release.sh: Linux x86_64 and aarch64, static (musl), and
