@@ -175,7 +175,13 @@ class _Panel extends StatelessWidget {
               children: [
                 Spinner(color: t.accent, size: 16),
                 const SizedBox(width: 10),
-                Text('${s('st_authorizing')}…', style: t.phoneBody.copyWith(color: t.t2)),
+                Flexible(
+                  child: Text(
+                    '${s('st_authorizing')}…',
+                    textAlign: TextAlign.center,
+                    style: t.phoneBody.copyWith(color: t.t2),
+                  ),
+                ),
               ],
             ),
           ),
@@ -270,7 +276,7 @@ class _Panel extends StatelessWidget {
   }
 }
 
-/// The primary button: 50 high, radius 12, the gradient, 17 · 600.
+/// The primary button: at least 50 high, radius 12, the gradient, 17 · 600.
 class _Primary extends StatelessWidget {
   const _Primary({required this.label, required this.onPress});
 
@@ -287,7 +293,8 @@ class _Primary extends StatelessWidget {
       label: label,
       radius: Tokens.phoneControlRadius,
       builder: (context, _) => Container(
-        height: 50,
+        constraints: const BoxConstraints(minHeight: 50),
+        padding: const EdgeInsets.symmetric(vertical: 3),
         alignment: Alignment.center,
         decoration: BoxDecoration(
           gradient: light ? Tokens.primaryGradient : null,
@@ -295,7 +302,11 @@ class _Primary extends StatelessWidget {
           borderRadius: BorderRadius.circular(Tokens.phoneControlRadius),
           boxShadow: light ? const [BoxShadow(color: Color(0x471F4390), offset: Offset(0, 6), blurRadius: 16)] : null,
         ),
-        child: Text(label, style: t.phoneBodyStrong.copyWith(fontSize: 17, height: 22 / 17, color: t.onAccent)),
+        child: Text(
+          label,
+          textAlign: TextAlign.center,
+          style: t.phoneBodyStrong.copyWith(fontSize: 17, height: 22 / 17, color: t.onAccent),
+        ),
       ),
     );
   }
