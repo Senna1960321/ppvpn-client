@@ -225,13 +225,14 @@ fn start_applies_the_profile_and_selections_are_saved_once_core_took_them() {
     assert_eq!(session.ok(&["status"])["selected_node_id"], SAN_JOSE);
 
     // A node core does not know is an argument error and changes nothing.
+    let before = std::fs::read(session.paths().settings).unwrap();
     let (code, refused) = session.run(&["use", "no-such-node"]);
     assert_eq!(
         (code, refused["code"].as_str()),
         (2, Some("NODE_NOT_FOUND")),
         "{refused}"
     );
-    assert_eq!(session.settings()["selected_node_id"], SAN_JOSE);
+    assert_eq!(std::fs::read(session.paths().settings).unwrap(), before);
     assert_eq!(session.ok(&["status"])["selected_node_id"], SAN_JOSE);
 }
 
@@ -262,6 +263,7 @@ fn ingress_pins_follow_core_and_are_saved() {
     assert_eq!(session.settings()["ingress_pins"], json!({TOKYO: "9002"}));
 
     // An ingress the node does not have: refused, and the pin stays.
+    let before = std::fs::read(session.paths().settings).unwrap();
     let (code, refused) = session.run(&["ingress", "pin", TOKYO, "9003"]);
     assert_eq!(
         (code, refused["code"].as_str()),
@@ -269,7 +271,7 @@ fn ingress_pins_follow_core_and_are_saved() {
         "{refused}"
     );
     assert_eq!(pinned(&session), "9002");
-    assert_eq!(session.settings()["ingress_pins"], json!({TOKYO: "9002"}));
+    assert_eq!(std::fs::read(session.paths().settings).unwrap(), before);
 
     assert_eq!(
         session.ok(&["ingress", "auto", TOKYO]),
@@ -277,6 +279,63 @@ fn ingress_pins_follow_core_and_are_saved() {
     );
     assert_eq!(pinned(&session), Value::Null);
     assert!(session.settings().get("ingress_pins").is_none());
+}
+
+#[test]
+fn oversized_choices_leave_the_live_instance_and_saved_settings_unchanged() {
+    let session = Session::new();
+    let mut profile = fixture();
+    let mut settings = ppvpn_cli::settings::Settings::default();
+    // Keep the two original nodes free for edits. Pin 250 additional nodes
+    // with valid 128-byte IDs and keys, shortening one key to fit exactly.
+    for i in 0..250 {
+        let mut node = profile["nodes"][1].clone();
+        let id = format!("n{i:0127}");
+        let key = if i == 0 {
+            format!("k{i:0122}")
+        } else {
+            format!("k{i:0127}")
+        };
+        node["id"] = json!(id);
+        node["ingresses"][0]["endpoint_key"] = json!(key);
+        profile["nodes"].as_array_mut().unwrap().push(node);
+        settings.ingress_pins.insert(id, key);
+    }
+    session.write_profile(&profile);
+    let path = session.paths().settings;
+    settings.save(&path).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    assert_eq!(saved.len(), 64 * 1024);
+    session.ok(&["start"]);
+
+    let edits = [
+        &["mode", "global"][..],
+        &["use", SAN_JOSE],
+        &["ingress", "pin", TOKYO, "9002"],
+    ];
+    for args in edits {
+        let (code, error) = session.run(args);
+        assert_eq!(code, 8, "{args:?}: {error}");
+        assert_eq!(error["code"], "SETTINGS_UNAVAILABLE");
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+    let status = session.ok(&["status"]);
+    assert_eq!(status["routing_mode"], "rules");
+    assert_eq!(status["selected_node_id"], TOKYO);
+    assert_eq!(status["nodes"][0]["node_id"], TOKYO);
+    assert!(status["nodes"][0]["pinned_endpoint_key"].is_null());
+
+    // An edit that frees space still works at the limit. The three choices
+    // now fit and survive a fresh apply from disk.
+    let first = settings.ingress_pins.keys().next().unwrap();
+    session.ok(&["ingress", "auto", first]);
+    for args in edits {
+        session.ok(args);
+    }
+    let status = session.ok(&["start"]);
+    assert_eq!(status["routing_mode"], "global");
+    assert_eq!(status["selected_node_id"], SAN_JOSE);
+    assert_eq!(status["nodes"][0]["pinned_endpoint_key"], "9002");
 }
 
 #[test]
@@ -328,10 +387,15 @@ fn a_mode_change_on_an_expired_profile_fetches_a_new_one() {
     session.write_profile(&short_lived);
     let started = session.ok(&["start"]);
     assert_eq!(started["revision"], short_lived["revision"], "{started}");
+    session.ok(&["ingress", "pin", TOKYO, "9002"]);
 
-    // What the next download returns.
+    // The renewed profile no longer offers the pinned ingress.
     let mut renewed = fixture();
     renewed["revision"] = json!("2026-09-29T00:00:00Z#2");
+    renewed["nodes"][0]["ingresses"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
     session.write_profile(&renewed);
     while now() <= expires {
         std::thread::sleep(Duration::from_millis(200));
@@ -345,6 +409,7 @@ fn a_mode_change_on_an_expired_profile_fetches_a_new_one() {
     assert_eq!(status["revision"], renewed["revision"], "{status}");
     assert_eq!(status["routing_mode"], "global", "{status}");
     assert_eq!(session.settings()["routing_mode"], "global");
+    assert!(session.settings().get("ingress_pins").is_none());
 }
 
 #[test]

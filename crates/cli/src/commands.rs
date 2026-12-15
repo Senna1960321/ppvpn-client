@@ -156,29 +156,27 @@ fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer)
             .map_err(io);
     };
     let _lock = Settings::lock(&paths.config_dir)?;
-    let settings = Settings::load(&paths.settings)?;
-    // A running instance takes the mode first; when it refuses, the saved
-    // mode stays what is live.
-    let applied = match queries::set_routing_mode(&paths, mode) {
+    let mut settings = Settings::load(&paths.settings)?;
+    settings.routing_mode = mode;
+    let change = settings.save_after(&paths.settings, || queries::set_routing_mode(&paths, mode));
+    let applied = match change {
         // The profile the daemon holds is past its expiry: fetch a new one
         // and apply that with the new mode.
         Err(err) if err.code == "PROFILE_EXPIRED" => {
             let config = build_config(env, hooks)?;
-            let mut wanted = settings;
-            wanted.routing_mode = mode;
             runtime()?.block_on(async {
                 let profile = load_profile(env, hooks, &config).await?;
-                let request = apply_request(profile, &wanted, &config);
+                let request = apply_request(profile, &settings, &config);
                 apply_and_start(&Client::new(&paths)?, request, &paths, out).await
             })?;
+            // The new profile may have cleared pins or reset a selection.
+            let mut refreshed = Settings::load(&paths.settings)?;
+            refreshed.routing_mode = mode;
+            refreshed.save(&paths.settings)?;
             true
         }
         other => other?,
     };
-    // Applying may have rewritten the settings (cleared pins, a reset selection).
-    let mut settings = Settings::load(&paths.settings)?;
-    settings.routing_mode = mode;
-    settings.save(&paths.settings)?;
     out.success(
         &json!({"ok": true, "routing_mode": mode.as_str(), "applied": applied}),
         &format!("Routing mode: {}", mode.as_str()),
