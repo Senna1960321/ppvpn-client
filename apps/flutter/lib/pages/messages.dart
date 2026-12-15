@@ -201,6 +201,13 @@ class _List extends StatelessWidget {
         itemCount: view.items.length + 1,
         itemBuilder: (context, index) => index < view.items.length
             ? _Row(
+                // Replacing a row must also retire its pending gestures.
+                key: ValueKey(view.items[index].id),
+                isCurrent: () {
+                  // A response can arrive before the next frame rebuilds the list.
+                  final items = messages.view.value.items;
+                  return index < items.length && items[index].id == view.items[index].id;
+                },
                 message: view.items[index],
                 first: index == 0,
                 now: now,
@@ -330,6 +337,8 @@ class _SeverityBar extends StatelessWidget {
 
 class _Row extends StatelessWidget {
   const _Row({
+    super.key,
+    required this.isCurrent,
     required this.message,
     required this.first,
     required this.now,
@@ -339,11 +348,16 @@ class _Row extends StatelessWidget {
   });
 
   final rust.UiMessage message;
+  final bool Function() isCurrent;
   final bool first;
   final DateTime now;
   final VoidCallback onOpen;
   final VoidCallback onMarkRead;
   final VoidCallback onLink;
+
+  VoidCallback _ifCurrent(VoidCallback action) => () {
+    if (isCurrent()) action();
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -356,7 +370,7 @@ class _Row extends StatelessWidget {
     final time = relativeTime(_parse(message.createdAt), now);
     return Pressable(
       radius: 0,
-      onPress: onOpen,
+      onPress: _ifCurrent(onOpen),
       label: [if (unread) s('unread'), message.title, type, ?severity, time].join(', '),
       builder: (context, hovered) => AnimatedContainer(
         duration: Tokens.motion(context, Tokens.motionFast),
@@ -440,7 +454,7 @@ class _Row extends StatelessWidget {
                                   height: Tokens.smallButtonHeight,
                                   fontSize: 12,
                                   label: '${s('viewDetails')} ↗',
-                                  onPress: onLink,
+                                  onPress: _ifCurrent(onLink),
                                 ),
                               const Spacer(),
                               if (unread && hovered)
@@ -450,7 +464,7 @@ class _Row extends StatelessWidget {
                                   fontSize: 12,
                                   icon: AppIcons.check,
                                   label: s('markRead'),
-                                  onPress: onMarkRead,
+                                  onPress: _ifCurrent(onMarkRead),
                                 ),
                               const SizedBox(width: 4),
                               Icon(AppIcons.chevronRight, size: 16, color: t.t3),
