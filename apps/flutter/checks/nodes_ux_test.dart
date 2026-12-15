@@ -27,8 +27,16 @@ class _NodesUxApi implements RustLibApi {
     if (pending != null) await pending.future;
   }
 
+  int _batch = 0;
+
   @override
-  Future<void> crateApiProbeAll({required rust.UiProbeMethod method}) async {
+  int crateApiBeginProbe() => ++_batch;
+
+  @override
+  Future<void> crateApiProbeAll({
+    required rust.UiProbeMethod method,
+    required int batch,
+  }) async {
     probeMethods.add(method);
     final pending = pendingProbe;
     if (pending != null) await pending.future;

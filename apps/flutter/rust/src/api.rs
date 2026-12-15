@@ -154,6 +154,8 @@ pub enum UiProbeMethod {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiProbe {
+    /// Test All invocation from [`begin_probe`].
+    pub batch: i64,
     pub node_id: String,
     pub success: bool,
     pub latency_ms: Option<u32>,
@@ -269,12 +271,25 @@ pub async fn pin_ingress(node_id: String, endpoint_key: Option<String>) -> Resul
         .await
 }
 
+/// Reserve the next Test All invocation before queuing its async work. The
+/// sequence belongs to the running client, even when Dart restarts.
+#[frb(sync)]
+pub fn begin_probe() -> Result<i64, String> {
+    Ok(bridge::get()?.events.begin_probe())
+}
+
 /// Tests every node; results arrive in [`next_events`]. Fails until the
 /// standard-mode core is ready.
-pub async fn probe_all(method: UiProbeMethod) -> Result<(), String> {
+pub async fn probe_all(method: UiProbeMethod, batch: i64) -> Result<(), String> {
+    let bridge = bridge::get()?;
     let method = bridge::probe_method(method);
-    bridge::get()?
-        .call(move |client| async move { client.probe(method, Vec::new()).await })
+    bridge
+        .call(move |client| async move {
+            bridge
+                .events
+                .run_probe(batch, client.probe(method, Vec::new()))
+                .await
+        })
         .await
 }
 

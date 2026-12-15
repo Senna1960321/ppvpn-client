@@ -18,7 +18,7 @@ ppvpn-desktop = { path = "../../../crates/desktop" }
 flutter_rust_bridge = "=2.13.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing = "0.1"
 
 # The saved sign-in in the app's Keychain (credentials.rs, #473).
