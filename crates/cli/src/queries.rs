@@ -114,12 +114,13 @@ pub fn use_node(env: &Env, out: &mut Printer, node_id: &str) -> Result<()> {
     let _lock = Settings::lock(&paths.config_dir)?;
     let client = connect(&paths)?;
     let mut settings = Settings::load(&paths.settings)?;
-    runtime()?.block_on(client.call(Call::SelectNode {
-        node_id: node_id.to_string(),
-    }))?;
     // Core does not persist the selection: the next apply passes it.
     settings.selected_node_id = Some(node_id.to_string());
-    settings.save(&paths.settings)?;
+    settings.save_after(&paths.settings, || {
+        runtime()?.block_on(client.call(Call::SelectNode {
+            node_id: node_id.to_string(),
+        }))
+    })?;
     out.success(
         &json!({"ok": true, "selected_node_id": node_id}),
         &format!("Selected node: {node_id} (new connections use it)"),
@@ -499,10 +500,6 @@ pub fn pin(env: &Env, out: &mut Printer, node_id: &str, endpoint_key: Option<&st
     let _lock = Settings::lock(&paths.config_dir)?;
     let client = connect(&paths)?;
     let mut settings = Settings::load(&paths.settings)?;
-    runtime()?.block_on(client.call(Call::PinIngress {
-        node_id: node_id.to_string(),
-        endpoint_key: endpoint_key.map(str::to_string),
-    }))?;
     // Core does not persist pins: the next apply passes them.
     let human = match endpoint_key {
         Some(key) => {
@@ -516,7 +513,12 @@ pub fn pin(env: &Env, out: &mut Printer, node_id: &str, endpoint_key: Option<&st
             format!("Node {node_id}: automatic ingress failover")
         }
     };
-    settings.save(&paths.settings)?;
+    settings.save_after(&paths.settings, || {
+        runtime()?.block_on(client.call(Call::PinIngress {
+            node_id: node_id.to_string(),
+            endpoint_key: endpoint_key.map(str::to_string),
+        }))
+    })?;
     out.success(
         &json!({"ok": true, "node_id": node_id, "pinned_endpoint_key": endpoint_key}),
         &human,

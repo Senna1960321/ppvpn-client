@@ -108,6 +108,16 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_after(path, || Ok(()))
+    }
+
+    /// Check the exact bytes before changing the daemon. Only replace the
+    /// saved choices if the live change succeeds.
+    pub(crate) fn save_after<T>(
+        &self,
+        path: &Path,
+        apply: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let unwritable = |err: io::Error| {
             CliError::environment(
                 "SETTINGS_UNAVAILABLE",
@@ -132,7 +142,9 @@ impl Settings {
                 data.push(b'\n');
             }
         }
-        write_private_file(path, &data).map_err(unwritable)
+        let result = apply()?;
+        write_private_file(path, &data).map_err(unwritable)?;
+        Ok(result)
     }
 }
 
