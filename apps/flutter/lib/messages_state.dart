@@ -66,6 +66,7 @@ class _ReadChanges {
   _ReadChanges(this.confirmed);
 
   bool confirmed;
+  int confirmedOperation = 0;
   final pending = <({int operation, bool read})>[];
 }
 
@@ -144,19 +145,43 @@ class MessagesState {
   Future<void> _reload() async {
     if (fixed) return;
     final generation = ++_generation;
+    final operationAtStart = _readOperation;
     view.value = view.value.copyWith(loading: true, loadingMore: false, failed: false);
     try {
       final page = await rust.notifications(page: 1, pageSize: pageSize);
       if (generation != _generation) return;
       _pages = 1;
-      _readChanges = Expando<_ReadChanges>();
-      view.value = MessagesView(items: page.items, total: page.total, loaded: true);
+      final items = _refreshedItems(page.items, operationAtStart);
+      view.value = MessagesView(items: items, total: page.total, loaded: true);
     } catch (error) {
       if (generation != _generation) return;
       debugPrint('notifications: $error');
       _failedMore = false;
       view.value = view.value.copyWith(loading: false, failed: true);
     }
+  }
+
+  // The old rows stay interactive during a refresh. A page supersedes
+  // earlier writes, but not choices made after its request started.
+  List<rust.UiMessage> _refreshedItems(List<rust.UiMessage> items, int operationAtStart) {
+    final previous = _readChanges;
+    _readChanges = Expando<_ReadChanges>();
+    if (operationAtStart == _readOperation) return items;
+
+    // Match only within this accepted reload. Keep the new row's content
+    // and use its read flag for rollback unless a newer write succeeded.
+    final byId = {
+      for (final row in view.value.items)
+        if (previous[row] case final changes?) row.id: changes,
+    };
+    return items.map((row) {
+      final old = byId[row.id];
+      if (old == null) return row;
+      final baseline = old.confirmedOperation > operationAtStart ? old.confirmed : row.read;
+      final changes = _ReadChanges(baseline)
+        ..pending.addAll(old.pending.where((change) => change.operation > operationAtStart));
+      return _applyRead(row, changes);
+    }).toList();
   }
 
   /// The next page, when there is one and nothing else loads (the one
@@ -256,8 +281,13 @@ class MessagesState {
   rust.UiMessage _optimisticRead(rust.UiMessage message, int operation, bool read) {
     final changes = _readChanges[message] ?? _ReadChanges(message.read);
     changes.pending.add((operation: operation, read: read));
+    return _applyRead(message, changes);
+  }
+
+  rust.UiMessage _applyRead(rust.UiMessage message, _ReadChanges changes, {bool keepConfirmed = false}) {
+    final read = changes.pending.lastOrNull?.read ?? changes.confirmed;
     final updated = _withRead(message, read);
-    _readChanges[updated] = changes;
+    if (changes.pending.isNotEmpty || keepConfirmed) _readChanges[updated] = changes;
     return updated;
   }
 
@@ -273,15 +303,14 @@ class MessagesState {
         // when their requests complete afterwards. Later pending actions
         // still win; if they fail, this becomes their rollback baseline.
         changes.confirmed = changes.pending[index].read;
+        changes.confirmedOperation = operation;
         changes.pending.removeRange(0, index + 1);
       } else {
         changes.pending.removeAt(index);
       }
-      final read = changes.pending.isEmpty ? changes.confirmed : changes.pending.last.read;
-      final updated = _withRead(message, read);
-      if (changes.pending.isNotEmpty) _readChanges[updated] = changes;
       changed = true;
-      return updated;
+      // A successful write can finish before the page that predates it.
+      return _applyRead(message, changes, keepConfirmed: view.value.loading && changes.confirmedOperation != 0);
     }).toList();
     if (changed) view.value = view.value.copyWith(items: items);
   }
