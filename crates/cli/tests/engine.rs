@@ -572,6 +572,54 @@ fn traffic_answers_with_a_reading_taken_after_the_question() {
 }
 
 #[test]
+fn saved_choices_release_the_lock_before_writing_the_result() {
+    // A slow pipe can block Write indefinitely. Check inside the writer
+    // instead of racing a second process against a timeout.
+    struct Output(PathBuf, Vec<u8>);
+    impl std::io::Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let lock = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&self.0)?;
+            lock.try_lock()
+                .expect("settings lock still held during stdout");
+            self.1.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let session = Session::new();
+    session.write_profile(&fixture());
+    session.ok(&["start"]);
+    for args in [
+        &["mode", "global"][..],
+        &["use", SAN_JOSE],
+        &["ingress", "pin", TOKYO, "9002"],
+        &["ingress", "auto", TOKYO],
+    ] {
+        let mut out = Output(session.paths().config_dir.join("settings.lock"), Vec::new());
+        let argv: Vec<_> = ["ppvpn", "--json"]
+            .iter()
+            .chain(args)
+            .map(|s| (*s).into())
+            .collect();
+        let code = ppvpn_cli::run_with(
+            &argv,
+            &session.env(),
+            &session.hooks,
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(code, 0, "{args:?}");
+        assert_eq!(serde_json::from_slice::<Value>(&out.1).unwrap()["ok"], true);
+    }
+}
+
+#[test]
 fn concurrent_choices_survive_the_next_start() {
     let session = Session::new();
     session.write_profile(&fixture());

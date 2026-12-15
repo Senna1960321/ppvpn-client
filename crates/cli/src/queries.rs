@@ -111,7 +111,7 @@ fn nodes_text(data: &Value) -> String {
 
 pub fn use_node(env: &Env, out: &mut Printer, node_id: &str) -> Result<()> {
     let paths = Paths::resolve(env)?;
-    let _lock = Settings::lock(&paths.config_dir)?;
+    let lock = Settings::lock(&paths.config_dir)?;
     let client = connect(&paths)?;
     let mut settings = Settings::load(&paths.settings)?;
     // Core does not persist the selection: the next apply passes it.
@@ -121,6 +121,7 @@ pub fn use_node(env: &Env, out: &mut Printer, node_id: &str) -> Result<()> {
             node_id: node_id.to_string(),
         }))
     })?;
+    drop(lock);
     out.success(
         &json!({"ok": true, "selected_node_id": node_id}),
         &format!("Selected node: {node_id} (new connections use it)"),
@@ -497,7 +498,7 @@ fn ingress_text(nodes: &[Value]) -> String {
 /// Pins a node to one ingress, or back to automatic failover with `None`.
 pub fn pin(env: &Env, out: &mut Printer, node_id: &str, endpoint_key: Option<&str>) -> Result<()> {
     let paths = Paths::resolve(env)?;
-    let _lock = Settings::lock(&paths.config_dir)?;
+    let lock = Settings::lock(&paths.config_dir)?;
     let client = connect(&paths)?;
     let mut settings = Settings::load(&paths.settings)?;
     // Core does not persist pins: the next apply passes them.
@@ -519,6 +520,7 @@ pub fn pin(env: &Env, out: &mut Printer, node_id: &str, endpoint_key: Option<&st
             endpoint_key: endpoint_key.map(str::to_string),
         }))
     })?;
+    drop(lock);
     out.success(
         &json!({"ok": true, "node_id": node_id, "pinned_endpoint_key": endpoint_key}),
         &human,

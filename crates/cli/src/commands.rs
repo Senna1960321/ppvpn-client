@@ -155,7 +155,7 @@ fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer)
             )
             .map_err(io);
     };
-    let _lock = Settings::lock(&paths.config_dir)?;
+    let lock = Settings::lock(&paths.config_dir)?;
     let mut settings = Settings::load(&paths.settings)?;
     settings.routing_mode = mode;
     let change = settings.save_after(&paths.settings, || queries::set_routing_mode(&paths, mode));
@@ -177,6 +177,7 @@ fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer)
         }
         other => other?,
     };
+    drop(lock); // Writing to a pipe can block indefinitely.
     out.success(
         &json!({"ok": true, "routing_mode": mode.as_str(), "applied": applied}),
         &format!("Routing mode: {}", mode.as_str()),
