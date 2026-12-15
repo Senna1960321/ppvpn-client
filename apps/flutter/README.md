@@ -16,6 +16,10 @@ and current device-validation scope are described in
   backend pushes as notifications while the app is closed, on Windows and
   Linux (macOS keeps the Swift agent). It replaces the .NET agents and
   reads the app's data directory (`rust/src/dirs.rs`, compiled into both).
+- `lib/app_state.dart` consumes the bridge's event stream. Each Test All
+  action reserves a batch number in Rust before starting the async work.
+  A new test or a change of the running core cancels the previous batch.
+  The UI checks that number again when applying queued latency results.
 - `lib/theme.dart`: every design token in one place: the unified design
   signed off on #387 (2026-10-20). It covers colours for light and dark,
   shadows, type, sizes and radii, with pixel values from the design sources.

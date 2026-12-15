@@ -249,6 +249,12 @@ class AppState with WidgetsBindingObserver {
   bool _stopped = false;
   String? _revision;
   int? _proxyGeneration;
+  int? _probeBatch;
+
+  void _discardProbes() {
+    _probeBatch = null;
+    latency.value = const {};
+  }
 
   Future<void> _pump() async {
     while (!_stopped) {
@@ -287,8 +293,12 @@ class AppState with WidgetsBindingObserver {
         }
       }
       if (events.probes.isNotEmpty) {
-        final map = Map.of(latency.value);
+        // Results may already have left the bridge when another test starts
+        // or a coalesced snapshot replaces the profile in this very event.
+        Map<String, Latency>? map;
         for (final probe in events.probes) {
+          if (probe.batch != _probeBatch || !latency.value.containsKey(probe.nodeId)) continue;
+          map ??= Map.of(latency.value);
           final ms = probe.latencyMs;
           map[probe.nodeId] = probe.success && ms != null
               ? LatencyMs(ms)
@@ -296,7 +306,7 @@ class AppState with WidgetsBindingObserver {
               ? const LatencyTimeout()
               : const LatencyFailed();
         }
-        latency.value = map;
+        if (map != null) latency.value = map;
       }
     }
   }
@@ -337,6 +347,9 @@ class AppState with WidgetsBindingObserver {
   }
 
   void _refreshNodes(rust.UiSnapshot next) {
+    if (next.profileRevision != _revision || next.localProxyGeneration != _proxyGeneration) {
+      _discardProbes();
+    }
     if (next.profileRevision != _revision) {
       _revision = next.profileRevision;
       try {
@@ -385,6 +398,7 @@ class AppState with WidgetsBindingObserver {
   Future<void> signOut() {
     // The event pump can coalesce logout and a same-name login. Discard the old
     // account's choices synchronously, before waiting for Rust or the network.
+    _discardProbes();
     _clearTeams();
     return _run(rust.signOut);
   }
@@ -452,14 +466,16 @@ class AppState with WidgetsBindingObserver {
   }
 
   Future<void> testAll(rust.UiProbeMethod method) async {
-    // Each batch owns only its pending markers; results and later batches
-    // must survive a late failure of this request.
-    final pending = LatencyTesting();
-    latency.value = {for (final node in nodes.value) node.id: pending};
+    // The final results may arrive in nextEvents after probeAll returns.
     await _run(() async {
+      final batch = rust.beginProbe();
+      _probeBatch = batch;
+      final pending = LatencyTesting();
+      latency.value = {for (final node in nodes.value) node.id: pending};
       try {
-        await rust.probeAll(method: method);
+        await rust.probeAll(method: method, batch: batch);
       } catch (_) {
+        if (batch != _probeBatch) return;
         latency.value = {
           for (final entry in latency.value.entries)
             entry.key: identical(entry.value, pending)
@@ -475,6 +491,7 @@ class AppState with WidgetsBindingObserver {
   void stop() {
     if (_stopped) return;
     _stopped = true;
+    _probeBatch = null;
     _proxyGeneration = null;
     proxies.value = const {};
     if (_observingLifecycle) {
