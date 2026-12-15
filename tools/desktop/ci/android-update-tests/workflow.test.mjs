@@ -1,12 +1,44 @@
 // Run the actual release predicates with GitHub's expression implementation.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { data, Evaluator, Lexer, Parser } from "@actions/expressions";
 import { truthy } from "@actions/expressions/result";
 import { parse } from "yaml";
 
 const { jobs } = parse(readFileSync(new URL("../../../../.github/workflows/release.yml", import.meta.url), "utf8"));
+
+test("the shared release counter accepts padded decimal offsets and rejects overflow", t => {
+  const directory = mkdtempSync(join(tmpdir(), "release-counter-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const script = jobs.prepare.steps.find(step => step.id === "resolve").run;
+  for (const [offset, expected] of [
+    ["0", 1], ["0100", 101], ["008", 9], ["00065534", 65535],
+    ["065535", null], ["18446744073709551617", null], ["-1", null], ["1x", null],
+  ]) {
+    const output = join(directory, "output");
+    rmSync(output, { force: true });
+    const result = spawnSync("bash", ["-e", "-c", script], {
+      cwd: directory, encoding: "utf8",
+      env: {
+        PATH: process.env.PATH, EVENT: "push", REHEARSAL: "false",
+        BUILD_OFFSET: offset, RUN_NUMBER: "1",
+        GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: join(directory, "summary"),
+      },
+    });
+    if (result.error) throw result.error;
+    if (expected === null) {
+      assert.equal(result.status, 1, offset);
+      assert.throws(() => readFileSync(output), { code: "ENOENT" });
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(output, "utf8").match(/^build_number=(.*)$/m)?.[1], String(expected), offset);
+    }
+  }
+});
 
 function values() {
   const needs = Object.fromEntries(jobs["release-files"].needs.map(name => [name, { result: "success" }]));

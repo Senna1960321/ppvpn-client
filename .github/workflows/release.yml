@@ -140,14 +140,16 @@ jobs:
           BUILD_OFFSET: ${{ vars.DESKTOP_BUILD_OFFSET || '0' }}
         run: |
           set -eu
-          if ! printf '%s' "$BUILD_OFFSET" | grep -Eq '^[0-9]+$'; then
-            echo "the variable DESKTOP_BUILD_OFFSET must be a number" >&2
+          # Limit significant digits before Bash arithmetic can wrap, and
+          # force decimal so a padded offset is never interpreted as octal.
+          if [[ ! $BUILD_OFFSET =~ ^0*[0-9]{1,5}$ ]]; then
+            echo "DESKTOP_BUILD_OFFSET must be a decimal integer from 0 to 65535" >&2
             exit 1
           fi
           # One counter for every platform and channel: this workflow's run
           # number over the offset. It must only ever grow, so no other
           # workflow may publish.
-          build=$((BUILD_OFFSET + RUN_NUMBER))
+          build=$((10#$BUILD_OFFSET + RUN_NUMBER))
           if [ "$build" -gt 65535 ]; then
             echo "build number $build exceeds 65535" >&2
             exit 1
