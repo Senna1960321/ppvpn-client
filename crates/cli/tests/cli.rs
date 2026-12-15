@@ -164,6 +164,8 @@ fn arguments_are_checked_before_anything_else() {
         &["proxy", "credential", "a", "b"],
         &["proxy", "credential", " "],
         &["probe"],
+        &["--json", "probe", ""],
+        &["--json", "probe", "  ", "--type", "availability"],
         &["probe", "a", "b"],
         &["probe", "node", "--all"],
         &["probe", "--all", "--type", "availability"],
@@ -172,6 +174,13 @@ fn arguments_are_checked_before_anything_else() {
         &["probe", "--all", "--timeout", "0s"],
         &["probe", "--all", "--timeout", "0.5ms"],
         &["probe", "--all", "--timeout", "soon"],
+        &[
+            "--json",
+            "probe",
+            "--all",
+            "--timeout",
+            "10000000000000000000s10000000000000000000s",
+        ],
         &["probe", "--all", "--concurrency", "0"],
         &["probe", "--all", "--concurrency", "33"],
         &["mode", "rules", "global"],
@@ -192,7 +201,10 @@ fn arguments_are_checked_before_anything_else() {
     for args in cases {
         let out = run(args);
         assert_eq!(out.code, 2, "{args:?}: {} {}", out.stdout, out.stderr);
-        if args.first() != Some(&"--json") {
+        if args.first() == Some(&"--json") {
+            assert_eq!(out.json()["code"], "INVALID_ARGUMENT", "{args:?}");
+            assert!(out.stderr.is_empty(), "{args:?}: {}", out.stderr);
+        } else {
             assert!(
                 out.stdout.is_empty(),
                 "{args:?} wrote to stdout: {:?}",
