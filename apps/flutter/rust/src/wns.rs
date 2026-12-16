@@ -146,7 +146,6 @@ pub(crate) fn remove_legacy_agent_files(data_dir: &str) {
 #[cfg(windows)]
 mod win {
     use std::ffi::OsStr;
-    use std::future::IntoFuture;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -251,15 +250,24 @@ mod win {
     async fn request_channel() -> Result<(String, i64), String> {
         let op = PushNotificationChannelManager::CreatePushNotificationChannelForApplicationAsync()
             .map_err(|error| format!("create channel failed: {error}"))?;
-        let cancel_handle = op.clone();
-        let channel = match tokio::time::timeout(CHANNEL_TIMEOUT, op.into_future()).await {
-            Ok(Ok(channel)) => channel,
-            Ok(Err(error)) => return Err(format!("WinRT error: {error}")),
-            Err(_) => {
-                let _ = cancel_handle.Cancel();
+        let deadline = tokio::time::Instant::now() + CHANNEL_TIMEOUT;
+        loop {
+            let status = op
+                .Status()
+                .map_err(|error| format!("query channel status failed: {error}"))?;
+            // WinRT Windows.Foundation.AsyncStatus: 0 = Started.
+            if status.0 != 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = op.Cancel();
                 return Err(format!("timed out after {}s", CHANNEL_TIMEOUT.as_secs()));
             }
-        };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let channel = op
+            .GetResults()
+            .map_err(|error| format!("WinRT error: {error}"))?;
         let uri = channel
             .Uri()
             .map_err(|error| format!("read URI failed: {error}"))?
