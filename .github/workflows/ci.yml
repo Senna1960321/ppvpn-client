@@ -1264,7 +1264,7 @@ jobs:
     # The Flutter app's iOS target (#448): the bridge as a static library
     # for Apple silicon's simulator (BoringSSL built from source: btls has
     # no iOS prebuilts), the app (debug, unsigned), and the app started on
-    # an iPhone simulator. No packet tunnel yet (#448 step 2). Its Rust
+    # an iPhone simulator. The extension links against the simulator slice. Its Rust
     # cache is the macOS jobs' (key macos, release.yml's cache-macos): with
     # the codegen's cargo expand, BoringSSL and the bridge for the simulator.
     name: ios
@@ -1284,7 +1284,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: tools/ci-changes.sh >> "$GITHUB_OUTPUT"
+        run: tools/ci-changes.sh ios >> "$GITHUB_OUTPUT"
       - name: Xcode 26
         if: steps.scope.outputs.flutter == 'true'
         run: |

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # What a pull request or a main push changes: prints `name=true|false` lines
 # for $GITHUB_OUTPUT. The Flutter matrix passes its runner OS as argument 1.
+# The simulator job passes ios to include its XCFramework and header inputs.
 #   code  anything outside docs/ and Markdown. ci.yml's jobs skip their
 #         build and test steps when it is false (the jobs still run and
 #         report, so a docs-only pull request passes quickly).
@@ -104,6 +105,12 @@ while IFS= read -r f; do
       case ${RUNNER_OS:-} in
         macOS | Windows) desktop_fixture=true ;;
       esac
+      ;;
+    # The device-only job does not link the simulator slice or check
+    # the tunnel header against the extension's exported symbols.
+    crates/tunnel-host/include/ppvpn_tunnel.h | crates/tunnel-host/scripts/build-xcframework.sh)
+      code=true
+      if [[ ${1:-} == ios ]]; then flutter=true; fi
       ;;
     apps/flutter/rust/* | apps/flutter/push-agent/*) flutter=true code=true ;;
     apps/flutter/*) flutter=true ;;
