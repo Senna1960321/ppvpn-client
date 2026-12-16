@@ -44,7 +44,7 @@ String logFileName(LogKind kind, LogDay day, DateTime nowUtc) {
 
 /// Follows one file. Each [poll] reads what was appended since the previous
 /// one and returns its complete lines. Bounded: a read takes at most
-/// [maxRead] bytes (older ones are skipped), an unfinished line is kept up
+/// [maxRead] bytes plus a boundary byte when skipping ahead. A partial line is kept up
 /// to [maxCarry] bytes, and a line is cut at [maxLine] characters.
 class LogTail {
   LogTail(this.path);
@@ -57,6 +57,14 @@ class LogTail {
 
   int _offset = 0;
   Uint8List _carry = Uint8List(0);
+  // A record that was skipped or already emitted truncated can span polls.
+  bool _discardUntilNewline = false;
+
+  void _rewind() {
+    _offset = 0;
+    _carry = Uint8List(0);
+    _discardUntilNewline = false;
+  }
 
   /// The lines added since the previous call; [reset] when the file got
   /// shorter or disappeared: what was shown before is gone.
@@ -66,19 +74,25 @@ class LogTail {
     final Uint8List bytes;
     var reset = false;
     var start = 0;
+    var discard = _discardUntilNewline;
     try {
       final length = await file.length();
       if (length < _offset) {
-        _offset = 0;
-        _carry = Uint8List(0);
+        _rewind();
+        discard = false;
         reset = true;
       }
       if (length == _offset) return (lines: none, reset: reset);
       start = math.max(_offset, length - maxRead);
-      if (start > _offset) _carry = Uint8List(0);
       final raf = await file.open();
       try {
-        await raf.setPosition(start);
+        if (start > _offset) {
+          // The window may start exactly at the start of a record.
+          await raf.setPosition(start - 1);
+          discard = await raf.readByte() != 10;
+        } else {
+          await raf.setPosition(start);
+        }
         bytes = await raf.read(length - start);
       } finally {
         await raf.close();
@@ -86,20 +100,20 @@ class LogTail {
     } on PathNotFoundException {
       // The previous file is gone. A replacement at this path starts at zero.
       reset = reset || _offset != 0;
-      _offset = 0;
-      _carry = Uint8List(0);
+      _rewind();
       return (lines: none, reset: reset);
     } on FileSystemException {
       // For a transient read error, keep the cursor and the displayed lines.
       return (lines: none, reset: reset);
     }
-    final skipped = start > _offset;
+    if (start > _offset) _carry = Uint8List(0);
     _offset = start + bytes.length;
     var from = 0;
-    if (skipped && start > 0) {
-      // Skipped ahead: the first line is a part; drop it.
+    _discardUntilNewline = discard;
+    if (_discardUntilNewline) {
       final newline = bytes.indexOf(10);
       if (newline < 0) return (lines: none, reset: reset);
+      _discardUntilNewline = false;
       from = newline + 1;
     }
     final lines = <String>[];
@@ -117,6 +131,7 @@ class LogTail {
       if (_carry.length > maxCarry) {
         lines.add(_decode(_carry));
         _carry = Uint8List(0);
+        _discardUntilNewline = true;
       }
     }
     return (lines: lines, reset: reset);
