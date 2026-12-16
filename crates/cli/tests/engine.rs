@@ -572,7 +572,7 @@ fn traffic_answers_with_a_reading_taken_after_the_question() {
 }
 
 #[test]
-fn saved_choices_release_the_lock_before_writing_the_result() {
+fn saved_choices_release_the_lock_before_writing_warnings_and_results() {
     // A slow pipe can block Write indefinitely. Check inside the writer
     // instead of racing a second process against a timeout.
     struct Output(PathBuf, Vec<u8>);
@@ -583,7 +583,7 @@ fn saved_choices_release_the_lock_before_writing_the_result() {
                 .write(true)
                 .open(&self.0)?;
             lock.try_lock()
-                .expect("settings lock still held during stdout");
+                .expect("settings lock still held during output");
             self.1.write(bytes)
         }
 
@@ -594,14 +594,23 @@ fn saved_choices_release_the_lock_before_writing_the_result() {
 
     let session = Session::new();
     session.write_profile(&fixture());
-    session.ok(&["start"]);
+    // Start will warn about both the obsolete pin and the missing node.
+    let mut settings = ppvpn_cli::settings::Settings {
+        selected_node_id: Some("removed-node".into()),
+        ..Default::default()
+    };
+    settings.ingress_pins.insert(TOKYO.into(), "absent".into());
+    settings.save(&session.paths().settings).unwrap();
     for args in [
-        &["mode", "global"][..],
+        &["start"][..],
+        &["mode", "global"],
         &["use", SAN_JOSE],
         &["ingress", "pin", TOKYO, "9002"],
         &["ingress", "auto", TOKYO],
     ] {
-        let mut out = Output(session.paths().config_dir.join("settings.lock"), Vec::new());
+        let output = || Output(session.paths().config_dir.join("settings.lock"), Vec::new());
+        let mut out = output();
+        let mut warnings = output();
         let argv: Vec<_> = ["ppvpn", "--json"]
             .iter()
             .chain(args)
@@ -612,10 +621,18 @@ fn saved_choices_release_the_lock_before_writing_the_result() {
             &session.env(),
             &session.hooks,
             &mut out,
-            &mut Vec::new(),
+            &mut warnings,
         );
         assert_eq!(code, 0, "{args:?}");
         assert_eq!(serde_json::from_slice::<Value>(&out.1).unwrap()["ok"], true);
+        if args == ["start"] {
+            let text = String::from_utf8(warnings.1).unwrap();
+            let mut lines = text.lines();
+            assert!(lines.next().unwrap().contains("ingress absent"));
+            assert!(lines.next().unwrap().contains("selected node"));
+            assert_eq!(session.settings()["selected_node_id"], TOKYO);
+            assert!(session.settings().get("ingress_pins").is_none());
+        }
     }
 }
 

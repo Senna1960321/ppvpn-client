@@ -159,6 +159,7 @@ fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer)
     let mut settings = Settings::load(&paths.settings)?;
     settings.routing_mode = mode;
     let change = settings.save_after(&paths.settings, || queries::set_routing_mode(&paths, mode));
+    let mut warnings = Vec::new();
     let applied = match change {
         // The profile the daemon holds is past its expiry: fetch a new one
         // and apply that with the new mode.
@@ -167,17 +168,18 @@ fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer)
             runtime()?.block_on(async {
                 let profile = load_profile(env, hooks, &config).await?;
                 let request = apply_request(profile, &settings, &config);
-                apply_and_start(&Client::new(&paths)?, request, &paths, out).await
-            })?;
-            // The new profile may have cleared pins or reset a selection.
-            let mut refreshed = Settings::load(&paths.settings)?;
-            refreshed.routing_mode = mode;
-            refreshed.save(&paths.settings)?;
-            true
+                apply_and_start(&Client::new(&paths)?, request, &paths, &mut warnings).await?;
+                // The new profile may have cleared pins or reset a selection.
+                let mut refreshed = Settings::load(&paths.settings)?;
+                refreshed.routing_mode = mode;
+                refreshed.save(&paths.settings)?;
+                Ok(true)
+            })
         }
-        other => other?,
+        other => other,
     };
-    drop(lock); // Writing to a pipe can block indefinitely.
+    unlock_and_warn(lock, warnings, out);
+    let applied = applied?;
     out.success(
         &json!({"ok": true, "routing_mode": mode.as_str(), "applied": applied}),
         &format!("Routing mode: {}", mode.as_str()),
@@ -301,12 +303,21 @@ fn apply_request(
     request
 }
 
+// A slow stderr pipe can block just like stdout. Defer even the first
+// warning until the live change and its saved choices are finished.
+fn unlock_and_warn(lock: SettingsLock, warnings: Vec<String>, out: &mut Printer<'_>) {
+    drop(lock);
+    for warning in warnings {
+        let _ = out.progress(&warning);
+    }
+}
+
 /// Applies and starts, then records what core cleared or reset.
 async fn apply_and_start(
     client: &Client,
     request: ppvpn_core::ApplyRequest,
     paths: &Paths,
-    out: &mut Printer<'_>,
+    warnings: &mut Vec<String>,
 ) -> Result<Value> {
     let result = client.call(Call::Apply(request)).await?;
     let mut settings = Settings::load(&paths.settings)?;
@@ -317,7 +328,7 @@ async fn apply_and_start(
             {
                 if settings.ingress_pins.remove(node).is_some() {
                     changed = true;
-                    let _ = out.progress(&format!(
+                    warnings.push(format!(
                         "Warning: ingress {key} of node {node} is no longer in the profile; the node is back to automatic failover."
                     ));
                 }
@@ -327,7 +338,7 @@ async fn apply_and_start(
     if result["selection_reset"].as_bool() == Some(true) {
         settings.selected_node_id = result["selected_node_id"].as_str().map(str::to_string);
         changed = true;
-        let _ = out.progress("Warning: the selected node is no longer in the profile; using the profile's default node.");
+        warnings.push("Warning: the selected node is no longer in the profile; using the profile's default node.".into());
     }
     if changed {
         settings.save(&paths.settings)?;
@@ -397,11 +408,13 @@ fn start(
             return start_foreground(bound, &paths, request, lock, out).await;
         }
         let (client, launched) = client::connect_or_launch(&paths).await?;
-        match apply_and_start(&client, request, &paths, out).await {
+        let mut warnings = Vec::new();
+        match apply_and_start(&client, request, &paths, &mut warnings).await {
             Ok(status) => print_started(
                 status,
                 client::running_daemon(&paths).map(|r| r.pid),
                 lock,
+                warnings,
                 out,
             ),
             Err(err) => {
@@ -409,6 +422,7 @@ fn start(
                 if launched {
                     let _ = stop_daemon(&paths).await;
                 }
+                unlock_and_warn(lock, warnings, out);
                 Err(err)
             }
         }
@@ -419,10 +433,10 @@ fn print_started(
     status: Value,
     pid: Option<u32>,
     lock: SettingsLock,
+    warnings: Vec<String>,
     out: &mut Printer<'_>,
 ) -> Result<()> {
-    // The settings are committed. A full output pipe must not block edits.
-    drop(lock);
+    unlock_and_warn(lock, warnings, out);
     let (value, human) = status_output(status, pid);
     out.success(&value, &human).map_err(output_error)
 }
@@ -436,15 +450,23 @@ async fn start_foreground(
 ) -> Result<()> {
     let serve = tokio::spawn(daemon.serve(listener));
     let client = Client::new(paths)?;
-    let result = match apply_and_start(&client, request, paths, out).await {
-        Ok(status) => print_started(status, Some(std::process::id()), lock, out),
-        Err(err) => Err(err),
+    let shutdown = |task| async {
+        let _ = client.call(Call::Shutdown).await;
+        let _ = task.await;
     };
-    if let Err(err) = result {
+    let mut warnings = Vec::new();
+    let status = match apply_and_start(&client, request, paths, &mut warnings).await {
+        Ok(status) => status,
+        Err(err) => {
+            shutdown(serve).await;
+            unlock_and_warn(lock, warnings, out);
+            return Err(err);
+        }
+    };
+    if let Err(err) = print_started(status, Some(std::process::id()), lock, warnings, out) {
         // A failed result write also ends this foreground process. Let the
         // daemon shut down and clean up before returning the original error.
-        let _ = client.call(Call::Shutdown).await;
-        let _ = serve.await;
+        shutdown(serve).await;
         return Err(err);
     }
     serve
@@ -750,7 +772,7 @@ mod tests {
         let paths = Paths::resolve(&env).unwrap();
         paths.ensure().unwrap();
         let lock = Settings::lock(&paths.config_dir).unwrap();
-        let mut pipe = ClosedPipe {
+        let closed_pipe = || ClosedPipe {
             lock: std::fs::File::options()
                 .read(true)
                 .write(true)
@@ -758,6 +780,8 @@ mod tests {
                 .unwrap(),
             unlocked: false,
         };
+        let mut pipe = closed_pipe();
+        let mut warnings = closed_pipe();
         let engine = ppvpn_core::internal::engine_on_fake_runtime(
             ppvpn_core::EngineConfig::new(
                 ppvpn_core::Role::Standard,
@@ -767,13 +791,21 @@ mod tests {
             .with_local_proxy(ppvpn_core::LocalProxyConfig::new().with_preferred_port(0)),
         );
         let bound = Daemon::bind_engine(&paths, engine).unwrap();
+        let missing = "removed-node".to_string();
+        Settings {
+            selected_node_id: Some(missing.clone()),
+            ..Default::default()
+        }
+        .save(&paths.settings)
+        .unwrap();
         let request = ppvpn_core::ApplyRequest::new(
             include_bytes!("../../../testdata/profiles/multi-ingress.json").to_vec(),
-        );
+        )
+        .with_selected_node_id(missing);
         let mut out = Printer {
             json: true,
             stdout: &mut pipe,
-            stderr: &mut Vec::new(),
+            stderr: &mut warnings,
         };
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -787,6 +819,7 @@ mod tests {
         assert!(!paths.process_record.exists());
         assert!(!paths.socket.exists());
         assert!(pipe.unlocked, "settings lock still held during stdout");
+        assert!(warnings.unlocked, "settings lock still held during stderr");
     }
 
     #[test]
