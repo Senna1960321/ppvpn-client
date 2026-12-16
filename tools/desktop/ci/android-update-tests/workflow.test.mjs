@@ -1,7 +1,7 @@
 // Run the actual release predicates with GitHub's expression implementation.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -291,4 +291,55 @@ test("only a deliberate stable rollback enables deployment downgrades", () => {
       }
     }
   }
+});
+
+test("site rebuild requires the highest stable version across a complete release listing", t => {
+  const directory = mkdtempSync(join(tmpdir(), "site-releases-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const script = jobs.site.steps.find(step => step.name === "The stable releases, newest first").run;
+  // Run the workflow's actual jq filter on the requested range of releases.
+  writeFileSync(join(directory, "gh"), `#!/bin/bash
+set -eu
+limit=100
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --limit) shift; limit="$1" ;;
+    --paginate) limit=1000 ;;
+    --jq) shift; query="$1" ;;
+  esac
+  shift
+done
+jq -r --argjson limit "$limit" ".[:\\$limit] | ($query)" releases.json
+[ "$FAIL" = false ]
+`, { mode: 0o755 });
+  function select(releases, fail = false) {
+    rmSync(join(directory, "tags"), { force: true });
+    writeFileSync(join(directory, "releases.json"), JSON.stringify(releases));
+    const result = spawnSync("bash", ["-e", "-c", script], {
+      cwd: directory, encoding: "utf8",
+      env: {
+        PATH: directory + ":" + process.env.PATH, FAIL: String(fail),
+        GITHUB_REPOSITORY: "test/test", SITE_BASE: "https://site.example.com",
+      },
+    });
+    if (result.error) throw result.error;
+    return result;
+  }
+  const ignored = [
+    { tag_name: "v0.5.21" }, { tag_name: "v2.0.0-rc" },
+    { tag_name: "v3.0.0", draft: true }, { tag_name: "v4.0.0", prerelease: true },
+  ];
+  const releases = [
+    { tag_name: "v0.9.2" }, ...ignored,
+    ...Array.from({ length: 195 }, (_, i) => ({ tag_name: "v1.2." + i, draft: true })),
+    { tag_name: "v0.10.1" },
+  ];
+  const result = select(releases);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(join(directory, "tags"), "utf8"), "v0.10.1\n");
+  assert.notEqual(select(ignored).status, 0);
+  const nextMajor = select([{ tag_name: "v1.0.0" }, { tag_name: "v0.12.3" }]);
+  assert.equal(nextMajor.status, 0, nextMajor.stderr);
+  assert.equal(readFileSync(join(directory, "tags"), "utf8"), "v1.0.0\n");
+  assert.notEqual(select(releases.slice(0, 1), true).status, 0);
 });
