@@ -550,11 +550,21 @@ fn login(env: &Env, hooks: &Hooks, out: &mut Printer, no_browser: bool) -> Resul
             .await
             .map_err(|e| account::auth_error(&e))?;
         // The account password is only ever typed into the browser page.
-        let _ = out.progress(&format!(
+        let instructions = out.progress(&format!(
             "Authorize this device at:\n{}\n\nConfirmation code: {}",
             started.verification_url, started.user_code
         ));
-        if !no_browser {
+        if no_browser {
+            // With no browser, stderr is the only way to deliver the code.
+            // Keep stdout available for a structured error in JSON mode.
+            instructions.map_err(|_| {
+                CliError::new(
+                    Exit::Other,
+                    "LOGIN_INSTRUCTIONS_UNAVAILABLE",
+                    "could not write login instructions to stderr",
+                )
+            })?;
+        } else {
             open_browser(env.os, &started.verification_url);
         }
         let _ = out.progress("Waiting for authorization...");
