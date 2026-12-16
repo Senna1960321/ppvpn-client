@@ -70,6 +70,8 @@ and current device-validation scope are described in
   release.yml gives the installer jobs. macOS's `CFBundleVersion` is
   `<version>.<build>`, as the native app's. The Dart package stays
   `ppvpn_flutter`, and so does the bridge library (`libppvpn_flutter`).
+  Native desktop builds take the bridge and locally built Windows push agent
+  from Cargo's artifact records, including when `build.target` names the host.
 - `assets/tray/`: the shipped tray icons: the macOS template images
   (`menubar-*`) and the Windows colour icons (`tray-*`) for not connected,
   in progress, connected and error.
