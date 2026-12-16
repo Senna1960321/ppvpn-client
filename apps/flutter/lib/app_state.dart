@@ -6,6 +6,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
 
@@ -130,8 +131,14 @@ class AppState with WidgetsBindingObserver {
   // list and pending reads before listeners can open another account's picker.
   int _teamsRequest = 0;
 
+  // A refresh supersedes the previous read, but the picker and any pending
+  // switch still belong to this account until its choices are invalidated.
+  final _teamSession = ValueNotifier(0);
+  ValueListenable<int> get teamSession => _teamSession;
+
   void _clearTeams() {
     _teamsRequest++;
+    _teamSession.value++;
     teams.value = const [];
     teamRefresh.value = TeamRefresh.idle;
   }
@@ -470,10 +477,12 @@ class AppState with WidgetsBindingObserver {
   /// The phone picker stays open on rejection. A profile refresh can
   /// fail after the switch itself has already been published.
   Future<bool> switchTeam(String id) async {
+    final session = teamSession.value;
     try {
       await rust.switchTeam(teamId: id);
-      return true;
+      return session == teamSession.value;
     } catch (error) {
+      if (session != teamSession.value) return false;
       actionError.value = '$error';
       return snapshot.value.teamId == id;
     }

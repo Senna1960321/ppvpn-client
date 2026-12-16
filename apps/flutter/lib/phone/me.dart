@@ -41,7 +41,12 @@ class PhoneMe extends StatelessWidget {
       return ListView(
         padding: phoneScrollPadding(context),
         children: [
-          _AccountCard(app: app, snapshot: snapshot),
+          // Cancel old presses even if a logout and same-name login are
+          // coalesced into an identical snapshot.
+          ValueListenableBuilder(
+            valueListenable: app.teamSession,
+            builder: (_, session, _) => _AccountCard(key: ValueKey(session), app: app, snapshot: snapshot),
+          ),
           PhoneCaption(text: s('thisDevice')),
           PhoneCard(
             inset: 58,
@@ -235,7 +240,7 @@ String _name<T>(List<(T, String)> options, T value) =>
 /// space) with the days left, white on the brand gradient. A press lists
 /// the teams to switch to (as the desktop's account menu, #443).
 class _AccountCard extends StatelessWidget {
-  const _AccountCard({required this.app, required this.snapshot});
+  const _AccountCard({super.key, required this.app, required this.snapshot});
 
   final AppState app;
   final rust.UiSnapshot snapshot;
@@ -252,9 +257,10 @@ class _AccountCard extends StatelessWidget {
     final days = expired ? null : _daysLeft(snapshot.expiresAt);
     final until = subscriptionDate(snapshot.expiresAt);
     final team = snapshot.teamName ?? '—';
+    final session = app.teamSession.value;
     return Pressable(
       key: const ValueKey('account'),
-      onPress: () => _teams(context),
+      onPress: () => _teams(context, session),
       label: '${s('account')}, $name, $team',
       radius: Tokens.phoneAccountRadius,
       builder: (context, _) => Container(
@@ -360,7 +366,9 @@ class _AccountCard extends StatelessWidget {
 
   /// The teams, pushed: the current one checked, a disabled one greyed
   /// with 已停用; a press switches and goes back.
-  void _teams(BuildContext context) {
+  void _teams(BuildContext context, int session) {
+    // A press can end after an account change but before the next frame.
+    if (session != app.teamSession.value) return;
     unawaited(app.refreshTeams());
     unawaited(
       pushPhonePage<void>(
@@ -388,7 +396,9 @@ class _AccountCard extends StatelessWidget {
                         kind: ButtonKind.secondary,
                         height: 44,
                         label: s('retry'),
-                        onPress: () => unawaited(app.refreshTeams()),
+                        onPress: () {
+                          if (session == app.teamSession.value) unawaited(app.refreshTeams());
+                        },
                       ),
                     ],
                   ),
@@ -401,6 +411,7 @@ class _AccountCard extends StatelessWidget {
             },
           ),
         ),
+        session: app.teamSession,
       ),
     );
   }
@@ -502,6 +513,7 @@ class _TeamChoices extends StatefulWidget {
 }
 
 class _TeamChoicesState extends State<_TeamChoices> {
+  late final int _session;
   String? _pending;
   String? _failedTeam;
   String? _current;
@@ -509,6 +521,7 @@ class _TeamChoicesState extends State<_TeamChoices> {
   @override
   void initState() {
     super.initState();
+    _session = widget.app.teamSession.value;
     _current = widget.current;
     widget.app.snapshot.addListener(_syncSelection);
   }
@@ -531,13 +544,13 @@ class _TeamChoicesState extends State<_TeamChoices> {
   }
 
   Future<void> _select(String id) async {
-    if (_pending != null || _current == id) return;
+    if (_session != widget.app.teamSession.value || _pending != null || _current == id) return;
     setState(() {
       _pending = id;
       _failedTeam = null;
     });
     final switched = await widget.app.switchTeam(id);
-    if (!mounted) return;
+    if (!mounted || _session != widget.app.teamSession.value) return;
     if (switched && ModalRoute.of(context)?.isCurrent == true) {
       await Navigator.of(context).maybePop();
       return;

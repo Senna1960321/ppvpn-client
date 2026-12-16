@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ppvpn_flutter/app_state.dart';
 import 'package:ppvpn_flutter/main.dart';
 import 'package:ppvpn_flutter/phone/phone.dart' show PhoneBack;
+import 'package:ppvpn_flutter/phone/sign_in.dart' show PhoneSignIn;
 import 'package:ppvpn_flutter/sample.dart';
 import 'package:ppvpn_flutter/settings.dart';
 import 'package:ppvpn_flutter/src/rust/api.dart';
@@ -19,6 +20,8 @@ class _Teams implements RustLibApi {
   Future<UiEvents> crateApiNextEvents() => events.future;
   @override
   void crateApiShutdown() => events.complete(const UiEvents(probes: []));
+  @override
+  Future<void> crateApiSignOut() async {}
   @override
   Future<List<UiTeam>> crateApiTeams() async => const [
     UiTeam(id: 'home', name: 'Home', personal: true, active: true),
@@ -37,9 +40,14 @@ class _Teams implements RustLibApi {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-UiSnapshot snapshot(String id, String name) => UiSnapshot(
-  auth: UiAuth.signedIn,
-  accountName: 'Alex',
+UiSnapshot snapshot(
+  String? id,
+  String? name, {
+  String? account = 'Alex',
+  UiAuth auth = UiAuth.signedIn,
+}) => UiSnapshot(
+  auth: auth,
+  accountName: account,
   teamId: id,
   teamName: name,
   profile: UiProfile.loading,
@@ -80,12 +88,16 @@ void main() {
     RustLib.dispose();
   });
   final work = find.byKey(const ValueKey('team-work'));
-  Future<void> open(WidgetTester tester, {AppState? state}) async {
+  Future<void> showMe(WidgetTester tester, {AppState? state}) async {
     app = state ?? AppState(snapshot('home', 'Home'));
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(390, 844);
     addTearDown(tester.view.reset);
     await tester.pumpWidget(PrototypeApp(app: app));
+  }
+
+  Future<void> open(WidgetTester tester, {AppState? state}) async {
+    await showMe(tester, state: state);
     await tester.tap(find.byKey(const ValueKey('account')));
     await tester.pumpAndSettle();
     expect(work, findsOneWidget);
@@ -201,5 +213,105 @@ void main() {
     api.switches.last.complete();
     await tester.pumpAndSettle();
     expect(work, findsNothing);
+  });
+
+  testWidgets('sign-out while picking a team returns to sign-in', (
+    tester,
+  ) async {
+    await open(tester);
+    app.snapshot.value = snapshot(
+      null,
+      null,
+      account: null,
+      auth: UiAuth.signedOut,
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(PhoneSignIn), findsOneWidget);
+    expect(find.text(S.current('teamsEmpty')), findsNothing);
+    expect(find.byType(PhoneBack), findsNothing);
+  });
+
+  testWidgets('a replacement account never inherits the previous team picker', (
+    tester,
+  ) async {
+    await open(tester);
+    app.snapshot.value = snapshot('other', 'Other', account: 'Taylor');
+    await tester.pumpAndSettle();
+    expect(find.text('Taylor'), findsOneWidget);
+    expect(find.byType(PhoneBack), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('account')));
+    await tester.pumpAndSettle();
+    expect(work, findsOneWidget);
+  });
+
+  testWidgets('a switch failure from a previous account cannot surface later', (
+    tester,
+  ) async {
+    await open(tester);
+    await tester.tap(work);
+    await tester.pump();
+    expect(api.switches, hasLength(1));
+    app.snapshot.value = snapshot('other', 'Other', account: 'Taylor');
+    api.switches.single.completeError(StateError('old account'));
+    await tester.pumpAndSettle();
+    expect(app.actionError.value, isNull);
+    expect(find.text(S.current('teamSwitchFailed')), findsNothing);
+    expect(find.text('Taylor'), findsOneWidget);
+  });
+
+  for (final rebuilt in [false, true]) {
+    testWidgets('an old account press is ignored (rebuilt: $rebuilt)', (
+      tester,
+    ) async {
+      await showMe(tester);
+      final card = find.byKey(const ValueKey('account'));
+      final tap = await tester.startGesture(tester.getCenter(card));
+      app.snapshot.value = snapshot('other', 'Other', account: 'Taylor');
+      if (rebuilt) await tester.pump();
+      await tap.up();
+      await tester.pumpAndSettle();
+      expect(work, findsNothing);
+      expect(find.text('Taylor'), findsOneWidget);
+    });
+  }
+
+  testWidgets('a team press released after an account change is ignored', (
+    tester,
+  ) async {
+    await open(tester);
+    final tap = await tester.startGesture(tester.getCenter(work));
+    app.snapshot.value = snapshot('other', 'Other', account: 'Taylor');
+    await tap.up();
+    await tester.pumpAndSettle();
+    expect(api.switches, isEmpty);
+    expect(find.text('Taylor'), findsOneWidget);
+  });
+
+  testWidgets('refreshing choices keeps a same-account switch pending', (
+    tester,
+  ) async {
+    await open(tester);
+    await tester.tap(work);
+    await app.refreshTeams();
+    await tester.pump();
+    expect(tester.widget<Pressable>(work).onPress, isNull);
+    api.switches.single.complete();
+    await tester.pumpAndSettle();
+    expect(work, findsNothing);
+    expect(find.text('Alex'), findsOneWidget);
+  });
+
+  testWidgets('the card remains usable after a coalesced logout and login', (
+    tester,
+  ) async {
+    await open(tester);
+    await app.signOut();
+    // The event pump may never publish a distinct snapshot between sessions.
+    app.snapshot.value = snapshot('home', 'Home');
+    await tester.pumpAndSettle();
+    expect(find.byType(PhoneBack), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('account')));
+    await tester.pumpAndSettle();
+    expect(work, findsOneWidget);
   });
 }
