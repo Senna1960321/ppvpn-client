@@ -14,6 +14,8 @@ follows the engine: while an engine method is not implemented yet, the command r
 stderr, opens the URL in the default browser unless `--no-browser` is given, and waits until the
 authorization is confirmed, denied or expired. A CLI login is its own device session, separate from the
 desktop app's: the CLI sends no product header and only accepts access tokens whose audience is `cli`.
+With `--no-browser`, if stderr cannot accept the instructions, the command exits with
+`LOGIN_INSTRUCTIONS_UNAVAILABLE` (exit 1) before polling for confirmation.
 
 The device credential is kept in the platform secret store and nowhere else:
 

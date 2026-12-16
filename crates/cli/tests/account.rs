@@ -791,3 +791,32 @@ fn login_accepts_relative_verification_uri_and_prints_configured_origin() {
     );
     assert!(out.stderr.contains(&expected), "stderr was: {}", out.stderr);
 }
+
+#[test]
+fn a_headless_login_does_not_poll_if_the_instructions_cannot_be_written() {
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let backend = Backend::serve(|base| {
+        vec![
+            device_code(base),
+            // Bound a regression instead of waiting for a real expiry.
+            (200, json!({"status": "access_denied"}).to_string()),
+        ]
+    });
+    let cli = Cli::new(&backend.base);
+    let args = ["ppvpn", "--json", "login", "--no-browser"].map(std::ffi::OsString::from);
+    let mut stdout = Vec::new();
+    let code = ppvpn_cli::run_with(&args, &cli.env(), &cli.hooks, &mut stdout, &mut Closed);
+    assert_eq!(backend.requests().len(), 1, "{:?}", backend.requests());
+    assert_eq!(code, 1);
+    let value: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(value["code"], "LOGIN_INSTRUCTIONS_UNAVAILABLE");
+    assert!(cli.store.is_empty());
+}
