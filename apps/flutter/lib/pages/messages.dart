@@ -53,6 +53,7 @@ class _MessagesPageState extends State<MessagesPage> {
 
   /// The selected inbox ID, stable when a reload changes the row order.
   int? _openId;
+  int _navigation = 0;
 
   /// A clicked notification's push the detail shows read-only, else the
   /// list.
@@ -97,6 +98,7 @@ class _MessagesPageState extends State<MessagesPage> {
     final items = messages.view.value.items;
     if (index < 0 || index >= items.length) return;
     setState(() {
+      _navigation++;
       _openId = items[index].id;
       _push = null;
     });
@@ -106,6 +108,7 @@ class _MessagesPageState extends State<MessagesPage> {
   }
 
   void _back() => setState(() {
+    _navigation++;
     _openId = null;
     _push = null;
   });
@@ -122,14 +125,15 @@ class _MessagesPageState extends State<MessagesPage> {
     final request = messages.takeOpen();
     if (request == null) return;
     final click = messages.openRequests.value;
+    final navigation = _navigation;
     final id = request.messageId;
     final index = id == null ? null : await messages.locate(id);
-    // Locating an inbox item can take several pages. A later click owns
+    // A later notification or manual navigation (including Back) owns
     // both the visible detail and the read action performed by _show.
-    if (!mounted || click != messages.openRequests.value) return;
+    if (!_current || click != messages.openRequests.value || navigation != _navigation) return;
     if (index != null) {
       _show(index);
-    } else if (_current) {
+    } else {
       setState(() {
         _openId = null;
         _push = request.push;
