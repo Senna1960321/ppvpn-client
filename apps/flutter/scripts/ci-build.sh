@@ -548,6 +548,9 @@ elif [ "$os" = ios ]; then
   if [ "${IOS_SDK:-device}" = simulator ]; then
     flutter build ios --simulator --debug --build-name "$version" --build-number "$build"
   elif [ -n "${IOS_EXPORT_OPTIONS:-}" ]; then
+    # Flutter can return success for the archive when export failed.
+    # Do not let an earlier export satisfy this build's checks.
+    rm -f build/ios/ipa/*.ipa
     flutter build ipa --release --export-options-plist="$IOS_EXPORT_OPTIONS" \
       --build-name "$version" --build-number "$build"
   else
@@ -605,8 +608,12 @@ case $os in
       test -x "$bundle/Runner"
       runner=$bundle/Runner
     elif [ -n "${IOS_EXPORT_OPTIONS:-}" ]; then
-      bundle=$(ls build/ios/ipa/*.ipa)
-      test -f "$bundle"
+      ipas=(build/ios/ipa/*.ipa)
+      if [ "${#ipas[@]}" -ne 1 ] || [ ! -s "${ipas[0]}" ]; then
+        echo "expected exactly one new IPA in build/ios/ipa" >&2
+        exit 1
+      fi
+      bundle=${ipas[0]}
       # The Runner that ships, after the export's own processing.
       runner=build/ios/Runner.shipped
       unzip -p "$bundle" Payload/Runner.app/Runner >"$runner"
