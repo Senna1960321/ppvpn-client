@@ -14,8 +14,6 @@ class UpdateApi implements RustLibApi {
   UiUpdater crateApiStartUpdater() => const UiUpdater(
     installs: true,
     autoCheck: true,
-    build: '1',
-    upgradeCommand: '',
   );
   @override
   bool? crateApiAutoUpdate() => true;
