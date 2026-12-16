@@ -17,7 +17,8 @@
     1. the version: PPVPN_VERSION and PPVPN_BUILD_NUMBER as ci-build.sh reads them (default:
        the workspace's version, build 0); the bundle's ppvpn.exe must carry it
     2. builds ppvpn-service, -install, -uninstall from crates/service, as package.ps1 does
-    3. builds the push agent (apps/flutter/push-agent, release) -> ppvpn-push-agent.exe
+    3. validates optional External-Location Sparse MSIX identity variables (Partner Center
+       or CI -TestSparseMsix) and skips the retired Windows push agent
     4. stages the bundle (ppvpn.exe, flutter_windows.dll, ppvpn_flutter.dll, the plugins' DLLs,
        data\), the agent, the service binaries, wintun.dll (pinned release, sha256-checked),
        WinSparkle.dll (the updater, rust/src/update.rs: the pinned WinSparkle package), the Visual C++ runtime (app-local; every import is then checked to be
