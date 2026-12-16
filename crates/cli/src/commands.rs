@@ -136,10 +136,21 @@ fn completion(shell: &str, out: &mut Printer) -> std::io::Result<()> {
         "zsh" => clap_complete::Shell::Zsh,
         _ => clap_complete::Shell::Fish,
     };
+    // Shell generators enumerate hidden commands too. Use the public
+    // command tree for completion and keep the full parser for execution.
+    let cli = Cli::command();
+    let mut public = clap::Command::new("ppvpn")
+        .disable_help_subcommand(cli.is_disable_help_subcommand_set())
+        .args(cli.get_arguments().cloned())
+        .subcommands(
+            cli.get_subcommands()
+                .filter(|cmd| !cmd.is_hide_set())
+                .cloned(),
+        );
     // The shell generators can panic on a write error. Only the final
     // write goes to the caller's fallible output stream.
     let mut script = Vec::new();
-    clap_complete::generate(shell, &mut Cli::command(), "ppvpn", &mut script);
+    clap_complete::generate(shell, &mut public, "ppvpn", &mut script);
     out.stdout.write_all(&script)
 }
 
