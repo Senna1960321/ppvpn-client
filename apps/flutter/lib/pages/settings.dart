@@ -699,26 +699,25 @@ class _ApiOverride extends StatefulWidget {
 }
 
 class _ApiOverrideState extends State<_ApiOverride> {
-  bool _invalid = false;
-  bool _saved = false;
+  ApiOverrideResult? _result;
 
   void _submit(String text) {
-    if (text.trim() == Settings.apiOverride.value) {
-      setState(() => _invalid = false);
-      return;
-    }
-    final ok = Settings.setApiOverride(text);
-    setState(() {
-      _invalid = !ok;
-      _saved = ok;
-    });
+    if (text.trim() == Settings.apiOverride.value) return;
+    final result = Settings.setApiOverride(text);
+    setState(() => _result = result);
   }
 
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
     final s = S.current;
-    final hint = _invalid ? s('apiInvalid') : (_saved ? s('apiSaved') : s('apiHintNext'));
+    final hint = switch (_result) {
+      ApiOverrideResult.saved => s('apiSaved'),
+      ApiOverrideResult.invalid => s('apiInvalid'),
+      ApiOverrideResult.failed => s('preferencesSaveFailed'),
+      null => s('apiHintNext'),
+    };
+    final failed = _result == ApiOverrideResult.invalid || _result == ApiOverrideResult.failed;
     return Padding(
       padding: Tokens.fieldBlockPadding,
       child: Row(
@@ -739,13 +738,16 @@ class _ApiOverrideState extends State<_ApiOverride> {
                   label: s('apiOverride'),
                   initial: Settings.apiOverride.value,
                   placeholder: s('apiPh'),
-                  invalid: _invalid,
+                  invalid: _result == ApiOverrideResult.invalid,
+                  onChanged: (_) {
+                    if (_result != null) setState(() => _result = null);
+                  },
                   onSubmit: _submit,
                 ),
                 const SizedBox(height: 6),
                 Semantics(
-                  liveRegion: _invalid || _saved,
-                  child: Text(hint, style: t.note.copyWith(color: _invalid ? t.bad : null)),
+                  liveRegion: _result != null,
+                  child: Text(hint, style: t.note.copyWith(color: failed ? t.bad : null)),
                 ),
               ],
             ),
