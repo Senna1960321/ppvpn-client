@@ -128,7 +128,9 @@ appcast 和各平台下载指针按版本号各段再按构建号比较，Androi
   加 Windows 安装包，每个版本约 275 MB；
 - 启用官网 APK 后，`android/stable/latest.json` 指向
   `android/stable/<版本>/<构建号>/PPVPN-<版本>-<构建号>-android.apk`。站点构建先核对 APK 元数据和文件的版本、
-  长度与 SHA-256，再写任何桌面或 Android 文件。没有 APK 的历史 Release 仍可重建；有 APK 却缺元数据会拒绝；
+  长度与 SHA-256，再写任何桌面或 Android 文件。没有 APK 的历史 Release 仍可重建；有 APK 却缺元数据会拒绝。
+  仅发布桌面版时，若本地输出目录还留有该频道的 `android/<频道>/latest.json`，构建在写入前停止。
+  请换用干净的输出目录，以免把旧指针一起上传；
 - 已停用的 dev 频道：`desktop/dev/appcast-<平台>.xml` 是 stable 的副本，让以前装的
   macOS 和 Windows dev 构建收到 stable 的更新；
 - 已下线的 `linux/` 前缀（旧版 apt/dnf 仓库、安装包与 `linux/stable/latest.json`，#677）：站点不再生成该前缀，`upload-site.sh` 在上传完成后分页列举并幂等清理桶内残留的 `linux/*` 对象。
