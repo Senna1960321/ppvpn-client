@@ -800,7 +800,7 @@ class _Detail extends StatelessWidget {
                       Button(
                         kind: ButtonKind.icon,
                         height: 26,
-                        key: ValueKey((message.id, previous?.id, 'previous')),
+                        gestureKey: ValueKey((message.id, previous?.id, 'previous')),
                         icon: AppIcons.chevronUp,
                         semanticsLabel: s('prevMsg'),
                         onPress: previous?.show,
@@ -808,7 +808,7 @@ class _Detail extends StatelessWidget {
                       Button(
                         kind: ButtonKind.icon,
                         height: 26,
-                        key: ValueKey((message.id, next?.id, 'next')),
+                        gestureKey: ValueKey((message.id, next?.id, 'next')),
                         icon: AppIcons.chevronDown,
                         semanticsLabel: s('nextMsg'),
                         onPress: next?.show,
