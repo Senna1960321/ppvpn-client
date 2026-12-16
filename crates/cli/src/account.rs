@@ -185,18 +185,21 @@ pub async fn access_token(auth: &Auth) -> Result<String> {
 
 /// Downloads the proxy profile as raw bytes; core parses and validates it.
 pub async fn download_profile(auth: &Auth) -> Result<Vec<u8>> {
-    let token = access_token(auth).await?;
+    let mut token = access_token(auth).await?;
     // The token may have been revoked or rotated elsewhere: refresh once,
     // then give up with the login error.
     let result = with_bearer(
         token.clone(),
         |token| async move { auth.api().proxy_profile(&token).await },
-        |_| async move {
+        |_| async {
             let _guard = auth.lock().await;
-            auth.refresh_or_clear()
+            // A refused retry also needs the new session for its team lookup.
+            token = auth
+                .refresh_or_clear()
                 .await
-                .map(|access| access.token)
-                .map_err(|e| Err(auth_error(&e)))
+                .map_err(|e| Err(auth_error(&e)))?
+                .token;
+            Ok(token.clone())
         },
         Ok,
     )

@@ -441,6 +441,54 @@ async fn the_profile_download_refreshes_once_on_401() {
     );
 }
 
+#[test]
+fn a_refused_retry_uses_the_retried_session_for_team_context() {
+    let backend = Backend::serve(|base| {
+        let mut responses = login_responses(base);
+        responses.extend([
+            (200, json!({"refresh_token": fake("prepared")}).to_string()),
+            token_set(),
+            (401, json!({"code": "AUTH_TOKEN_EXPIRED"}).to_string()),
+            (200, json!({"refresh_token": fake("prepared")}).to_string()),
+            token_set(),
+            (404, json!({"code": "PROXY_NODES_NOT_READY"}).to_string()),
+            teams(),
+        ]);
+        responses
+    });
+    let cli = Cli::new(&backend.base);
+    logged_in(&cli);
+    let out = cli.run(&["--json", "start"]);
+    assert_eq!(out.code, 4);
+    let message = out.json();
+    assert_eq!(message["code"], "PROXY_NODES_NOT_READY");
+    assert_eq!(message["retryable"], true);
+    let text = message["message"].as_str().unwrap();
+    assert!(text.contains("Quiet Quartz"));
+    assert!(text.contains("ppvpn team"));
+    assert_eq!(
+        &backend.requests()[6..],
+        [
+            "GET /api/v1/me/proxy-profile",
+            "POST /api/v1/auth/device/refresh",
+            "POST /api/v1/auth/device/refresh/commit",
+            "GET /api/v1/me/proxy-profile",
+            "GET /api/v1/me/teams",
+        ]
+    );
+
+    let heads = backend.heads.lock().unwrap();
+    let authorization = |i: usize| {
+        heads[i]
+            .lines()
+            .find(|line| line.starts_with("authorization:"))
+            .unwrap()
+    };
+    // Compare the generated values without printing them on failure.
+    assert!(authorization(6) != authorization(9));
+    assert!(authorization(9) == authorization(10));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_profile_404_says_there_is_no_usable_subscription() {
     // The backend's problem+json for an account without an active
