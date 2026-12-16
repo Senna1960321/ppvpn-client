@@ -11,7 +11,8 @@
 - 版本号接着 Go 版往上走：Rust 的第一个对外版本是 **0.6.0**（Go 的最后一版是 0.5.21）。引擎、账号、CLI、
   桌面客户端和特权服务用同一个版本，写在根 `Cargo.toml` 的 `[workspace.package] version`，各 crate 用
   `version.workspace = true` 继承，`Cargo.lock` 随之更新。`apps/macos/project.yml` 的 `MARKETING_VERSION`
-  与它保持一致，改版本时一起改。
+  与它保持一致，改版本时一起改。手动触发 dev 或 stable 时，版本可带前缀 `v`。
+  Windows 文件版本的每一段占 16 位，`X.Y.Z` 三段须各为 0 到 65535 的十进制整数，不能带前导零。
 - 一个版本一个 tag `vX.Y.Z`、一个 GitHub Release：里面是 macOS 与 Windows 桌面安装包、Linux（`x86_64` / `aarch64` 静态二进制）与 macOS CLI 的 `tar.gz` 归档，以及启用时的官网 Android APK（Linux 桌面图形安装包与 APT/DNF 软件源已下线，#677）。发行时安装包的版本
   来自手动触发时填的版本（必须在 tag `v<版本>` 上运行）；CLI 的构建核对它等于 `Cargo.toml` 的版本，不等则
   发行失败。
