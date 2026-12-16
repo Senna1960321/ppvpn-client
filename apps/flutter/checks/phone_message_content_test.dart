@@ -68,6 +68,28 @@ void main() {
         expect(content(), readOnly ? 'Body Original' : 'Body Revised');
         expect(find.text(readOnly ? 'Original' : 'Revised'), findsOneWidget);
         expect(details, readOnly ? findsOneWidget : findsNothing);
+
+        // A subsequent refresh can put this message outside the first page.
+        view.value = view.value.copyWith(items: const []);
+        await tester.pumpAndSettle();
+        expect(content(), readOnly ? 'Body Original' : 'Body Revised');
+        expect(details, readOnly ? findsOneWidget : findsNothing);
+        expect(find.text(S.current('markUnread')), findsNothing);
+
+        final restored = _message('Restored', link: 'https://example.org/new');
+        view.value = view.value.copyWith(items: [restored]);
+        await tester.pumpAndSettle();
+        expect(content(), readOnly ? 'Body Original' : 'Body Restored');
+        expect(details, findsOneWidget);
+        expect(
+          find.text(S.current('markUnread')),
+          readOnly ? findsNothing : findsOneWidget,
+        );
+
+        view.value = view.value.copyWith(items: const []);
+        await tester.pumpAndSettle();
+        expect(content(), readOnly ? 'Body Original' : 'Body Restored');
+        expect(details, readOnly ? findsOneWidget : findsNothing);
       },
     );
   }

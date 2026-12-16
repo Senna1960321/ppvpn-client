@@ -271,7 +271,7 @@ Widget _inboxHeader(Widget child) => SliverToBoxAdapter(
   ),
 );
 
-class _MessageDetail extends StatelessWidget {
+class _MessageDetail extends StatefulWidget {
   const _MessageDetail({
     required this.message,
     required this.messages,
@@ -280,21 +280,46 @@ class _MessageDetail extends StatelessWidget {
   final bool readOnly;
   final rust.UiMessage message;
   final MessagesState messages;
+
   @override
-  Widget build(BuildContext context) {
+  State<_MessageDetail> createState() => _MessageDetailState();
+}
+
+class _MessageDetailState extends State<_MessageDetail> {
+  late rust.UiMessage _latest = widget.message;
+  bool _present = false;
+
+  @override
+  void initState() {
+    super.initState();
     // A push may share an ID with an unrelated inbox item.
-    if (readOnly) return _detail(context, null);
-    return ValueListenableBuilder(
-      valueListenable: messages.view,
-      builder: (context, view, _) => _detail(
-        context,
-        view.items.where((item) => item.id == message.id).firstOrNull,
-      ),
-    );
+    if (widget.readOnly) return;
+    _syncRow();
+    widget.messages.view.addListener(_changed);
   }
 
-  Widget _detail(BuildContext context, rust.UiMessage? current) {
-    final message = current ?? this.message;
+  @override
+  void dispose() {
+    if (!widget.readOnly) widget.messages.view.removeListener(_changed);
+    super.dispose();
+  }
+
+  void _changed() => setState(_syncRow);
+
+  void _syncRow() {
+    // A refresh may move this row off the first page. Retain the latest
+    // text, but offer inbox actions only while the row is available.
+    final items = widget.messages.view.value.items;
+    final row = items.where((item) => item.id == widget.message.id).firstOrNull;
+    _present = row != null;
+    if (row != null) _latest = row;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final message = _latest;
+    final messages = widget.messages;
+    final readOnly = widget.readOnly;
     final t = Tokens.of(context);
     final s = S.current;
     final date = DateTime.tryParse(message.createdAt)?.toLocal();
@@ -321,19 +346,29 @@ class _MessageDetail extends StatelessWidget {
             style: t.phoneBody.copyWith(height: 1.6),
           ),
           const SizedBox(height: 28),
-          if (message.deepLink != null && canOpenUrl(message.deepLink!))
+          if ((readOnly || _present) &&
+              message.deepLink != null &&
+              canOpenUrl(message.deepLink!))
             Button(
               key: ValueKey(message.deepLink),
               kind: ButtonKind.primary,
               label: s('viewDetails'),
-              onPress: () => messages.openLink(message, readOnly: readOnly),
+              onPress: () {
+                if ((readOnly || _present) &&
+                    message.deepLink == _latest.deepLink) {
+                  messages.openLink(message, readOnly: readOnly);
+                }
+              },
             ),
           const SizedBox(height: 8),
-          if (current != null)
+          if (_present)
             Button(
               kind: ButtonKind.text,
-              label: s(current.read ? 'markUnread' : 'markRead'),
-              onPress: () => unawaited(messages.setRead(current, !current.read)),
+              label: s(message.read ? 'markUnread' : 'markRead'),
+              onPress: () {
+                if (_present)
+                  unawaited(messages.setRead(_latest, !message.read));
+              },
             ),
         ],
       ),
