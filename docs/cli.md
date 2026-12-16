@@ -241,7 +241,10 @@ apply ([host integration](host-integration.md), section 4.1):
 Unknown fields are ignored and an unknown `routing_mode` falls back to `rules`.
 The settings file is limited to 64 KiB. If the formatted JSON would exceed that limit, the CLI tries compact
 JSON. If it still does not fit, the CLI reports `SETTINGS_UNAVAILABLE` (exit 8) and keeps the previous file.
-For `mode`, `use` and `ingress pin`, this size check runs before the CLI changes the running instance.
+For `mode`, `use`, `ingress pin` and `ingress auto`, the CLI checks the size, writes the replacement
+to a temporary file and syncs it before changing the running instance. A rejected live change
+discards the temporary file. The final atomic rename follows a successful edit. If that rename
+fails, the CLI reports the save error and the live choice can differ from the saved one.
 
 ## Build
 
