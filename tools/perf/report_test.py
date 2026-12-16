@@ -8,6 +8,32 @@ import tempfile
 import unittest
 
 
+class EmptyReport(unittest.TestCase):
+    def test_unmeasured_engine_does_not_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(*args):
+                return subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("report.py")), *args],
+                                      cwd=tmp, text=True, capture_output=True)
+
+            log = Path(tmp) / "run.log"
+            log.write_text('PERF {"profile": "tierb", "engine": "go", "idle_cpu_pct": 0.1}\n')
+            args = ("collect", "--sha", "abcdef0", "--engine")
+            measured = run(*args, "go", log)
+            self.assertEqual(measured.returncode, 0, measured.stderr)
+            (Path(tmp) / "go.json").write_text(measured.stdout)
+            empty = dict(schema=1, sha="abcdef0", engine="rust", metrics={})
+            (Path(tmp) / "empty.json").write_text(json.dumps(empty))
+            for command in [(*args, "rust", log), ("check", "empty.json"),
+                            ("compare", "empty.json", "--baseline", "go.json")]:
+                with self.subTest(command=command):
+                    result = run(*command)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("no metrics", result.stderr)
+            sized = run(*args, "rust", "--size", f"binary={log}")
+            self.assertEqual(sized.returncode, 0, sized.stderr)
+            self.assertIn("size.binary.size_bytes", json.loads(sized.stdout)["metrics"])
+
+
 class Compare(unittest.TestCase):
     def compare(self, old, new, *, against="baseline"):
         with tempfile.TemporaryDirectory() as tmp:

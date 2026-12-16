@@ -118,6 +118,8 @@ def collect(args):
     for spec in args.size or []:
         name, _, path = spec.partition("=")
         rounds[f"size.{name}.size_bytes"] = [os.path.getsize(path)]
+    if not rounds:
+        sys.exit(f"no metrics collected for engine {args.engine}")
     for name in rounds:
         if not NAME.match(name):
             sys.exit(f"{name}: not a metric name")
@@ -155,6 +157,8 @@ def check(args):
         problems.append("sha is not a commit")
     if not NAME.match(str(data.get("engine", ""))):
         problems.append("engine is not a name")
+    if not data.get("metrics"):
+        problems.append("no metrics")
     for name, value in data.get("metrics", {}).items():
         if not NAME.match(name):
             problems.append(f"{name!r}: not a metric name")
@@ -221,6 +225,8 @@ def throughput_breakdown(new, against):
 
 def compare(args):
     new = load(args.new)
+    if not new.get("metrics"):
+        sys.exit(f"{args.new}: no metrics to compare")
     against = []
     if args.main:
         against.append(("main", load(args.main)))
