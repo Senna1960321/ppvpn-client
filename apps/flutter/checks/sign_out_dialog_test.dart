@@ -79,4 +79,61 @@ void main() {
       }
     });
   }
+  for (final phone in [true, false]) {
+    testWidgets(
+      'expired confirmation cannot sign out a new account (phone=$phone)',
+      (tester) async {
+        final app = _Account();
+        await tester.pumpWidget(
+          PrototypeApp(
+            notice: phone ? PhoneMe(app: app) : SettingsPage(app: app),
+          ),
+        );
+        final entry = phone
+            ? find.byKey(const ValueKey('sign-out'))
+            : find.text(S.current('signOutBtn'));
+        if (phone) {
+          await tester.scrollUntilVisible(entry, 150);
+        } else {
+          await tester.ensureVisible(entry);
+        }
+        await tester.pumpAndSettle();
+        await tester.tap(entry);
+        await tester.pumpAndSettle();
+        final dialog = find.byType(ConfirmContent);
+        expect(dialog, findsOneWidget);
+        final previous = app.snapshot.value;
+        app.snapshot.value = const rust.UiSnapshot(
+          auth: rust.UiAuth.signedOut,
+          profile: rust.UiProfile.loading,
+          profilePrevious: false,
+          phase: rust.UiPhase.off,
+          standardReady: false,
+          unread: 0,
+          routingMode: rust.UiRoutingMode.rules,
+          serviceInstalled: false,
+          connectionMode: rust.UiConnectionMode.compatible,
+          canTakeOver: false,
+          suggestCompatible: false,
+          apiUnreachable: false,
+        );
+        app.snapshot.value = previous;
+        await tester.pumpAndSettle();
+        expect(dialog, findsNothing);
+        expect(app.signOuts, 0);
+
+        // A fresh confirmation still belongs to the new session.
+        await tester.tap(entry);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: dialog,
+            matching: find.text(S.current('signOut')),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(app.signOuts, 1);
+      },
+    );
+  }
 }
