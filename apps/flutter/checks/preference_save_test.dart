@@ -104,7 +104,14 @@ void main() {
     expect(find.text(s('preferencesSaveFailed')), findsNothing);
   });
 
-  for (final action in ['done', 'blur', 'failure', 'edit', 'invalid']) {
+  for (final action in [
+    'done',
+    'blur',
+    'failure',
+    'edit',
+    'invalid',
+    'normalized',
+  ]) {
     testWidgets('debug override feedback on $action', (tester) async {
       Settings.apiOverrideAllowed = true;
       addTearDown(() => Settings.apiOverrideAllowed = false);
@@ -114,10 +121,11 @@ void main() {
       await tester.pumpAndSettle();
       final field = find.byType(EditableText);
       await tester.ensureVisible(field);
-      await tester.enterText(
-        field,
-        action == 'invalid' ? 'invalid' : 'https://example.test',
-      );
+      await tester.enterText(field, switch (action) {
+        'invalid' => 'invalid',
+        'normalized' => 'https://example.test/',
+        _ => 'https://example.test',
+      });
       if (action == 'blur') {
         FocusManager.instance.primaryFocus?.unfocus();
       } else {
@@ -145,6 +153,15 @@ void main() {
       } else {
         expect(Settings.apiOverride.value, 'https://example.test');
         expect(find.text(S.current('apiSaved')), findsOneWidget);
+        if (action == 'normalized') {
+          // Revisit without editing. The field can retain the trailing slash.
+          api.fail = true;
+          await tester.showKeyboard(field);
+          FocusManager.instance.primaryFocus?.unfocus();
+          await tester.pumpAndSettle();
+          expect(api.writes, 1);
+          expect(find.text(S.current('preferencesSaveFailed')), findsNothing);
+        }
         if (action == 'edit') {
           await tester.enterText(field, 'https://second.test');
           await tester.pumpAndSettle();
