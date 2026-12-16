@@ -469,6 +469,7 @@ class TextInput extends StatefulWidget {
     required this.label,
     required this.initial,
     required this.onSubmit,
+    this.onChanged,
     this.placeholder,
     this.invalid = false,
   });
@@ -477,6 +478,7 @@ class TextInput extends StatefulWidget {
   final String initial;
   final String? placeholder;
   final ValueChanged<String> onSubmit;
+  final ValueChanged<String>? onChanged;
 
   /// Outlined in the error colour.
   final bool invalid;
@@ -575,7 +577,9 @@ class _TextInputState extends State<TextInput>
                     keyboardType: TextInputType.url,
                     textInputAction: TextInputAction.done,
                     rendererIgnoresPointer: true,
-                    onSubmitted: widget.onSubmit,
+                    onChanged: widget.onChanged,
+                    // Done also releases focus. Commit only in _onFocus.
+                    onSubmitted: (_) => _focus.unfocus(),
                   ),
                 ],
               ),

@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ppvpn_flutter/main.dart';
@@ -9,6 +10,7 @@ import 'package:ppvpn_flutter/strings.dart';
 
 class _Preferences implements RustLibApi {
   bool fail = true;
+  int writes = 0;
   UiSettings saved = const UiSettings(
     appearance: UiAppearance.light,
     language: UiLanguage.english,
@@ -22,6 +24,7 @@ class _Preferences implements RustLibApi {
   String crateApiAppVersion() => '0.7.10';
   @override
   void crateApiSaveSettings({required UiSettings settings}) {
+    writes++;
     if (fail) throw StateError('fixture write failed');
     saved = settings;
   }
@@ -100,4 +103,55 @@ void main() {
     expect(api.saved.appearance, UiAppearance.dark);
     expect(find.text(s('preferencesSaveFailed')), findsNothing);
   });
+
+  for (final action in ['done', 'blur', 'failure', 'edit', 'invalid']) {
+    testWidgets('debug override feedback on $action', (tester) async {
+      Settings.apiOverrideAllowed = true;
+      addTearDown(() => Settings.apiOverrideAllowed = false);
+      api.fail = action == 'failure';
+      samplePage = 'settings';
+      await tester.pumpWidget(PrototypeApp(app: sampleState()));
+      await tester.pumpAndSettle();
+      final field = find.byType(EditableText);
+      await tester.ensureVisible(field);
+      await tester.enterText(
+        field,
+        action == 'invalid' ? 'invalid' : 'https://example.test',
+      );
+      if (action == 'blur') {
+        FocusManager.instance.primaryFocus?.unfocus();
+      } else {
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+      }
+      await tester.pumpAndSettle();
+      if (action == 'invalid') {
+        expect(find.text(S.current('apiInvalid')), findsOneWidget);
+        expect(api.writes, 0);
+        return;
+      }
+      if (action == 'failure') {
+        expect(find.text(S.current('preferencesSaveFailed')), findsOneWidget);
+        expect(find.text(S.current('apiInvalid')), findsNothing);
+        expect(Settings.apiOverride.value, isEmpty);
+        expect(api.writes, 1);
+        api.fail = false;
+        await tester.showKeyboard(field);
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pumpAndSettle();
+        expect(find.text(S.current('apiSaved')), findsOneWidget);
+        expect(Settings.apiOverride.value, 'https://example.test');
+        expect(api.writes, 2);
+        return;
+      } else {
+        expect(Settings.apiOverride.value, 'https://example.test');
+        expect(find.text(S.current('apiSaved')), findsOneWidget);
+        if (action == 'edit') {
+          await tester.enterText(field, 'https://second.test');
+          await tester.pumpAndSettle();
+          expect(find.text(S.current('apiSaved')), findsNothing);
+        }
+      }
+      expect(api.writes, 1);
+    });
+  }
 }
