@@ -1220,11 +1220,11 @@ jobs:
   # (desktop/…) and optional website APK pointer (android/…). The site is
   # rebuilt from the GitHub Releases on every run, so the releases are its
   # only source and a site run restores it; site-deploy then uploads it to
-  # the R2 bucket served at DESKTOP_SITE_BASE (never deleting existing keys,
-  # leaving legacy linux/ objects intact). Only the stable channel is
-  # built; the retired dev channel's Sparkle feeds are pointed at it. A
-  # rehearsal uploads nothing: the site is built from the rehearsal's own
-  # files and kept three days as the artifact site, as a release's is.
+  # the R2 bucket served at DESKTOP_SITE_BASE (never deleting existing
+  # desktop/ or android/ keys). Only the stable channel is built; the retired
+  # dev channel's Sparkle feeds are pointed at it. A rehearsal uploads
+  # nothing: the site is built from the rehearsal's own files and kept three
+  # days as the artifact site, as a release's is.
   site:
     name: site
     if: >-
@@ -1385,10 +1385,9 @@ jobs:
   # The upload, in its own job: the bucket's keys are not in the job that
   # holds the signing key, and the reverse. The site is uploaded over what
   # the bucket holds, in an order safe for a client reading it meanwhile
-  # (tools/desktop/ci/upload-site.sh): the files that never change first
-  # (packages, by-hash indexes, repodata), then the indexes that name them,
-  # the signed ones, and the update checks and the channel pointer last.
-  # Nothing is deleted, so whatever an index already fetched names is still
+  # (tools/desktop/ci/upload-site.sh): the immutable installers and APKs
+  # first, then the Sparkle feeds, and the channel pointers last. Nothing is
+  # deleted, so whatever a feed or pointer already fetched names is still
   # there. R2's S3 API with the AWS CLI of the runner image.
   site-deploy:
     name: site-deploy

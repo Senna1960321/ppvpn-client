@@ -25,7 +25,7 @@ use std::net::Ipv4Addr;
 const OWN_TUN_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 60, 159, 89);
 
 /// Competing proxy or VPN tunnels and processes observed on the host.
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConflictReport {
     /// Apps actively competing (running *and* a tunnel signal holds), by
     /// display name. Empty means no conflict.

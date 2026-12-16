@@ -1,5 +1,6 @@
 //! PPVPN desktop client logic: the Flutter app's bridge and push agent
-//! (apps/flutter) link it, the macOS app and push agent use it through UniFFI.
+//! (`apps/flutter`) link it directly, and the macOS push agent (`apps/macos`)
+//! uses [`PushAgent`] through UniFFI.
 //!
 //! The UI owns nothing but presentation: every state change arrives as a full
 //! [`ClientSnapshot`] through [`ClientListener::on_snapshot`], and everything
@@ -75,7 +76,7 @@ uniffi::setup_scaffolding!();
 // Configuration and platform hooks
 // ---------------------------------------------------------------------------
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClientConfig {
     /// Backend base URL, e.g. `https://www.example.com`.
     pub api_base: String,
@@ -93,7 +94,6 @@ pub struct ClientConfig {
 }
 
 /// Implemented by the native app. Called from background threads.
-#[uniffi::export(with_foreign)]
 pub trait PlatformHooks: Send + Sync {
     /// The single credential blob (JSON bytes) or `None` when signed out.
     ///
@@ -124,7 +124,7 @@ pub trait PlatformHooks: Send + Sync {
     fn uninstall_privileged_service(&self) -> Result<(), PlatformError>;
 }
 
-#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
     #[error("{message}")]
     Failed { message: String },
@@ -138,17 +138,8 @@ pub enum PlatformError {
     Locked { message: String },
 }
 
-impl From<uniffi::UnexpectedUniFFICallbackError> for PlatformError {
-    fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
-        Self::Failed {
-            message: error.reason,
-        }
-    }
-}
-
 /// Implemented by the native app. Called from background threads; hop to the
 /// main thread before touching UI.
-#[uniffi::export(with_foreign)]
 pub trait ClientListener: Send + Sync {
     /// Distinct snapshots arrive in commit order, one callback at a time.
     /// A change made from the callback is delivered after it returns.
@@ -164,7 +155,7 @@ pub trait ClientListener: Send + Sync {
 // Snapshot
 // ---------------------------------------------------------------------------
 
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClientSnapshot {
     pub auth: AuthState,
     pub account: Option<Account>,
@@ -222,14 +213,14 @@ pub struct ClientSnapshot {
 }
 
 /// A node fixed to one of its ingresses (`Replica::endpoint_key`).
-#[derive(uniffi::Record, serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct IngressPin {
     pub node_id: String,
     pub endpoint_key: String,
 }
 
 /// One node's ingresses as the core reports them (`GetStatus.nodes`).
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeIngresses {
     pub node_id: String,
     /// `None`: automatic failover.
@@ -237,7 +228,7 @@ pub struct NodeIngresses {
     pub ingresses: Vec<IngressHealth>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IngressHealth {
     pub endpoint_key: String,
     /// `primary` / `backup`.
@@ -253,7 +244,7 @@ pub struct IngressHealth {
 /// Which traffic goes through the proxy (Settings; persisted on this device,
 /// never synced). Both keep the profile's baseline rules (private networks,
 /// the official API) direct.
-#[derive(uniffi::Enum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RoutingMode {
     /// The profile's routing rules (e.g. domestic sites direct).
     #[default]
@@ -263,7 +254,7 @@ pub enum RoutingMode {
 }
 
 /// How the client connects. Mutually exclusive; the choice is persisted.
-#[derive(uniffi::Enum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConnectionMode {
     /// Transparent routing of all traffic (TUN) through the privileged
     /// service; installs it on first use (admin prompt).
@@ -276,7 +267,7 @@ pub enum ConnectionMode {
 }
 
 /// The connection in the selected mode.
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConnectionState {
     /// Enhanced uses every phase; Compatible only Off / Connecting / On /
     /// Disconnecting / Error.
@@ -310,7 +301,7 @@ pub struct ConnectionState {
 
 /// The path to the current node: through the enhanced-mode core while it is
 /// on, otherwise through the standard-mode core (system proxy / local proxy).
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectionDetail {
     /// Replica (endpoint key) in use, when the core reports it.
     pub endpoint_key: Option<String>,
@@ -324,7 +315,7 @@ pub struct ConnectionDetail {
     pub latency_ms: Option<u32>,
 }
 
-#[derive(uniffi::Enum, Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum AuthState {
     /// Restoring saved credentials at launch.
     #[default]
@@ -337,7 +328,7 @@ pub enum AuthState {
     SignedIn,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeviceCode {
     pub user_code: String,
     pub verification_url: String,
@@ -345,7 +336,7 @@ pub struct DeviceCode {
     pub browser_opened: bool,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Account {
     pub id: String,
     pub name: String,
@@ -354,7 +345,7 @@ pub struct Account {
     pub email: Option<String>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Team {
     pub id: String,
     pub name: String,
@@ -364,7 +355,7 @@ pub struct Team {
     pub active: bool,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProfileSummary {
     pub revision: String,
     /// Service paid-until, RFC 3339.
@@ -374,7 +365,7 @@ pub struct ProfileSummary {
 
 /// A backend message (inbox entry). OS pop-ups come from the push agent
 /// ([`PushAgent`]), not from the inbox.
-#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InboxMessage {
     pub id: u64,
     pub title: String,
@@ -427,7 +418,7 @@ pub enum MessageSeverity {
 }
 
 /// One page of the message list, newest first.
-#[derive(uniffi::Record, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct InboxPage {
     pub items: Vec<InboxMessage>,
     /// All messages of the account.
@@ -435,7 +426,7 @@ pub struct InboxPage {
 }
 
 /// State of the current team's proxy profile.
-#[derive(uniffi::Enum, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ProfileStatus {
     /// Signed out, or signed in and the first download for this team (after
     /// sign-in or a team switch) has not finished.
@@ -467,7 +458,7 @@ pub enum ProfileStatus {
     NodesNotReady,
 }
 
-#[derive(uniffi::Enum, Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum StandardState {
     #[default]
     Stopped,
@@ -496,7 +487,7 @@ pub(crate) struct EnhancedState {
 }
 
 /// Phase of the connection.
-#[derive(uniffi::Enum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConnectionPhase {
     #[default]
     Off,
@@ -517,7 +508,7 @@ pub enum ConnectionPhase {
 /// One entry of one instance (instance × entry). Different entries of the
 /// same instance are different nodes; the client never fails over between
 /// nodes, only between a node's replicas.
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub id: String,
     pub name: String,
@@ -532,7 +523,7 @@ pub struct Node {
     pub replicas: Vec<Replica>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Replica {
     /// Stable endpoint id, unique within the profile.
     pub endpoint_key: String,
@@ -544,7 +535,7 @@ pub struct Replica {
     pub label: Option<String>,
 }
 
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeMethod {
     Icmp,
     Tcp,
@@ -552,7 +543,7 @@ pub enum ProbeMethod {
     Connect,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProbeResult {
     pub node_id: String,
     pub method: ProbeMethod,
@@ -563,7 +554,7 @@ pub struct ProbeResult {
     pub error: Option<ClientErrorInfo>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LocalProxy {
     pub node_id: String,
     pub host: String,
@@ -577,7 +568,7 @@ pub struct LocalProxy {
 /// proxies (standard-mode core) plus enhanced mode when it is on. Despite the
 /// `_bps` suffix (kept for source compatibility), rates are **bytes** per
 /// second, not bits.
-#[derive(uniffi::Record, Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrafficSample {
     /// Upload rate in bytes per second over the last sample interval.
     pub up_bps: u64,
@@ -601,7 +592,6 @@ struct SnapshotDelivery {
     pending: VecDeque<ClientSnapshot>,
 }
 
-#[derive(uniffi::Object)]
 pub struct Client {
     config: ClientConfig,
     platform: Arc<dyn PlatformHooks>,
@@ -643,13 +633,11 @@ pub struct Client {
     shut_down: AtomicBool,
 }
 
-#[uniffi::export(async_runtime = "tokio")]
 impl Client {
     /// Starts restoring saved credentials immediately; watch `on_snapshot`.
     /// The initial state (`AuthState::Restoring`) is not pushed: read
     /// `snapshot()` right after construction. `on_snapshot` only reports
     /// changes; an unchanged snapshot is never sent twice.
-    #[uniffi::constructor]
     pub fn new(
         config: ClientConfig,
         platform: Arc<dyn PlatformHooks>,

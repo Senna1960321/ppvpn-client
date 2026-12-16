@@ -359,28 +359,6 @@ class Downgrade(unittest.TestCase):
         with self.assertRaises(site.Refused):
             self.publish("0.4.1", "1235", {"schema": 1})
 
-    def test_newer_release_supersedes_legacy_five_platform_pointer(self):
-        current = self.published("0.7.7", "385")
-        current["platforms"]["linux-x64-deb"] = {
-            "file": "PPVPN-0.7.7-linux-x64.deb",
-            "url": f"{DOWNLOAD}/v0.7.7/PPVPN-0.7.7-linux-x64.deb",
-            "length": 50935198,
-            "sha256": "08" * 32,
-            "min_os": "ubuntu-22.04",
-        }
-        current["platforms"]["linux-x64-rpm"] = {
-            "file": "PPVPN-0.7.7-linux-x64.rpm",
-            "url": f"{DOWNLOAD}/v0.7.7/PPVPN-0.7.7-linux-x64.rpm",
-            "length": 45086781,
-            "sha256": "b8" * 32,
-            "min_os": "fedora-36",
-        }
-        with self.assertRaises(site.Refused):
-            site.check_pointer(current, "stable")
-        self.assertEqual(self.publish("0.7.8", "386", current), ["desktop"])
-        with self.assertRaises(site.Refused):
-            self.publish("0.7.7", "385", current)
-
 
 class Check(unittest.TestCase):
     def pointer(self):
@@ -416,6 +394,9 @@ class Check(unittest.TestCase):
             "tag": lambda p: p.update(tag="v0.4.1"),
             "local time": lambda p: p.update(published_at="2026-11-01T16:00:00+08:00"),
             "a platform missing": lambda p: p["platforms"].pop("windows-x64"),
+            "an extra platform": lambda p: p["platforms"].update({"linux-x64-deb": dict(
+                p["platforms"]["macos-x64"], file="PPVPN-0.4.0-linux-x64.deb",
+                url=DOWNLOAD + "/v0.4.0/PPVPN-0.4.0-linux-x64.deb")}),
             "http url": lambda p: p["platforms"]["macos-x64"].update(url="http://example.com/" + FILES["macos-x64"]),
             "url of another file": lambda p: p["platforms"]["macos-x64"].update(url=DOWNLOAD + "/v0.4.0/other.dmg"),
             "zero length": lambda p: p["platforms"]["windows-x64"].update(length=0),
