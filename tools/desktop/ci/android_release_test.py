@@ -187,6 +187,23 @@ class AndroidRelease(unittest.TestCase):
             package_relative = f"desktop/stable/0.4.0/1234/{package}"
             self.assertEqual((rehearsal / package_relative).read_bytes(), (self.out / package).read_bytes())
 
+    def test_desktop_only_rebuild_refuses_an_old_android_pointer_before_writing(self):
+        self.package()
+        release(self.out)
+        web = self.root / "site"
+        for _ in range(2):
+            site.build(str(self.out), "v0.4.0", "stable", DOWNLOAD, SITE, str(web), installers_on_site=True)
+        before = {p: p.read_bytes() for p in web.rglob("*") if p.is_file()}
+        desktop = self.root / "desktop-only"
+        desktop.mkdir()
+        release(desktop, version="0.4.1", build="1235")
+        with self.assertRaisesRegex(site.Refused, "android/stable/latest.json"):
+            site.build(str(desktop), "v0.4.1", "stable", DOWNLOAD, SITE, str(web), installers_on_site=True)
+        self.assertEqual(before, {p: p.read_bytes() for p in web.rglob("*") if p.is_file()})
+        clean = self.root / "clean"
+        site.build(str(desktop), "v0.4.1", "stable", DOWNLOAD, SITE, str(clean), installers_on_site=True)
+        self.assertFalse((clean / "android").exists())
+
     def test_bad_apk_prevents_all_desktop_and_android_site_writes(self):
         self.package()
         release(self.out)

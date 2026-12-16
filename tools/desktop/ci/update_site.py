@@ -368,6 +368,11 @@ def build(assets, tag, channel, download_base, site_base, out, current=None, all
         files[f"desktop/{channel}/appcast-{platform}.xml"] = appcast(pointer, platform)
     android_files, android_copies = android_release.site_files(
         assets, site_base, channel, pointer["version"], pointer["build"])
+    # The uploader walks the entire directory, not just the files returned
+    # here. A desktop-only build must not republish an earlier APK pointer.
+    android_pointer = f"android/{channel}/latest.json"
+    if not android_files and os.path.lexists(os.path.join(out, android_pointer)):
+        raise Refused(f"previous {android_pointer} in desktop-only output: use a clean site directory")
     files.update(android_files)
     copies.update(android_copies)
     for relative, source in copies.items():
