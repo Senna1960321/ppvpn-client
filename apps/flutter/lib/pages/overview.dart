@@ -539,7 +539,7 @@ class RouteLine extends StatelessWidget {
   final int current;
   final bool connected;
 
-  /// The phone's: 24 high hops of 11 · 600, no icons, centred, short links.
+  /// The phone's: 24 minimum height, 11 · 600, no icons, centred, short links.
   final bool compact;
 
   @override
@@ -547,7 +547,6 @@ class RouteLine extends StatelessWidget {
     final t = Tokens.of(context);
     final tone = connected ? t.ok : t.accent;
     final reached = current + 1;
-    Widget label(Widget child) => compact ? child : Flexible(child: child);
 
     Widget hop(
       String text, {
@@ -556,8 +555,7 @@ class RouteLine extends StatelessWidget {
       bool wait = false,
       bool mono = false,
     }) => Container(
-      height: compact ? 24 : null,
-      constraints: compact ? null : const BoxConstraints(minHeight: 26),
+      constraints: BoxConstraints(minHeight: compact ? 24 : 26),
       padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 10),
       decoration: BoxDecoration(
         color: wait ? null : t.hop,
@@ -573,8 +571,8 @@ class RouteLine extends StatelessWidget {
             Icon(icon, size: 13, color: wait ? t.t3 : t.t2),
             const SizedBox(width: 6),
           ],
-          label(
-            Text(
+          Flexible(
+            child: Text(
               text,
               style: compact
                   ? (mono
@@ -600,7 +598,7 @@ class RouteLine extends StatelessWidget {
         ],
       ),
     );
-    // Keep a connector with its destination when desktop labels wrap.
+    // Keep a connector with its destination as labels wrap.
     List<Widget> via(bool wait, Widget destination) {
       final dash = Container(
         height: 2,
@@ -612,22 +610,11 @@ class RouteLine extends StatelessWidget {
           ),
         ),
       );
-      if (compact) {
-        return [
-          Flexible(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 22),
-              child: dash,
-            ),
-          ),
-          destination,
-        ];
-      }
       return [
         Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            SizedBox(width: 24, child: dash),
+            SizedBox(width: compact ? 22 : 24, child: dash),
             Flexible(child: destination),
           ],
         ),
@@ -654,13 +641,12 @@ class RouteLine extends StatelessWidget {
         S.current('internet'),
       ].join(' → '),
       child: ExcludeSemantics(
-        child: compact
-            ? Row(mainAxisAlignment: MainAxisAlignment.center, children: path)
-            : Wrap(
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: path,
-              ),
+        child: Wrap(
+          alignment: compact ? WrapAlignment.center : WrapAlignment.start,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: path,
+        ),
       ),
     );
   }
