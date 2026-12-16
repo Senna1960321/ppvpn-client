@@ -174,7 +174,7 @@ if ($env:PPVPN_WINDOWS_ALLOW_UNSIGNED_CLIENT -eq "0") {
 $serviceBins = @("ppvpn-service", "ppvpn-service-install", "ppvpn-service-uninstall")
 $serviceRecord = "allow-unsigned-client.txt"
 # A packaging-only job gets both artifacts from earlier jobs and needs no Cargo.
-if (-not $ServiceDir -or -not $PushAgent) {
+if (-not $ServiceDir) {
   Push-Location $repo
   try {
     $metadata = Invoke-Native "cargo" @("metadata", "--locked", "--no-deps", "--format-version", "1") | ConvertFrom-Json
@@ -226,11 +226,21 @@ if ($PushAgent) {
   Write-Host "==> cargo build ppvpn-flutter ppvpn-push-agent (release)"
   Push-Location $repo
   try {
-    Invoke-Native "cargo" @("build", "--release", "--locked", "-p", "ppvpn-flutter", "-p", "ppvpn-push-agent")
+    # build.target can place even a native build under a triple directory.
+    $agents = @(Invoke-Native "cargo" @("build", "--release", "--locked", "--message-format=json-render-diagnostics",
+                                      "-p", "ppvpn-flutter", "-p", "ppvpn-push-agent") | ForEach-Object {
+      $event = $_ | ConvertFrom-Json
+      if ($event.reason -eq "compiler-artifact" -and $event.target.name -eq "ppvpn-push-agent" -and $event.executable) {
+        $event.executable
+      }
+    })
+    if ($agents.Count -ne 1 -or -not (Test-Path -LiteralPath $agents[0] -PathType Leaf)) {
+      throw "expected exactly one Cargo artifact for ppvpn-push-agent"
+    }
+    $agentExe = $agents[0]
   } finally {
     Pop-Location
   }
-  $agentExe = Join-Path $cargoTargetDir "release\ppvpn-push-agent.exe"
 }
 
 # --- 4. stage ------------------------------------------------------------------------

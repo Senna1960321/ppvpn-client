@@ -349,7 +349,6 @@ if [ "$os" = checks ]; then
 fi
 
 target_dir=$("$root/tools/desktop/cargo-target-dir.sh")
-lib="$target_dir/release"
 if [ "$os" = android ]; then
   # The bridge for the APK's two ABIs (arm64 phones, x86_64 emulators),
   # linked by the NDK's clang for API 26, in jniLibs.
@@ -525,8 +524,25 @@ else
   # so the dependencies they share compile once, and package-windows.ps1's
   # build, the same command, finds them built.
   agent=()
-  case $os in windows) agent=(-p ppvpn-push-agent) ;; esac
-  (cd "$root" && cargo build --release --locked -p ppvpn-flutter ${agent[@]+"${agent[@]}"})
+  python=python3
+  case $os in windows) agent=(-p ppvpn-push-agent); python=python ;; esac
+  # Cargo's build.target adds a triple below target_directory even when
+  # building for the host. Use this invocation's artifact, never a guess.
+  lib=$(
+    cd "$root"
+    cargo build --release --locked --message-format=json-render-diagnostics \
+      -p ppvpn-flutter ${agent[@]+"${agent[@]}"} | "$python" -c '
+import json, sys
+from pathlib import Path
+name = "ppvpn_flutter.dll" if sys.argv[1] == "windows" else "libppvpn_flutter.dylib"
+paths = [Path(file) for event in map(json.loads, sys.stdin)
+         if event["reason"] == "compiler-artifact" and event["target"]["name"] == "ppvpn_flutter"
+         for file in event["filenames"] if Path(file).name == name]
+if len(paths) != 1 or not paths[0].is_file():
+    sys.exit(f"expected exactly one Cargo artifact for {name}")
+sys.stdout.write(paths[0].parent.as_posix())
+' "$os"
+  )
 fi
 if [ "$os" = android ]; then
   # versionCode must be positive.
