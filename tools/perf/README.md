@@ -23,6 +23,9 @@ A result exactly at a limit passes. With a measured idle CPU baseline of zero, t
 
 ## Metrics
 
+`report.py collect` fails if the selected engine has no numeric measurements and no binary size was supplied.
+`check` and `compare` reject empty candidate reports. Partial runs and size-only reports remain supported.
+
 All metrics use the same profile: one Shadowsocks 2022 node and one AnyTLS node, both on loopback.
 
 - **standard instance** (local proxy, no TUN):
