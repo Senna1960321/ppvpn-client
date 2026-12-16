@@ -166,10 +166,11 @@ the CLI allows enough time for the selected ingresses to run in batches of that 
 - Without `--json`, results go to stdout and errors to stderr as `Error: <message>`.
 - With `--json`, stdout carries exactly one JSON value per invocation, for errors too:
   `{"ok": false, "code": "<CODE>", "message": "<text>", "retryable": <bool>}`. Progress and warnings go to
-  stderr.
+  stderr. If writing a successful result fails, the CLI exits with code 1 and leaves any partial
+  JSON as is. It never appends a second document.
 - `--json` combined with `-h` or `--help` returns `{"ok": true, "help": "<text>"}` for the requested
   command. The text is the same as the corresponding plain help, including line breaks. If stdout
-  fails while writing help, the exit code is 1. A failed JSON write is not followed by a second document.
+  fails while writing help, the exit code is 1.
 - `code` is stable and upper-case; `message` is for people and may change.
 - Unrelated Unix environment entries may contain arbitrary bytes. If a command needs a text setting
   such as `HOME` and the supplied value is not UTF-8, it reports `ENVIRONMENT_INVALID` (exit 8) and
