@@ -461,10 +461,12 @@ class _RegionChips extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    Widget chip(String? region) {
+    Widget chip(int index, String? region) {
       final on = region == selected;
       final text = region ?? S.current('allRegions');
       return Pressable(
+        // Cancel a held press if the region at this position changes.
+        key: ValueKey((index, region)),
         onPress: () => onSelect(region),
         selected: on,
         label: text,
@@ -502,7 +504,7 @@ class _RegionChips extends StatelessWidget {
         children: [
           for (final (i, region) in <String?>[null, ...regions].indexed) ...[
             if (i > 0) const SizedBox(width: 8),
-            chip(region),
+            chip(i, region),
           ],
         ],
       ),
