@@ -414,7 +414,7 @@ int? _daysLeft(String? rfc3339) {
   return remaining.isNegative ? null : remaining.inDays;
 }
 
-/// A 50 row: the 32 icon tile, the 17 title, the value in t3 (14), then
+/// A row at least 50 high: the 32 icon tile, the 17 title, the value in t3 (14), then
 /// the chevron, or ↗ for a web page.
 class _Row extends StatelessWidget {
   const _Row({required this.icon, required this.title, required this.onPress, this.value, this.web = false});
@@ -442,17 +442,18 @@ class _Row extends StatelessWidget {
             PhoneTile(icon: icon),
             const SizedBox(width: 12),
             Expanded(
-              child: Text(
-                title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: t.phoneRowTitle.copyWith(letterSpacing: -0.34),
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 2,
+                children: [
+                  Text(title, style: t.phoneRowTitle.copyWith(letterSpacing: -0.34)),
+                  if (value case final text?)
+                    Text(text, style: t.phoneBody.copyWith(fontSize: 14, height: 20 / 14, color: t.t3)),
+                ],
               ),
             ),
-            if (value case final text?) ...[
-              const SizedBox(width: 8),
-              Text(text, style: t.phoneBody.copyWith(fontSize: 14, height: 20 / 14, color: t.t3)),
-            ],
             const SizedBox(width: 6),
             Icon(web ? AppIcons.arrowUpRight : AppIcons.chevronRight, size: 16, color: t.t3),
           ],
