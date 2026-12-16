@@ -97,6 +97,8 @@ class Settings {
     if (text.isNotEmpty && !text.startsWith('https://') && !text.startsWith('http://')) {
       return ApiOverrideResult.invalid;
     }
+    // The editor can retain a trailing slash after the first successful save.
+    if (text == apiOverride.value) return ApiOverrideResult.saved;
     if (_save(apiOverride: text) != null) return ApiOverrideResult.failed;
     apiOverride.value = text;
     return ApiOverrideResult.saved;
