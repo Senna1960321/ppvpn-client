@@ -37,6 +37,17 @@ void main() {
     );
     expect(second.single.up, 50);
   });
+  test('a new session inherits neither partial bytes nor elapsed time', () {
+    final history = TrafficHistory();
+    const old = rust.UiTraffic(up: 900, down: 700);
+    const current = rust.UiTraffic(up: 30, down: 50);
+    history.add(old, Duration.zero);
+    history.add(old, const Duration(seconds: 2));
+    history.reset();
+    const start = Duration(seconds: 4);
+    expect(history.add(current, start), isEmpty);
+    expect(history.add(current, start + TrafficHistory.interval), [current]);
+  });
   test('background gaps do not paint stale high traffic', () {
     final history = TrafficHistory();
     history.add(const rust.UiTraffic(up: 100, down: 100), Duration.zero);

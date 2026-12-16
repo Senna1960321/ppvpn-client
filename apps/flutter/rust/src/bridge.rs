@@ -164,6 +164,11 @@ struct Listener(Arc<Events>);
 impl ClientListener for Listener {
     fn on_snapshot(&self, snapshot: ClientSnapshot) {
         let mut pending = self.0.pending.lock().unwrap();
+        // Snapshots coalesce, so a quick login can hide the logout from Dart.
+        if !matches!(snapshot.auth, AuthState::SignedIn) {
+            pending.traffic = None;
+            pending.reset_traffic = true;
+        }
         pending.snapshot = Some(self.0.snapshot(&snapshot));
         drop(pending);
         self.0.ready.notify_one();
@@ -637,6 +642,35 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(*events.latest_probe.borrow(), batch);
+    }
+
+    #[test]
+    fn coalesced_logout_discards_pending_traffic() {
+        let events = Arc::new(Events::default());
+        let listener = Listener(events.clone());
+        let mut snapshot = ready("r1");
+        let sample = || TrafficSample {
+            up_bps: 12,
+            down_bps: 76,
+            up_total: 1200,
+            down_total: 7600,
+        };
+        listener.on_snapshot(snapshot.clone());
+        listener.on_traffic(sample());
+        listener.on_snapshot(snapshot.clone());
+        assert!(events.pending.lock().unwrap().traffic.is_some());
+        assert!(!events.pending.lock().unwrap().reset_traffic);
+
+        // Dart only sees the last snapshot of the batch.
+        snapshot.auth = AuthState::SignedOut;
+        listener.on_snapshot(snapshot.clone());
+        snapshot.auth = AuthState::SignedIn;
+        listener.on_snapshot(snapshot);
+        let batch = std::mem::take(&mut *events.pending.lock().unwrap());
+        assert!(batch.traffic.is_none());
+        assert!(batch.reset_traffic);
+        listener.on_traffic(sample());
+        assert!(events.pending.lock().unwrap().traffic.is_some());
     }
 
     #[test]
