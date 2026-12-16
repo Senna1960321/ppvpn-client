@@ -276,6 +276,10 @@ fn completion_scripts_for_each_shell() {
     for shell in ["bash", "zsh", "fish"] {
         let out = run(&["completion", shell]);
         assert_eq!(out.code, 0, "{shell}: {}", out.stderr);
+        assert!(!out.stdout.contains("daemon"), "{shell}: hidden command");
+        assert!(out.stdout.contains("start"), "{shell}: public command");
+        assert!(out.stdout.contains("pin"), "{shell}: nested command");
+        assert!(out.stdout.contains("json"), "{shell}: global flag");
         assert!(out.stdout.contains("ppvpn"), "{shell}");
         assert!(
             out.stdout.contains("ingress"),
