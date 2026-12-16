@@ -1245,16 +1245,17 @@ jobs:
       - name: The stable releases, newest first
         if: ${{ !inputs.rehearsal }}
         run: |
-          set -eu
+          set -euo pipefail
           if [ -z "$SITE_BASE" ]; then
             echo "the variable DESKTOP_SITE_BASE (the update site's https address) is not set" >&2
             exit 1
           fi
-          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,isPrerelease,isDraft \
-            --jq '.[] | select(.isDraft or .isPrerelease | not) | .tagName' \
-            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-            | awk -F. '{ major = substr($1, 2) + 0 } major > 0 || $2 + 0 >= 6' \
-            | sort -V -r | head -n 1 > tags || true
+          # Published order need not match version order. Finish every page
+          # before selecting a tag, and fail if the listing was incomplete.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft or .prerelease | not) | .tag_name' > release-tags
+          awk -F. '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && (substr($1, 2) + 0 > 0 || $2 + 0 >= 6)' release-tags \
+            | sort -V -r | sed -n '1p' > tags
           if [ ! -s tags ]; then
             echo "no stable release from v0.6.0 on: nothing to upload" >&2
             exit 1
