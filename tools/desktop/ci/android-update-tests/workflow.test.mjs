@@ -40,6 +40,41 @@ test("the shared release counter accepts padded decimal offsets and rejects over
   }
 });
 
+test("manual versions must round-trip through Windows file versions", t => {
+  const directory = mkdtempSync(join(tmpdir(), "release-version-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const script = jobs.prepare.steps.find(step => step.id === "resolve").run;
+  for (const channel of ["dev", "stable"]) {
+    for (const [input, expected] of [
+      ["v0.6.0", "0.6.0"], ["1.0.65535", "1.0.65535"], ["65535.65535.0", "65535.65535.0"],
+      ["00.7.1", null], ["0.07.1", null], ["1.0.01", null],
+      ["65536.0.0", null], ["0.65536.1", null], ["1.0.65536", null],
+      ["1.0.18446744073709551617", null], ["1.2.3-rc", null], ["1.2.3\n", null],
+      ["0.5.21", channel === "dev" ? "0.5.21" : null],
+    ]) {
+      const output = join(directory, "output");
+      rmSync(output, { force: true });
+      const result = spawnSync("bash", ["-e", "-c", script], {
+        cwd: directory, encoding: "utf8",
+        env: {
+          PATH: process.env.PATH, EVENT: "workflow_dispatch", CHANNEL: channel, VERSION: input,
+          REHEARSAL: String(channel === "stable"), REF_TYPE: "branch", REF_NAME: "main",
+          BUILD_OFFSET: "0", RUN_NUMBER: "1", GITHUB_OUTPUT: output,
+          GITHUB_STEP_SUMMARY: join(directory, "summary"),
+        },
+      });
+      if (result.error) throw result.error;
+      if (expected === null) {
+        assert.equal(result.status, 1, channel + " " + input);
+        assert.throws(() => readFileSync(output), { code: "ENOENT" });
+      } else {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(readFileSync(output, "utf8").match(/^version=(.*)$/m)?.[1], expected);
+      }
+    }
+  }
+});
+
 function values() {
   const needs = Object.fromEntries(jobs["release-files"].needs.map(name => [name, { result: "success" }]));
   needs.prepare.outputs = { channel: "stable", publish: "true" };

@@ -165,10 +165,18 @@ jobs:
               ;;
             dev|stable)
               version=${VERSION#v}
-              if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-                echo "version must be x.y.z, got '$VERSION'" >&2
+              # Windows stores each component in 16 bits. The package
+              # compares its numeric file version with this exact string.
+              if [[ ! $version =~ ^([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})$ ]]; then
+                echo "version must be x.y.z with components from 0 to 65535, got '$VERSION'" >&2
                 exit 1
               fi
+              for part in "${BASH_REMATCH[@]:1}"; do
+                if [[ $part == 0?* ]] || (( 10#$part > 65535 )); then
+                  echo "version components must be 0 to 65535 without leading zeros, got '$VERSION'" >&2
+                  exit 1
+                fi
+              done
               environment="desktop-release-$CHANNEL"
               ;;
             *) echo "unknown channel $CHANNEL" >&2; exit 1 ;;
