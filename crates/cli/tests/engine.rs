@@ -666,3 +666,32 @@ fn concurrent_choices_survive_the_next_start() {
         assert_eq!(state["nodes"][0]["pinned_endpoint_key"], pin);
     }
 }
+
+#[test]
+fn unavailable_temporary_storage_leaves_live_and_saved_choices_unchanged() {
+    let session = Session::new();
+    session.write_profile(&fixture());
+    session.ok(&["start"]);
+    session.ok(&["mode", "rules"]);
+    let paths = session.paths();
+    let before = session.settings();
+    // Simulate a directory that cannot accept another temporary file.
+    for attempt in 0..16 {
+        let name = format!(".tmp-{}-{attempt}", std::process::id());
+        std::fs::write(paths.config_dir.join(name), b"busy").unwrap();
+    }
+    for args in [
+        &["mode", "global"][..],
+        &["use", SAN_JOSE],
+        &["ingress", "pin", TOKYO, "9002"],
+    ] {
+        let (code, error) = session.run(args);
+        assert_eq!(code, 8);
+        assert_eq!(error["code"], "SETTINGS_UNAVAILABLE");
+        assert_eq!(session.settings(), before);
+    }
+    let status = session.ok(&["status"]);
+    assert_eq!(status["routing_mode"], "rules");
+    assert_eq!(status["selected_node_id"], TOKYO);
+    assert!(status["nodes"][0]["pinned_endpoint_key"].is_null());
+}

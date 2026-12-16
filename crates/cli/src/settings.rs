@@ -10,7 +10,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CliError, Result};
-use crate::paths::{ensure_private_dir, write_private_file};
+use crate::paths::{ensure_private_dir, stage_private_file};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,7 +121,7 @@ impl Settings {
         self.save_after(path, || Ok(()))
     }
 
-    /// Check the exact bytes before changing the daemon. Only replace the
+    /// Stage the exact bytes before changing the daemon. Only replace the
     /// saved choices if the live change succeeds.
     pub(crate) fn save_after<T>(
         &self,
@@ -152,8 +152,9 @@ impl Settings {
                 data.push(b'\n');
             }
         }
+        let pending = stage_private_file(path, &data).map_err(unwritable)?;
         let result = apply()?;
-        write_private_file(path, &data).map_err(unwritable)?;
+        pending.commit().map_err(unwritable)?;
         Ok(result)
     }
 }
@@ -239,6 +240,27 @@ mod tests {
         assert_eq!(error.exit_code(), 8);
         assert_eq!(fs::read(&path).unwrap(), previous);
         assert_eq!(Settings::load(&path).unwrap(), settings);
+    }
+
+    #[test]
+    fn a_rejected_live_edit_discards_only_the_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let old = Settings::default();
+        old.save(&path).unwrap();
+
+        let mut next = old.clone();
+        next.routing_mode = RoutingMode::Global;
+        let error = next
+            .save_after(&path, || {
+                assert_eq!(Settings::load(&path).unwrap(), old);
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+                Err::<(), _>(CliError::argument("rejected edit"))
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        assert_eq!(Settings::load(&path).unwrap(), old);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

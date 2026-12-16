@@ -199,16 +199,47 @@ pub fn ensure_private_dir(dir: &Path, create_parents: bool) -> io::Result<()> {
 
 /// Writes `data` to `path` atomically with mode 0600.
 pub fn write_private_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    stage_private_file(path, data)?.commit()
+}
+
+/// A synced replacement in the destination directory. Dropping it before
+/// commit (including on a failed live edit) leaves the old file in place.
+pub(crate) struct PendingWrite<'a> {
+    path: &'a Path,
+    temporary: PathBuf,
+    committed: bool,
+}
+
+impl PendingWrite<'_> {
+    pub(crate) fn commit(mut self) -> io::Result<()> {
+        fs::rename(&self.temporary, self.path)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingWrite<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.temporary);
+        }
+    }
+}
+
+pub(crate) fn stage_private_file<'a>(path: &'a Path, data: &[u8]) -> io::Result<PendingWrite<'a>> {
     use std::io::Write;
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("no parent directory"))?;
-    let mut tmp = tempfile_in(dir)?;
-    tmp.1.write_all(data)?;
-    tmp.1.sync_all()?;
-    fs::rename(&tmp.0, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp.0);
-    })
+    let (temporary, mut file) = tempfile_in(dir)?;
+    let pending = PendingWrite {
+        path,
+        temporary,
+        committed: false,
+    };
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(pending)
 }
 
 fn tempfile_in(dir: &Path) -> io::Result<(PathBuf, fs::File)> {
