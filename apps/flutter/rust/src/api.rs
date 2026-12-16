@@ -179,10 +179,14 @@ pub struct UiTraffic {
     pub down: i64,
 }
 
+#[frb]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UiEvents {
     pub snapshot: Option<UiSnapshot>,
     pub traffic: Option<UiTraffic>,
+    /// A signed-out state occurred, even if a later snapshot replaced it.
+    #[frb(default = false)]
+    pub reset_traffic: bool,
     /// Speed-test results since the previous call, the latest per node.
     pub probes: Vec<UiProbe>,
 }

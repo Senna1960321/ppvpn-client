@@ -92,16 +92,16 @@ class AppState with WidgetsBindingObserver {
 
   final ValueNotifier<rust.UiSnapshot> snapshot;
   final ValueNotifier<List<rust.UiNode>> nodes = ValueNotifier(const []);
-  final ValueNotifier<rust.UiTraffic> traffic = ValueNotifier(
-    const rust.UiTraffic(up: 0, down: 0),
-  );
+  static const _idleTraffic = rust.UiTraffic(up: 0, down: 0);
+  final ValueNotifier<rust.UiTraffic> traffic = ValueNotifier(_idleTraffic);
 
   /// Visible traffic plus offscreen neighbours for stable curve tangents.
   final ValueNotifier<List<rust.UiTraffic>> history = ValueNotifier(
-    List.filled(historyLength, const rust.UiTraffic(up: 0, down: 0)),
+    List.filled(historyLength, _idleTraffic),
   );
   final _historyClock = Stopwatch()..start();
   final _historySampler = TrafficHistory();
+  int _pendingSignOuts = 0;
   static const historyVisibleLength = 4;
   // Two older samples feed the causal filter; an offscreen segment keeps
   // the left edge covered while a new point slides into view.
@@ -136,14 +136,24 @@ class AppState with WidgetsBindingObserver {
     teamRefresh.value = TeamRefresh.idle;
   }
 
+  void _clearTraffic() {
+    _historySampler.reset();
+    traffic.value = _idleTraffic;
+    history.value = List.filled(historyLength, _idleTraffic);
+  }
+
+  // Initial account metadata and switching teams keep the same session.
+  bool _accountChanged(rust.UiSnapshot before, rust.UiSnapshot next) =>
+      before.auth != next.auth || (before.accountName != null && before.accountName != next.accountName);
+
   void _listenForAccountChanges() {
     var previous = snapshot.value;
     snapshot.addListener(() {
       final before = previous;
       final next = snapshot.value;
       previous = next;
-      // Initial account metadata and switching teams keep the same choices.
-      if (before.auth != next.auth || (before.accountName != null && before.accountName != next.accountName)) {
+      if (_accountChanged(before, next)) {
+        _clearTraffic();
         _clearTeams();
         if (before.auth == rust.UiAuth.signedIn) _clearInbox();
       }
@@ -283,6 +293,10 @@ class AppState with WidgetsBindingObserver {
       }
       if (_stopped) return;
       final next = events.snapshot;
+      final changed = next != null && _accountChanged(snapshot.value, next);
+      // A logout and login can coalesce into a single, even identical,
+      // snapshot. In that case the account listener will not see the logout.
+      if (events.resetTraffic && !changed) _clearTraffic();
       if (next != null) {
         _followVpn(snapshot.value.phase, next.phase);
         _followSignIn(snapshot.value, next);
@@ -297,7 +311,12 @@ class AppState with WidgetsBindingObserver {
         _refreshNodes(next);
       }
       final sample = events.traffic;
-      if (sample != null) {
+      // A rate in a transition batch can belong to the previous session.
+      if (sample != null &&
+          !events.resetTraffic &&
+          !changed &&
+          _pendingSignOuts == 0 &&
+          snapshot.value.auth == rust.UiAuth.signedIn) {
         traffic.value = sample;
         final buckets = _historySampler.add(sample, _historyClock.elapsed);
         if (buckets.isNotEmpty) {
@@ -410,13 +429,19 @@ class AppState with WidgetsBindingObserver {
 
   Future<void> signIn() => _run(rust.signIn);
   void cancelSignIn() => rust.cancelSignIn();
-  Future<void> signOut() {
+  Future<void> signOut() async {
     // The event pump can coalesce logout and a same-name login. Discard the old
     // account's choices synchronously, before waiting for Rust or the network.
-    _discardProbes();
-    _clearTeams();
-    _clearInbox();
-    return _run(rust.signOut);
+    _pendingSignOuts++;
+    try {
+      _discardProbes();
+      _clearTeams();
+      _clearInbox();
+      _clearTraffic();
+      await _run(rust.signOut);
+    } finally {
+      _pendingSignOuts--;
+    }
   }
 
   Future<void> connect() => _run(() => _withVpn(rust.connect));
