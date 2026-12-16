@@ -793,6 +793,17 @@ class CopyButton extends StatefulWidget {
 
 class _CopyButtonState extends State<CopyButton> {
   Timer? _reset;
+  int _request = 0;
+  bool _failed = false;
+
+  @override
+  void didUpdateWidget(CopyButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) {
+      _request++;
+      _reset?.cancel();
+    }
+  }
 
   @override
   void dispose() {
@@ -800,26 +811,33 @@ class _CopyButtonState extends State<CopyButton> {
     super.dispose();
   }
 
+  Future<void> _copy() async {
+    final request = ++_request;
+    var failed = false;
+    try {
+      await Clipboard.setData(ClipboardData(text: widget.text));
+    } on Exception {
+      failed = true;
+    }
+    if (!mounted || request != _request) return;
+    _reset?.cancel();
+    setState(() {
+      _failed = failed;
+      _reset = Timer(const Duration(milliseconds: 1600), () => setState(() {}));
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
-    final copied = _reset?.isActive ?? false;
+    final feedback = _reset?.isActive ?? false;
     return Button(
       kind: widget.kind,
       height: widget.height,
       fontSize: 12,
-      label: copied
-          ? '✓ ${S.current('copied')}'
+      label: feedback
+          ? (_failed ? S.current('failed') : '✓ ${S.current('copied')}')
           : widget.label ?? S.current('copy'),
-      onPress: () async {
-        await Clipboard.setData(ClipboardData(text: widget.text));
-        _reset?.cancel();
-        setState(
-          () => _reset = Timer(
-            const Duration(milliseconds: 1600),
-            () => setState(() {}),
-          ),
-        );
-      },
+      onPress: _copy,
     );
   }
 }
