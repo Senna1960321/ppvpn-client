@@ -285,7 +285,7 @@ fn completion_scripts_for_each_shell() {
 }
 
 #[test]
-fn help_and_completion_report_a_closed_output_stream() {
+fn commands_report_a_closed_output_stream() {
     struct ClosedPipe(usize);
     impl std::io::Write for ClosedPipe {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -302,7 +302,9 @@ fn help_and_completion_report_a_closed_output_stream() {
     }
 
     for args in [
-        &["ppvpn", "completion", "bash"][..],
+        &["ppvpn", "version"][..],
+        &["ppvpn", "--json", "version"],
+        &["ppvpn", "completion", "bash"],
         &["ppvpn", "completion", "zsh"],
         &["ppvpn", "completion", "fish"],
         &["ppvpn", "--help"],
@@ -322,6 +324,46 @@ fn help_and_completion_report_a_closed_output_stream() {
         } else {
             assert_eq!(stderr, b"Error: output closed\n", "{args:?}");
         }
+    }
+}
+
+#[test]
+fn a_partial_json_result_is_not_followed_by_a_second_document() {
+    #[derive(Default)]
+    struct ShortWrite {
+        bytes: Vec<u8>,
+        failed: bool,
+    }
+    impl std::io::Write for ShortWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if self.bytes.is_empty() {
+                self.bytes.push(buf[0]);
+                return Ok(1);
+            }
+            if !self.failed {
+                self.failed = true;
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for command in ["version", "mode", "--help"] {
+        let argv = ["ppvpn", "--json", command].map(std::ffi::OsString::from);
+        let mut stdout = ShortWrite::default();
+        let mut stderr = Vec::new();
+        let code = ppvpn_cli::run(&argv, &Home::new().env(), &mut stdout, &mut stderr);
+        assert_eq!(code, 1, "{command}");
+        assert!(stderr.is_empty(), "{command}");
+        assert_eq!(String::from_utf8(stdout.bytes).unwrap(), "{", "{command}");
     }
 }
 

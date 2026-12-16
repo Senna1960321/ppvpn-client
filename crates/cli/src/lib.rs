@@ -23,7 +23,7 @@ use clap::Parser;
 
 use crate::cli::Cli;
 use crate::env::Env;
-use crate::error::CliError;
+use crate::error::{CliError, Exit};
 use crate::output::Printer;
 
 /// What an embedder or a test may replace: the compiled-in build
@@ -84,13 +84,7 @@ pub fn run_with(
                     write!(printer.stdout, "{}", err.render())
                 };
                 if let Err(err) = result {
-                    let error = commands::output_error(err);
-                    // The JSON writer may already have emitted a prefix.
-                    // Never append another document to that stream.
-                    if !json {
-                        let _ = printer.failure(&error);
-                    }
-                    return error.exit_code();
+                    return report_error(&mut printer, commands::output_error(err));
                 }
                 return 0;
             }
@@ -119,9 +113,16 @@ pub fn run_with(
     };
     match commands::run(&cli, env, hooks, &mut printer) {
         Ok(()) => 0,
-        Err(error) => {
-            let _ = printer.failure(&error);
-            error.exit_code()
-        }
+        Err(error) => report_error(&mut printer, error),
     }
+}
+
+fn report_error(printer: &mut Printer<'_>, error: CliError) -> i32 {
+    // A failed stdout write may already have emitted part of the result.
+    // Only a local output error precludes reporting an error as JSON.
+    let failed_write = error.exit == Exit::Other && error.code == "OUTPUT_FAILED";
+    if !printer.json || !failed_write {
+        let _ = printer.failure(&error);
+    }
+    error.exit_code()
 }
