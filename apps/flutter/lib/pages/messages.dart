@@ -107,6 +107,21 @@ class _MessagesPageState extends State<MessagesPage> {
     if (index >= items.length - 2) unawaited(messages.loadMore());
   }
 
+  ({int id, VoidCallback show})? _adjacent(List<rust.UiMessage> items, int index, int step) {
+    final target = index + step;
+    if (target < 0 || target >= items.length) return null;
+    final source = items[index].id;
+    final id = items[target].id;
+    return (id: id, show: () {
+      // A response can arrive before the button is rebuilt with its new key.
+      if (!_current || _openId != source) return;
+      final latest = messages.view.value.items;
+      final current = latest.indexWhere((item) => item.id == source);
+      final next = current + step;
+      if (current >= 0 && next >= 0 && next < latest.length && latest[next].id == id) _show(next);
+    });
+  }
+
   void _back() => setState(() {
     _navigation++;
     _openId = null;
@@ -180,8 +195,8 @@ class _MessagesPageState extends State<MessagesPage> {
                       position: (index: open, total: view.total > view.items.length ? view.total : view.items.length),
                       selection: _selection,
                       onBack: _back,
-                      onPrevious: open > 0 ? () => _showId(view.items[open - 1].id) : null,
-                      onNext: open + 1 < view.items.length ? () => _showId(view.items[open + 1].id) : null,
+                      previous: _adjacent(view.items, open, -1),
+                      next: _adjacent(view.items, open, 1),
                       onToggleRead: () => unawaited(messages.setRead(view.items[open], !view.items[open].read)),
                       onLink: () => messages.openLink(view.items[open]),
                     )
@@ -715,8 +730,8 @@ class _Detail extends StatelessWidget {
     this.position,
     required this.selection,
     required this.onBack,
-    this.onPrevious,
-    this.onNext,
+    this.previous,
+    this.next,
     this.onToggleRead,
     this.onLink,
   });
@@ -729,8 +744,8 @@ class _Detail extends StatelessWidget {
   /// The full text's selection.
   final FocusNode selection;
   final VoidCallback onBack;
-  final VoidCallback? onPrevious;
-  final VoidCallback? onNext;
+  final ({int id, VoidCallback show})? previous;
+  final ({int id, VoidCallback show})? next;
   final VoidCallback? onToggleRead;
   final VoidCallback? onLink;
 
@@ -785,16 +800,18 @@ class _Detail extends StatelessWidget {
                       Button(
                         kind: ButtonKind.icon,
                         height: 26,
+                        key: ValueKey((message.id, previous?.id, 'previous')),
                         icon: AppIcons.chevronUp,
                         semanticsLabel: s('prevMsg'),
-                        onPress: onPrevious,
+                        onPress: previous?.show,
                       ),
                       Button(
                         kind: ButtonKind.icon,
                         height: 26,
+                        key: ValueKey((message.id, next?.id, 'next')),
                         icon: AppIcons.chevronDown,
                         semanticsLabel: s('nextMsg'),
-                        onPress: onNext,
+                        onPress: next?.show,
                       ),
                     ],
                   ],

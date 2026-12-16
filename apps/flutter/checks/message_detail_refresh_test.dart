@@ -116,4 +116,52 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
     },
   );
+  for (final step in ['nextMsg', 'prevMsg']) {
+    for (final rebuild in [false, true]) {
+      testWidgets('a $step press keeps its destination (rebuilt=$rebuild)', (
+        tester,
+      ) async {
+        final api = InboxApi();
+        RustLib.initMock(api: api);
+        addTearDown(RustLib.dispose);
+        final inbox = MessagesState(fixed: false, onError: fail);
+        final cached = [message(1), message(2)];
+        inbox.view.value = MessagesView(
+          items: cached,
+          loaded: true,
+          total: cached.length,
+        );
+        await tester.pumpWidget(
+          WidgetsApp(
+            color: Tokens.light.bg,
+            home: FTheme(
+              data: Tokens.light.forui,
+              child: MessagesPage(app: InboxApp(inbox)),
+            ),
+            pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
+              settings: settings,
+              pageBuilder: (context, _, _) => builder(context),
+            ),
+          ),
+        );
+        final source = step == 'nextMsg' ? 1 : 2;
+        await tester.tap(find.text('Title $source'));
+        await tester.pumpAndSettle();
+        final button = find.bySemanticsLabel(S.current(step));
+        final press = await tester.startGesture(tester.getCenter(button));
+        await tester.pump();
+        api.page.complete(
+          UiMessagePage(items: [message(1), message(3), message(2)], total: 3),
+        );
+        await tester.idle();
+        if (rebuild) await tester.pump();
+        await press.up();
+        await tester.pumpAndSettle();
+        expect(find.text('Body $source'), findsOneWidget);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        expect(find.text('Body 3'), findsOneWidget);
+      });
+    }
+  }
 }
