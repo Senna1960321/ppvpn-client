@@ -124,6 +124,16 @@ for platform in "${PLATFORMS[@]}"; do
   fi
 done
 
+# The stable release includes every collected file, even files the website
+# itself would skip. Only the metadata's desktop installers belong there.
+for installer in "$DIR"/*-setup.exe "$DIR"/*.dmg "$DIR"/*.pkg; do
+  [[ -f "$installer" ]] || continue
+  for name in "${FILE[@]}" "${INSTALL[@]}"; do
+    [[ "$installer" != "$DIR/$name" ]] || continue 2
+  done
+  die "unexpected desktop installer: ${installer##*/}"
+done
+
 # key <tab> local file, in upload order: the release objects of every platform.
 PLAN="$(mktemp)" WORK="$(mktemp -d)"
 trap 'rm -rf "$PLAN" "$WORK"' EXIT

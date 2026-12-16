@@ -153,6 +153,24 @@ test("only the current website APK and its metadata enter the artifact", () => {
   ]);
 });
 
+test("Windows signing checks and artifact collection use the packaged installer", () => {
+  const steps = jobs.windows.steps;
+  const build = steps.find(step => step.name === "Build installer and release metadata");
+  const signer = steps.find(step => step.name === "The installer's signer");
+  const output = steps.find(step => step.with?.name === "desktop-windows-x64");
+  const installer = "PPVPN-0.7.12-windows-x64-setup.exe";
+  const context = JSON.parse(JSON.stringify({ steps: { [build.id]: { outputs: { installer } } } }), data.reviver);
+  const resolve = value => value.replace(/\$\{\{([^}]+)\}\}/g, (_, source) => {
+    const expression = new Parser(new Lexer(source.trim()).lex().tokens, ["steps"], []).parse();
+    return new Evaluator(expression, context).evaluate().value;
+  });
+  assert.equal(resolve(signer.env.INSTALLER), installer);
+  assert.deepEqual(resolve(output.with.path).trim().split("\n").sort(), [
+    "dist/windows/" + installer,
+    "dist/windows/release-meta-windows-x64.json",
+  ]);
+});
+
 function runsInActions(job, context, cancelled = false) {
   // GitHub Actions injects `success() && (...)` whenever `if:` is omitted or
   // calls no status check function; `success()` is false when any direct or

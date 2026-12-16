@@ -428,12 +428,20 @@ jobs:
         run: tools/desktop/ci/artifact-signing.ps1 -Setup
       # Signs the binaries, the uninstaller and the installer (sign-file.ps1).
       - name: Build installer and release metadata
+        id: package
         shell: powershell
-        run: apps/flutter/scripts/package-windows.ps1 -ServiceDir build\windows-service -PushAgent target\release\ppvpn-push-agent.exe
+        run: |
+          apps/flutter/scripts/package-windows.ps1 -ServiceDir build\windows-service -PushAgent target\release\ppvpn-push-agent.exe
+          # On a merge the package takes its version from Cargo.toml.
+          $meta = Get-Content -Raw dist\windows\release-meta-windows-x64.json | ConvertFrom-Json
+          if (-not $meta.file) { throw "missing Windows installer name" }
+          "installer=$($meta.file)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: The installer's signer
         if: env.ARTIFACT_SIGNING == 'true'
         shell: powershell
-        run: apps/flutter/scripts/check-publisher.ps1 (Get-Item dist\windows\*-setup.exe).FullName
+        env:
+          INSTALLER: ${{ steps.package.outputs.installer }}
+        run: apps/flutter/scripts/check-publisher.ps1 (Get-Item -LiteralPath "dist\windows\$env:INSTALLER").FullName
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         timeout-minutes: 10
         with:
@@ -443,7 +451,7 @@ jobs:
           # release, a dev build's are for testing. Other builds: the default.
           retention-days: ${{ needs.prepare.outputs.environment && 3 || 0 }}
           path: |
-            dist/windows/*-setup.exe
+            dist/windows/${{ steps.package.outputs.installer }}
             dist/windows/release-meta-windows-x64.json
 
   # One DMG and .pkg per architecture of the Flutter app (#401), each built

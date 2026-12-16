@@ -137,6 +137,23 @@ class UploadDownloads(unittest.TestCase):
         self.assertIn(f"pointer  {POINTERS}/release-meta-macos-arm64.json", lines)
         self.assertEqual(self.calls("head-object"), [])
 
+    def test_plan_refuses_installers_outside_the_desktop_metadata(self):
+        for name in ("PPVPN-0.5.9-windows-x64-setup.exe", "old-macos-arm64.dmg", "old-macos-x64.pkg"):
+            with self.subTest(name=name):
+                extra = self.release / name
+                extra.write_bytes(b"old installer")
+                result = self.run_script("--plan")
+                extra.unlink()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(name, result.stderr)
+        self.assertEqual(self.calls("head-object"), [])
+
+    def test_other_release_assets_are_not_desktop_installers(self):
+        for name in ("ppvpn-cli-0.6.0-linux-x86_64.tar.gz", "PPVPN-0.6.0-117-android.apk", "SHA256SUMS"):
+            (self.release / name).write_bytes(b"other asset")
+        result = self.run_script("--plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_plan_refuses_a_consistent_release_from_a_previous_build(self):
         # All three installers agree on build 117. The current run expects 118.
         result = self.run_script("--plan", BUILD="118")

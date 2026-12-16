@@ -33,6 +33,8 @@
   - 手动触发：`channel=stable` 在 tag `vX.Y.Z` 上、经 `desktop-release-approval` 审批后，在
     `desktop-release-stable` 里构建并签名，`release-files` 整体核对，`publish` 发 GitHub Release（桌面安装包、CLI 归档和启用时的官网 APK，
     SHA256SUMS 和构建 provenance），`site` 按 Release 重建更新站点，`site-deploy` 把它上传到 R2。
+    Windows 作业只收集本次元数据指定的安装包。`release-files` 在生成 SHA256SUMS 之前拒绝元数据以外的
+    `*-setup.exe`、`.dmg` 和 `.pkg`，演练时也执行这一步。
     `channel=dev` 在 main 上、`desktop-release-dev` 里构建，从不发布。`channel=site` 经同一审批，只按已发布的
     Release 重建并上传更新站点。
   - 构建号是 `DESKTOP_BUILD_OFFSET` 加 `release.yml` 的 run number，只增不减。偏移量按十进制读取，
