@@ -361,6 +361,23 @@ fn status_output(status: Value, pid: Option<u32>) -> (Value, String) {
             "\nNote: the local proxy credential was replaced when this instance started ({why}). Applications using the old one need the new one: ppvpn proxy credential"
         ));
     }
+    if let Some(node) = status["selected_node_id"].as_str() {
+        human.push_str(&format!("\nSelected node: {node}"));
+    }
+    let ingress = &status["selected_ingress"];
+    if let Some(key) = ingress["endpoint_key"].as_str() {
+        human.push_str(&format!("\nSelected ingress: {key}"));
+        if let Some(role) = ingress["role"].as_str().filter(|s| !s.is_empty()) {
+            human.push_str(&format!(" ({role})"));
+        }
+    }
+    if let Some(sets) = status["rule_sets"].as_array() {
+        for set in sets {
+            if let (Some(id), Some(state)) = (set["id"].as_str(), set["state"].as_str()) {
+                human.push_str(&format!("\nRule set {id}: {state}"));
+            }
+        }
+    }
     let mut value = json!({"ok": true, "daemon_running": pid.is_some()});
     if let Some(pid) = pid {
         value["pid"] = json!(pid);
@@ -825,5 +842,29 @@ mod tests {
 
         let (_, human) = status_output(json!({"state": "stopped"}), None);
         assert_eq!(human, "Core: stopped");
+    }
+
+    #[test]
+    fn status_text_identifies_the_selected_ingress_and_rule_set_state() {
+        let data = json!({
+            "state": "degraded",
+            "selected_node_id": "east",
+            "selected_ingress": {"endpoint_key": "9002", "role": "backup", "label": "Edge"},
+            "rule_sets": [{"id": "local", "state": "ready"}, {"id": "remote", "state": "unavailable"}],
+            "reasons": [{"kind": "rule_set_unavailable", "rule_set_id": "remote"}]
+        });
+        let (value, text) = status_output(data.clone(), Some(7));
+        assert!(text.contains("Selected node: east"), "{text}");
+        assert!(text.contains("Selected ingress: 9002 (backup)"), "{text}");
+        assert!(text.contains("local: ready"), "{text}");
+        assert!(text.contains("remote: unavailable"), "{text}");
+        for key in [
+            "selected_node_id",
+            "selected_ingress",
+            "rule_sets",
+            "reasons",
+        ] {
+            assert_eq!(value[key], data[key]);
+        }
     }
 }
