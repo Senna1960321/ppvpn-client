@@ -66,12 +66,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# The native app's sign-in in the Secret Service (credentials.rs), on the
-# zbus the CLI and the push agent already lock.
-zbus.workspace = true
-futures-util = { version = "0.3", default-features = false }
-
 # flutter_rust_bridge's #[frb] expands to code under `cfg(frb_expand)`.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frb_expand)"] }

@@ -334,10 +334,10 @@ reopening the app in its original user's session. The request and result
 contract is in [host integration, section 16](../../docs/host-integration.md#16-桌面特权服务静默更新548).
 
 In CI (`ci.yml`, job `flutter` on Windows) the installer is built
-unsigned, then `scripts/smoke-installer.ps1` installs it over the native
-app of the latest release, checks the installation, sets the quit event,
-and uninstalls with `/PURGE`. The artifact `flutter-installer-windows`
-holds the installer.
+unsigned, then `scripts/smoke-installer.ps1` installs it, checks the
+installation and held-file handling, sets the quit event, and uninstalls
+with `/PURGE`. The artifact `flutter-installer-windows` holds the
+installer.
 
 ## Updates
 

@@ -891,15 +891,6 @@ impl Client {
     }
 }
 
-#[allow(dead_code)]
-async fn _retained_enhanced_methods(enhanced: &enhanced::Enhanced) {
-    // Retained while enhanced.rs carries separate changes in Batch 1 (#876).
-    let _ = enhanced.refresh_service_installed().await;
-    enhanced.network_changed();
-    enhanced.tell_sleep(false).await;
-    let _ = enhanced.uninstall_service().await;
-}
-
 /// `path` on the site root of `api_base` (its path, query and fragment
 /// dropped).
 fn site_url_for(api_base: &str, path: &str) -> String {

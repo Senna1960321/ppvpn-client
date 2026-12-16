@@ -24,7 +24,7 @@ use std::net::Ipv4Addr;
 /// Address of our own TUN interface (`ppvpn_core` `TUN_INET4_ADDRESS`).
 const OWN_TUN_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 60, 159, 89);
 
-/// Result of [`crate::Client::detect_conflicts`].
+/// Competing proxy or VPN tunnels and processes observed on the host.
 #[derive(uniffi::Record, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConflictReport {
     /// Apps actively competing (running *and* a tunnel signal holds), by

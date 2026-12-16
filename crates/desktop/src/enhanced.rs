@@ -818,17 +818,11 @@ impl Enhanced {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = detector;
     }
 
-    /// Checks on the system whether the privileged service is installed
-    /// (an admin may have installed it outside the app) and updates the
-    /// snapshot when that changed.
-    pub(crate) async fn refresh_service_installed(&self) -> bool {
-        self.inner.refresh_installed().await
-    }
-
     /// The OS reported a network change (interface, address, default route):
     /// while on, the next health check runs after [`NETWORK_SETTLE`] instead
     /// of at the end of the interval; while reconnecting after a service
     /// failure, the pause ends now. Otherwise nothing (no check is pending).
+    #[cfg(test)]
     pub(crate) fn network_changed(&self) {
         let phase = self.inner.with_data(|data| data.machine.phase);
         if matches!(phase, ConnectionPhase::On | ConnectionPhase::Reconnecting) {
@@ -1199,26 +1193,6 @@ impl Enhanced {
             .map_err(|error| error.into_client_error(ErrorCode::ConnectFailed))
     }
 
-    /// Tells the enhanced-mode core, while it is on, that the system goes to
-    /// sleep (`asleep`) or woke. Best effort and without the operation lock:
-    /// the system does not wait. A service before 0.6.3 does not know it.
-    pub(crate) async fn tell_sleep(&self, asleep: bool) {
-        let machine = self.inner.with_data(|data| data.machine.clone());
-        if machine.phase != ConnectionPhase::On {
-            return;
-        }
-        let Some(session) = machine.session() else {
-            return;
-        };
-        let core = ServiceCoreTransport {
-            service: self.inner.service.clone(),
-            session,
-        };
-        if let Err(error) = core_ipc::tell_sleep(&core, asleep).await {
-            tracing::info!(asleep, "enhanced core: sleep not told ({})", error.detail());
-        }
-    }
-
     /// Pins (or unpins) one node on the enhanced-mode core while it is on.
     pub(crate) async fn pin_ingress_live(&self, node_id: &str, endpoint_key: Option<&str>) {
         let inner = &self.inner;
@@ -1288,6 +1262,7 @@ impl Enhanced {
     /// runs (admin prompt, service stop), enhanced mode is off and
     /// [`Enhanced::disable`] does not wait for it, so switching to
     /// compatible mode and connecting proceed at once.
+    #[cfg(test)]
     pub(crate) async fn uninstall_service(&self) -> Result<(), ClientError> {
         let inner = &self.inner;
         let _operation = inner.operation.lock().await;

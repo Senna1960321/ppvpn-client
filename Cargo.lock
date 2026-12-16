@@ -2921,7 +2921,6 @@ name = "ppvpn-flutter"
 version = "0.7.11"
 dependencies = [
  "flutter_rust_bridge",
- "futures-util",
  "jni",
  "ppvpn-desktop",
  "security-framework",
@@ -2931,7 +2930,6 @@ dependencies = [
  "tracing",
  "windows 0.61.3",
  "windows-sys 0.61.2",
- "zbus",
 ]
 
 [[package]]
@@ -2939,13 +2937,10 @@ name = "ppvpn-push-agent"
 version = "0.7.11"
 dependencies = [
  "chrono",
- "futures-util",
  "ppvpn-desktop",
- "tokio",
  "tracing",
  "windows 0.61.3",
  "windows-sys 0.61.2",
- "zbus",
 ]
 
 [[package]]

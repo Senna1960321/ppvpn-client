@@ -594,8 +594,7 @@ jobs:
   #     it takes the prebuilt BoringSSL (Desktop ships an Intel package, the
   #     one target btls's own CI does not use); release.yml links it;
   #   - the macOS-only tests, by filter (docs/testing.md, "Platform tests").
-  # Not the native app's build (#459): the Flutter app replaced it, and the
-  # upgrade from it is tested with its last release (0.6.4).
+  # Not the native app's build (#459): the Flutter app replaced it.
   macos:
     name: macos
     runs-on: macos-15
@@ -728,8 +727,7 @@ jobs:
   #     a fault the test arms (the test build's fault-injection feature,
   #     never a release's). The runner is administrator; wintun.dll, sail's
   #     pinned one, goes beside the test.
-  # Not the native app's build (#459, #522): the Flutter app replaced it,
-  # and the upgrade from it is tested with its last release (0.6.4).
+  # Not the native app's build (#459, #522): the Flutter app replaced it.
   windows:
     name: windows
     runs-on: windows-latest
@@ -1052,22 +1050,12 @@ jobs:
           codesign -dvv "$app" 2>&1 | grep -qx 'Authority=PPVPN CI Signing'
           codesign -d --entitlements - --xml "$app" | grep -q 'com.apple.security.cs.disable-library-validation'
           ls -R "$app/Contents/Library" "$app/Contents/MacOS"
-      # The native app's last release (0.6.4), which 0.6.x users upgrade
-      # from: the Windows installer's stage A.
-      - id: native
-        name: Fetch the native app
-        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'windows-latest'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: apps/flutter/scripts/native.sh v0.6.4 "$RUNNER_TEMP/native"
       # The Windows installer (#401 step 5): package-windows.ps1 packages
       # the release bundle with the installer script
       # (apps/flutter/packaging/windows/ppvpn.nsi), unsigned, as release.yml's
       # windows job will; the service in its shipping profile without LTO,
-      # to keep the job short. smoke-installer.ps1 then installs it over the
-      # native app 0.6.4 (fetched above), checks the
-      # installation, has an upgrade stop on a file held open, has the app
+      # to keep the job short. smoke-installer.ps1 then installs it, checks
+      # the installation, has an upgrade stop on a file held open, has the app
       # quit on the installer's quit event and uninstalls it with /PURGE.
       # NSIS from a pinned, checksummed installer, not Chocolatey's feed.
       - name: NSIS
@@ -1080,18 +1068,11 @@ jobs:
           CARGO_PROFILE_SERVICE_LTO: 'false'
           CARGO_PROFILE_SERVICE_CODEGEN_UNITS: '16'
         run: apps/flutter/scripts/package-windows.ps1
-      # With stage A of the acceptance (#401): the native 0.6.4 app's signed-in
-      # state across the upgrade, a rollback and the upgrade again; the native
-      # installer is required for it.
       - name: Installer smoke test (Windows)
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'windows-latest'
         timeout-minutes: 30
         run: |
-          set -- -Installer "$(cygpath -w "$(ls dist/windows/*-setup.exe)")"
-          native="${{ steps.native.outputs.installer }}"
-          [ -n "$native" ] || { echo "::error::no native installer (Fetch the native app): stage A needs it"; exit 1; }
-          set -- "$@" -Native "$(cygpath -w "$native")"
-          powershell -NoProfile -ExecutionPolicy Bypass -File apps/flutter/scripts/smoke-installer.ps1 "$@"
+          powershell -NoProfile -ExecutionPolicy Bypass -File apps/flutter/scripts/smoke-installer.ps1 -Installer "$(cygpath -w "$(ls dist/windows/*-setup.exe)")"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         timeout-minutes: 10
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'windows-latest'
