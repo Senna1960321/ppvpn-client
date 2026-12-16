@@ -12,7 +12,6 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:forui/forui.dart';
 
 import '../app_state.dart';
 import '../distribution.dart';
@@ -188,7 +187,7 @@ class PhoneMe extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 18),
-          _SignOut(onPress: () => unawaited(_confirmSignOut(context))),
+          _SignOut(onPress: () => unawaited(confirmSignOut(context, app))),
           if (Settings.version.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 14),
@@ -212,19 +211,6 @@ class PhoneMe extends StatelessWidget {
     } catch (error) {
       debugPrint('siteUrl: $error');
     }
-  }
-
-  Future<void> _confirmSignOut(BuildContext context) async {
-    final s = S.current;
-    final confirmed = await showFDialog<bool>(
-      context: context,
-      builder: (context, style, animation) => FDialog(
-        animation: animation,
-        semanticsLabel: s('signOutQ'),
-        builder: (context, style) => ConfirmContent(title: s('signOutQ'), body: s('signOutD'), confirm: s('signOut')),
-      ),
-    );
-    if (confirmed ?? false) await app.signOut();
   }
 }
 

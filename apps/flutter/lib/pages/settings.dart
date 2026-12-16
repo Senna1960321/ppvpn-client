@@ -498,25 +498,42 @@ class _Account extends StatelessWidget {
           trailing: Button(
             kind: ButtonKind.secondary,
             label: s('signOutBtn'),
-            onPress: () => _confirmSignOut(context),
+            onPress: () => confirmSignOut(context, app),
           ),
         ),
       ],
     );
   }
+}
 
-  Future<void> _confirmSignOut(BuildContext context) async {
-    final s = S.current;
-    final confirmed = await showFDialog<bool>(
-      context: context,
-      builder: (context, style, animation) => FDialog(
-        animation: animation,
-        semanticsLabel: s('signOutQ'),
-        builder: (context, style) => ConfirmContent(title: s('signOutQ'), body: s('signOutD'), confirm: s('signOut')),
-      ),
-    );
-    if (confirmed ?? false) await app.signOut();
-  }
+/// A dialog route can outlive the page below it, even across a sign-in.
+/// Use the same session boundary that retires the account's inbox.
+Future<void> confirmSignOut(BuildContext context, AppState app) async {
+  final session = app.messages.session;
+  final initial = session.value;
+  final s = S.current;
+  final confirmed = await showFDialog<bool>(
+    context: context,
+    builder: (context, style, animation) => ValueListenableBuilder(
+      valueListenable: session,
+      builder: (context, current, _) {
+        if (current != initial) {
+          final route = ModalRoute.of(context);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            // A later dialog may already be above this one.
+            if (route != null && route.isActive) route.navigator?.removeRoute(route);
+          });
+          return const SizedBox.shrink();
+        }
+        return FDialog(
+          animation: animation,
+          semanticsLabel: s('signOutQ'),
+          builder: (context, style) => ConfirmContent(title: s('signOutQ'), body: s('signOutD'), confirm: s('signOut')),
+        );
+      },
+    ),
+  );
+  if (confirmed == true && session.value == initial) await app.signOut();
 }
 
 /// A confirmation's content: title, text, Cancel and the action. Pops
