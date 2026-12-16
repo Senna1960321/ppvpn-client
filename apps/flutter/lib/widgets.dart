@@ -28,6 +28,7 @@ import 'theme.dart';
 class Pressable extends StatefulWidget {
   const Pressable({
     super.key,
+    this.gestureKey,
     required this.onPress,
     required this.builder,
     this.label,
@@ -37,6 +38,8 @@ class Pressable extends StatefulWidget {
     this.radius = Tokens.controlRadius,
   });
 
+  /// Replacing the pointer target cancels a press without moving keyboard focus.
+  final Key? gestureKey;
   final VoidCallback? onPress;
   final VoidCallback? onDoublePress;
   final VoidCallback? onLongPress;
@@ -86,6 +89,12 @@ class _PressableState extends State<Pressable> {
   }
 
   @override
+  void didUpdateWidget(Pressable oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.gestureKey != widget.gestureKey) _pressed = false;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final enabled = widget.onPress != null;
     final t = Tokens.of(context);
@@ -108,6 +117,7 @@ class _PressableState extends State<Pressable> {
           ),
         },
         child: GestureDetector(
+          key: widget.gestureKey,
           onTap: enabled ? _activate : null,
           onLongPress: enabled && widget.onLongPress != null
               ? _longPress
@@ -205,6 +215,7 @@ enum ButtonKind {
 class Button extends StatelessWidget {
   const Button({
     super.key,
+    this.gestureKey,
     required this.kind,
     required this.onPress,
     this.label,
@@ -214,6 +225,7 @@ class Button extends StatelessWidget {
     this.fontSize = 13,
   });
 
+  final Key? gestureKey;
   final ButtonKind kind;
   final VoidCallback? onPress;
   final String? label;
@@ -237,6 +249,7 @@ class Button extends StatelessWidget {
       ButtonKind.icon => t.t2,
     };
     return Pressable(
+      gestureKey: gestureKey,
       onPress: onPress,
       label: semanticsLabel ?? label,
       builder: (context, hovered) => AnimatedContainer(

@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:ppvpn_flutter/widgets.dart' show Button;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:ppvpn_flutter/app_state.dart';
@@ -47,33 +49,64 @@ UiMessage message(int id, {String? content}) => UiMessage(
   createdAt: '2026-12-10T00:00:00Z',
 );
 
+Future<(InboxApi, MessagesState)> openInbox(
+  WidgetTester tester,
+  List<UiMessage> cached,
+) async {
+  final api = InboxApi();
+  RustLib.initMock(api: api);
+  addTearDown(RustLib.dispose);
+  final inbox = MessagesState(fixed: false, onError: fail);
+
+  inbox.view.value = MessagesView(
+    items: cached,
+    loaded: true,
+    total: cached.length,
+  );
+  await tester.pumpWidget(
+    WidgetsApp(
+      color: Tokens.light.bg,
+      home: FTheme(
+        data: Tokens.light.forui,
+        child: MessagesPage(app: InboxApp(inbox)),
+      ),
+      pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
+        settings: settings,
+        pageBuilder: (context, _, _) => builder(context),
+      ),
+    ),
+  );
+  return (api, inbox);
+}
+
 void main() {
+  testWidgets('keyboard focus survives consecutive Next actions', (
+    tester,
+  ) async {
+    await openInbox(tester, [message(1), message(2), message(3)]);
+    await tester.tap(find.text('Title 1'));
+    await tester.pumpAndSettle();
+    final button = find.byWidgetPredicate(
+      (w) => w is Button && w.semanticsLabel == S.current('nextMsg'),
+    );
+    final detector = find.descendant(
+      of: button,
+      matching: find.byType(GestureDetector),
+    );
+    Focus.of(tester.element(detector.first)).requestFocus();
+    await tester.pumpAndSettle();
+    for (final id in [2, 3]) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('Body $id'), findsOneWidget);
+    }
+  });
+
   testWidgets(
     'desktop detail follows its message through reloads and closes when removed',
     (tester) async {
-      final api = InboxApi();
-      RustLib.initMock(api: api);
-      addTearDown(RustLib.dispose);
-      final inbox = MessagesState(fixed: false, onError: fail);
       final cached = [message(1), message(2)];
-      inbox.view.value = MessagesView(
-        items: cached,
-        loaded: true,
-        total: cached.length,
-      );
-      await tester.pumpWidget(
-        WidgetsApp(
-          color: Tokens.light.bg,
-          home: FTheme(
-            data: Tokens.light.forui,
-            child: MessagesPage(app: InboxApp(inbox)),
-          ),
-          pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
-            settings: settings,
-            pageBuilder: (context, _, _) => builder(context),
-          ),
-        ),
-      );
+      final (api, inbox) = await openInbox(tester, cached);
       await tester.tap(find.text('Title 2'));
       await tester.pump();
       expect(find.textContaining(RegExp(r'^\d+ / \d+$')), findsOneWidget);
@@ -121,29 +154,7 @@ void main() {
       testWidgets('a $step press keeps its destination (rebuilt=$rebuild)', (
         tester,
       ) async {
-        final api = InboxApi();
-        RustLib.initMock(api: api);
-        addTearDown(RustLib.dispose);
-        final inbox = MessagesState(fixed: false, onError: fail);
-        final cached = [message(1), message(2)];
-        inbox.view.value = MessagesView(
-          items: cached,
-          loaded: true,
-          total: cached.length,
-        );
-        await tester.pumpWidget(
-          WidgetsApp(
-            color: Tokens.light.bg,
-            home: FTheme(
-              data: Tokens.light.forui,
-              child: MessagesPage(app: InboxApp(inbox)),
-            ),
-            pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
-              settings: settings,
-              pageBuilder: (context, _, _) => builder(context),
-            ),
-          ),
-        );
+        final (api, _) = await openInbox(tester, [message(1), message(2)]);
         final source = step == 'nextMsg' ? 1 : 2;
         await tester.tap(find.text('Title $source'));
         await tester.pumpAndSettle();
