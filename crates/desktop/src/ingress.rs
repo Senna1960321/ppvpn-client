@@ -10,8 +10,7 @@
 //! - A pinned ingress that fails stays pinned (the core never switches away);
 //!   the apps tell the user from `snapshot.node_ingresses` (`healthy`).
 //! - A profile refresh without the pinned endpoint key drops the pin (back
-//!   to automatic) and lists it in `snapshot.cleared_ingress_pins` until
-//!   `Client::dismiss_cleared_ingress_pins`.
+//!   to automatic) and lists it in `snapshot.cleared_ingress_pins`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -219,10 +218,6 @@ impl Client {
                 }
             }
         });
-    }
-
-    pub(crate) fn clear_cleared_ingress_pins(&self) {
-        self.update(|snapshot| snapshot.cleared_ingress_pins.clear());
     }
 
     pub(crate) fn set_node_ingresses(&self, nodes: Vec<NodeIngresses>) {

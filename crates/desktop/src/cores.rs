@@ -206,15 +206,10 @@ impl Client {
         });
     }
 
-    /// A new standard core rebuilt the local proxy credentials: shown
-    /// until dismissed, whatever later cores report.
+    /// A new standard core rebuilt the local proxy credentials.
     fn on_local_proxy_credentials_reset(&self) {
         tracing::info!("local proxy credentials reset: telling the user");
         self.update(|snapshot| snapshot.local_proxy_credentials_reset = true);
-    }
-
-    pub(crate) fn clear_local_proxy_credentials_reset(&self) {
-        self.update(|snapshot| snapshot.local_proxy_credentials_reset = false);
     }
 
     /// A failure of background work: shown until the next success.
@@ -437,21 +432,6 @@ impl Client {
         if let Err(error) = crate::core_ipc::select_node(transport.as_ref(), node_id).await {
             tracing::info!("standard core: select node failed ({})", error.detail());
         }
-    }
-
-    /// Tells both cores that the system goes to sleep (`asleep`) or woke,
-    /// best effort: the standard core when it runs, the enhanced-mode core
-    /// while it is on.
-    pub(crate) async fn tell_cores_sleep(&self, asleep: bool) {
-        let standard = async {
-            let Ok(transport) = self.standard.transport() else {
-                return;
-            };
-            if let Err(error) = crate::core_ipc::tell_sleep(transport.as_ref(), asleep).await {
-                tracing::info!(asleep, "standard core: sleep not told ({})", error.detail());
-            }
-        };
-        tokio::join!(standard, self.enhanced.tell_sleep(asleep));
     }
 
     /// Synchronous app-exit stop: releases the enhanced session and stops the
@@ -1032,7 +1012,6 @@ mod tests {
         assert!(snapshot.last_error.is_none(), "{:?}", snapshot.last_error);
         assert!(matches!(snapshot.standard, StandardState::Stopped));
         assert_eq!(*launcher.launches.lock().unwrap(), 0);
-        assert!(client.purchase_url().ends_with("/dashboard/products"));
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -1581,15 +1560,13 @@ mod tests {
             live_pins,
             "no pin-ingress after an apply"
         );
-        client.dismiss_cleared_ingress_pins();
-        assert!(client.snapshot().cleared_ingress_pins.is_empty());
 
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]
-    fn rebuilt_local_proxy_credentials_show_until_dismissed() {
+    fn rebuilt_local_proxy_credentials_are_reported_in_snapshot() {
         let launcher = FakeLauncher::new();
         launcher.credentials_reset.store(true, Ordering::SeqCst);
         let (client, _, _launcher, data_dir) =
@@ -1599,9 +1576,6 @@ mod tests {
             s.local_proxy_credentials_reset && matches!(s.standard, StandardState::Ready { .. })
         });
         assert!(snapshot.local_proxy_credentials_reset);
-
-        client.dismiss_local_proxy_credentials_reset();
-        assert!(!client.snapshot().local_proxy_credentials_reset);
 
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
@@ -1795,43 +1769,6 @@ mod tests {
             .calls()
             .iter()
             .any(|call| call.starts_with("restore")));
-        client.shutdown();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn compatible_mode_does_not_wait_for_a_service_uninstall() {
-        let platform = MemoryPlatform::with_blob(r#"{"version":1,"active_refresh":"jyr_old"}"#);
-        // The admin prompt and the service's stop take a while.
-        *platform.uninstall_delay.lock().unwrap() = Some(Duration::from_secs(3));
-        let (client, _, _launcher, data_dir) = signed_in_client_on(
-            vec![("200 OK", r#"{"revoked":true}"#.into())],
-            FakeLauncher::new(),
-            platform,
-        );
-        wait_for(&client, |s| {
-            matches!(s.standard, StandardState::Ready { .. })
-        });
-        let uninstalling = {
-            let client = client.clone();
-            std::thread::spawn(move || block_on(client.service_uninstall()))
-        };
-        std::thread::sleep(Duration::from_millis(300));
-
-        let started = Instant::now();
-        block_on(client.set_connection_mode(crate::ConnectionMode::Compatible)).unwrap();
-        block_on(client.connect()).unwrap();
-        let took = started.elapsed();
-        // Well under the uninstall's 3 s, with room for a slow runner.
-        assert!(took < Duration::from_secs(2), "waited {took:?}");
-        assert_eq!(client.snapshot().connection.phase, ConnectionPhase::On);
-        assert!(
-            !uninstalling.is_finished(),
-            "the uninstall is still running"
-        );
-
-        uninstalling.join().unwrap().unwrap();
-        block_on(client.disconnect()).unwrap();
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }

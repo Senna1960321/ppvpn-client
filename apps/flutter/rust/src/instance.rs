@@ -4,10 +4,6 @@
 //! they name. Notification clicks end up in [`next`] whichever way they
 //! come:
 //!
-//! - Linux: the push agent runs `ppvpn --open-notification <push id>`
-//!   (apps/linux/App/PPVPNApplication.cs). The running instance holds an
-//!   exclusive lock on `instance.lock` in the data directory and listens on
-//!   `instance.sock` beside it.
 //! - Windows: the toast's COM activator ([`toast`], as
 //!   apps/windows/PPVPN.Windows/Platform/AppNotifications.cs). The running
 //!   instance owns the first instance of a named pipe named after the data
@@ -28,8 +24,6 @@ use tokio::sync::Notify;
 
 use crate::api::UiActivation;
 
-/// The push agent's argument on Linux, followed by the push id.
-const OPEN_SWITCH: &str = "--open-notification";
 /// A click forwarded to the running instance on Windows, as the native
 /// app forwards it: `--notification-activated=id%3D<push id>`.
 const FORWARD_SWITCH: &str = "--notification-activated=";
@@ -42,7 +36,7 @@ const FORWARD_SWITCH: &str = "--notification-activated=";
 #[cfg(windows)]
 const QUIT_EVENT: &str = r"Local\PPVPN.Desktop.Quit";
 /// More than any launch's arguments.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(windows)]
 const MAX_MESSAGE: usize = 64 * 1024;
 
 static QUEUE: Mutex<VecDeque<UiActivation>> = Mutex::new(VecDeque::new());
@@ -98,7 +92,7 @@ fn activation(args: &[String]) -> UiActivation {
 }
 
 /// Another launch's arguments, from the platform's listener.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(windows)]
 fn received(message: &[u8]) {
     match serde_json::from_slice::<Vec<String>>(message) {
         Ok(args) => deliver(activation(&args)),
@@ -108,9 +102,6 @@ fn received(message: &[u8]) {
 
 /// The push a launch's arguments name.
 fn push_in(args: &[String]) -> Option<u64> {
-    if let Some(at) = args.iter().position(|arg| arg == OPEN_SWITCH) {
-        return args.get(at + 1).map(String::as_str).and_then(digits);
-    }
     args.iter()
         .find_map(|arg| arg.strip_prefix(FORWARD_SWITCH))
         .and_then(|value| toast_id(&percent_decoded(value)))
@@ -156,86 +147,6 @@ fn percent_decoded(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-#[cfg(target_os = "linux")]
-mod platform {
-    use std::fs::{File, Permissions, TryLockError};
-    use std::io::{Read, Write};
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::Path;
-    use std::sync::OnceLock;
-    use std::time::Duration;
-
-    /// Held for the process's life: holding the lock is being the instance.
-    static LOCK: OnceLock<File> = OnceLock::new();
-
-    pub(super) fn claim(args: &[String]) -> Result<bool, String> {
-        let (data_dir, _) = crate::dirs::dirs()?;
-        let dir = Path::new(&data_dir);
-        let socket = dir.join("instance.sock");
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("instance.lock"))
-            .map_err(|error| format!("instance.lock: {error}"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                // Another instance runs: it shows its window. Exit even when
-                // it does not answer (as the native apps give up).
-                if let Err(error) = forward(&socket, args) {
-                    tracing::warn!(%error, "the running instance did not take this launch");
-                }
-                return Ok(false);
-            }
-            Err(TryLockError::Error(error)) => return Err(format!("instance.lock: {error}")),
-        }
-        let _ = LOCK.set(lock);
-        // Left by an instance that has gone.
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket)
-            .map_err(|error| format!("{}: {error}", socket.display()))?;
-        std::fs::set_permissions(&socket, Permissions::from_mode(0o600))
-            .map_err(|error| format!("{}: {error}", socket.display()))?;
-        std::thread::Builder::new()
-            .name("ppvpn-instance".into())
-            .spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut message = Vec::new();
-                    if stream
-                        .take(super::MAX_MESSAGE as u64)
-                        .read_to_end(&mut message)
-                        .is_ok()
-                    {
-                        super::received(&message);
-                    }
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(true)
-    }
-
-    fn forward(socket: &Path, args: &[String]) -> Result<(), String> {
-        let message = serde_json::to_vec(args).map_err(|error| error.to_string())?;
-        // The running instance takes the lock a moment before it listens.
-        let mut last = String::new();
-        for _ in 0..20 {
-            match UnixStream::connect(socket) {
-                Ok(mut stream) => {
-                    return stream
-                        .write_all(&message)
-                        .map_err(|error| error.to_string())
-                }
-                Err(error) => last = error.to_string(),
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Err(last)
-    }
 }
 
 #[cfg(windows)]
@@ -455,8 +366,8 @@ mod platform {
     }
 }
 
-/// macOS keeps one instance itself (see the module's documentation).
-#[cfg(not(any(target_os = "linux", windows)))]
+/// Non-Windows targets keep a single instance through the OS (macOS, mobile).
+#[cfg(not(windows))]
 mod platform {
     pub(super) fn claim(_args: &[String]) -> Result<bool, String> {
         Ok(true)
@@ -710,7 +621,6 @@ mod tests {
 
     #[test]
     fn push_from_the_arguments() {
-        assert_eq!(push_in(&args(&["--open-notification", "42"])), Some(42));
         assert_eq!(
             push_in(&args(&["--notification-activated=id%3D7"])),
             Some(7)
@@ -719,8 +629,6 @@ mod tests {
             push_in(&args(&["--notification-activated=a%3Db%26id%3D9"])),
             Some(9)
         );
-        assert_eq!(push_in(&args(&["--open-notification"])), None);
-        assert_eq!(push_in(&args(&["--open-notification", "+4"])), None);
         assert_eq!(push_in(&args(&["--toast-activated", "-Embedding"])), None);
         assert_eq!(push_in(&args(&[])), None);
     }

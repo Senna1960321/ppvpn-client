@@ -115,7 +115,7 @@ pub enum ErrorCode {
     /// The platform credential store (keychain, keyring) is locked
     /// ([`crate::PlatformError::Locked`]). The saved login is kept and read
     /// again in the background, so the session comes back once the store is
-    /// unlocked; `Client::retry_credential_restore` reads it again now.
+    /// unlocked.
     CredentialStoreLocked,
     /// Compatible mode: this desktop has no system proxy settings the app can
     /// write (Linux without `gsettings` or `kwriteconfig`, detail

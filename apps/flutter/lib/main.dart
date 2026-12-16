@@ -2,7 +2,7 @@
 // overview, nodes and settings pages, plus the menu bar / tray icon, on the client
 // (crates/desktop) through flutter_rust_bridge. Closing the window hides
 // it; the app stays in the tray until "Quit". `--background` (the login
-// entry on Windows and Linux, rust/src/autostart.rs) starts it in the tray
+// entry on Windows, rust/src/autostart.rs) starts it in the tray
 // with no window. One instance runs: another launch, or a click on a
 // notification, shows its window (activation.dart); the Windows installer
 // has it quit as the tray's Quit does. Updates: updates.dart. On Android
@@ -19,8 +19,6 @@ import 'package:window_manager/window_manager.dart';
 
 import 'activation.dart';
 import 'app_state.dart';
-import 'bench.dart';
-import 'e2e.dart';
 import 'mobile.dart';
 import 'phone/phone.dart';
 import 'src/rust/api.dart' as rust;
@@ -55,7 +53,6 @@ String _libraryPath() {
 }
 
 Future<void> main() async {
-  mark('main');
   WidgetsFlutterBinding.ensureInitialized();
   await loadSampleSettings();
   await NativeChrome.initialize();
@@ -70,10 +67,9 @@ Future<void> main() async {
           ? ExternalLibrary.process(iKnowHowToUseIt: true)
           : ExternalLibrary.open(_libraryPath()),
     );
-    mark('bridge_loaded');
     // Before anything reads the app's files.
     if (mobile) rust.setAppDir(path: (await _app.invokeMethod<String>('filesDir'))!);
-    // Another instance runs (Windows, Linux): it took this launch's
+    // Another instance runs (Windows): it took this launch's
     // arguments and shows its window. Before the window and the client.
     if (!rust.claimInstance()) exit(0);
     // Before the client: it reads the API override when it starts.
@@ -86,7 +82,6 @@ Future<void> main() async {
     // client starts (#548); the app quits once it is accepted.
     if (!mobile && rust.launchInstallPending() && await _installAtLaunch(background)) exit(0);
     app = AppState(rust.start());
-    mark('client_created');
   }
 
   // A phone or tablet: no window manager or tray. Website Android builds
@@ -178,9 +173,6 @@ Future<void> main() async {
   );
   tray = shown;
   windowManager.addListener(_HideOnClose());
-  mark('tray_created');
-  // Off unless PPVPN_FLUTTER_E2E is set (e2e/linux_enhanced.sh).
-  if (samplePage == null) startE2e(app, quit);
   runApp(PrototypeApp(app: app, tray: shown));
   if ((deferUpdateWindow || _updateWindowWasDeferred) && !background) unawaited(_showDeferredUpdateWindow());
   if (samplePage == null) {
@@ -203,7 +195,6 @@ Future<void> main() async {
       }()),
     );
   }
-  unawaited(WidgetsBinding.instance.waitUntilFirstFrameRasterized.then((_) => mark('first_frame')));
 }
 
 Future<void>? _window;
@@ -215,7 +206,6 @@ Future<void> _readyWindow(bool background, {bool updateNotice = false}) =>
 
 Future<void> _setUpWindow(bool background, {required bool updateNotice}) async {
   await windowManager.ensureInitialized();
-  mark('window_manager_ready');
   await windowManager.waitUntilReadyToShow(
     const WindowOptions(
       size: Tokens.windowSize,
@@ -226,7 +216,6 @@ Future<void> _setUpWindow(bool background, {required bool updateNotice}) async {
       titleBarStyle: TitleBarStyle.hidden,
     ),
     () async {
-      mark('ready_to_show');
       // The runners leave the window hidden (ci-build.sh); macOS shows its
       // own at launch.
       if (background || (updateNotice && await Updates.promptDeferred())) {
@@ -236,7 +225,6 @@ Future<void> _setUpWindow(bool background, {required bool updateNotice}) async {
       }
       await windowManager.show(inactive: updateNotice);
       if (!updateNotice || !await Updates.promptDeferred()) await windowManager.focus();
-      mark('window_shown');
     },
   );
 }

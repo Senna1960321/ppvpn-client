@@ -74,7 +74,6 @@ void main() {
         expect(find.byType(VersionSettings), findsOneWidget);
         Updates.notice.value = const UpdateNotice(
           version: '0.7.11 (101)',
-          command: null,
         );
 
         tester.view.physicalSize = const Size(320, 568);

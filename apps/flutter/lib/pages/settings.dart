@@ -2,7 +2,7 @@
 // the overview's column, with three grouped cards. General: appearance,
 // language, routing mode, launch at login (step 4, the system's state), the
 // version with the update check and the automatic-check switch where the
-// app installs updates, or the Linux notice (step 5, updates.dart). Account: user, team, service expiry,
+// app installs updates (step 5, updates.dart). Account: user, team, service expiry,
 // sign out with a confirmation. Advanced: the API override (next launch)
 // and the system service's status (install and uninstall disabled:
 // enhanced mode is step 2). Appearance, language and the override are the
@@ -297,9 +297,8 @@ class PhoneVersionSettings extends StatelessWidget {
   );
 }
 
-/// The version, with 「检查更新…」 where the app checks; the 「自动更新」
-/// switch where it installs updates (#548); on Linux the newer
-/// build's notice with the upgrade command, and how a check ended.
+/// The version row, with the update check action, the automatic-update
+/// switch where the app installs updates (#548), and APK check status.
 class VersionSettings extends StatelessWidget {
   const VersionSettings({super.key});
 
@@ -312,7 +311,7 @@ class VersionSettings extends StatelessWidget {
         LayoutBuilder(
           builder: (context, constraints) {
             final narrow = constraints.maxWidth < 420;
-            final canCheck = Updates.installs || Updates.notices;
+            final canCheck = Updates.installs;
             final checkButton = ValueListenableBuilder(
               valueListenable: Updates.apkStatus,
               builder: (context, status, _) => Button(
@@ -375,17 +374,14 @@ class VersionSettings extends StatelessWidget {
               : _AvailableUpdate(
                   notice: notice,
                   actions: [
-                    if (notice.command != null)
-                      CopyButton(text: notice.command!, label: s('copyCommand'))
-                    else
-                      ValueListenableBuilder(
-                        valueListenable: Updates.apkStatus,
-                        builder: (context, status, _) => Button(
-                          kind: ButtonKind.primary,
-                          label: s(status == ApkStatus.downloading ? 'apkDownloading' : 'apkInstall'),
-                          onPress: status?.busy == true ? null : () => unawaited(Updates.installApk()),
-                        ),
+                    ValueListenableBuilder(
+                      valueListenable: Updates.apkStatus,
+                      builder: (context, status, _) => Button(
+                        kind: ButtonKind.primary,
+                        label: s(status == ApkStatus.downloading ? 'apkDownloading' : 'apkInstall'),
+                        onPress: status?.busy == true ? null : () => unawaited(Updates.installApk()),
                       ),
+                    ),
                   ],
                 ),
         ),
@@ -442,16 +438,7 @@ class _AvailableUpdate extends StatelessWidget {
         Icon(AppIcons.arrowDown, size: 14, color: t.accent),
         const SizedBox(width: 8),
         Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(s('updAvailT', {'v': notice.version}), style: t.note),
-              if (notice.command != null) ...[
-                Text(s('updAvailD'), style: t.note),
-                Text(notice.command!, style: t.monoText(12, color: t.t2)),
-              ],
-            ],
-          ),
+          child: Text(s('updAvailT', {'v': notice.version}), style: t.note),
         ),
       ],
     );

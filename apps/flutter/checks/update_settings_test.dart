@@ -147,7 +147,7 @@ void main() {
     expect(find.text(s('updCheckFailT')), findsNothing);
   });
 
-  testWidgets('update settings render APK states and Linux command notices', (tester) async {
+  testWidgets('update settings render APK states', (tester) async {
     Settings.language.value = rust.UiLanguage.english;
     Settings.version = '0.4.0 (100)';
     Updates.installs = true;
@@ -156,12 +156,11 @@ void main() {
     expect(find.text(s('checkUpdates')), findsOneWidget);
     expect(find.text(s('apkInstall')), findsNothing);
 
-    Updates.notice.value = const UpdateNotice(version: '0.4.1 (101)', command: null);
+    Updates.notice.value = const UpdateNotice(version: '0.4.1 (101)');
     Updates.checked.value = CheckResult.available;
     await tester.pump();
     expect(find.text(s('updAvailT', {'v': '0.4.1 (101)'})), findsOneWidget);
     expect(find.text(s('apkInstall')), findsOneWidget);
-    expect(find.text(s('copyCommand')), findsNothing);
 
     Updates.apkStatus.value = ApkStatus.downloading;
     await tester.pump();
@@ -186,17 +185,6 @@ void main() {
     Updates.checked.value = CheckResult.failed;
     await tester.pump();
     expect(find.text(s('updCheckFailT')), findsOneWidget);
-
-    // Linux notices keep their package-manager command and copy action.
-    const command = 'sudo apt upgrade ppvpn';
-    Updates.notice.value = const UpdateNotice(version: '0.4.1', command: command);
-    Updates.checked.value = CheckResult.available;
-    await tester.pump();
-    expect(find.text(s('updAvailT', {'v': '0.4.1'})), findsOneWidget);
-    expect(find.text(command), findsOneWidget);
-    expect(find.text(s('copyCommand')), findsOneWidget);
-    expect(find.text(s('apkInstall')), findsNothing);
-    expect(find.text(s('apkInstallFailed')), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

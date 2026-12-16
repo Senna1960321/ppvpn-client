@@ -584,8 +584,8 @@ pub struct UiActivation {
     pub update: bool,
 }
 
-/// Makes this process the app's one instance (Windows and Linux; on macOS
-/// the system keeps one, and clicks come through the runner). False when
+/// Makes this process the app's one instance on Windows (on macOS the
+/// system keeps one, and clicks come through the runner). False when
 /// another one runs: it got this launch's arguments and shows its window,
 /// so quit at once. Call once, before [`start`].
 ///
@@ -599,8 +599,8 @@ pub fn claim_instance() -> bool {
     crate::instance::claim()
 }
 
-/// Waits for the next notification click or launch of the app (Windows
-/// and Linux), the first launch's own click included.
+/// Waits for the next notification click or launch of the app on Windows,
+/// the first launch's own click included.
 pub async fn next_activation() -> UiActivation {
     crate::instance::next().await
 }
@@ -647,7 +647,7 @@ pub fn api_override_allowed() -> bool {
 }
 
 /// Whether this build honours end-to-end test environment variables
-/// (`PPVPN_FLUTTER_E2E`, `PPVPN_FLUTTER_HOME`, `PPVPN_API_BASE` override):
+/// (`PPVPN_FLUTTER_HOME`, `PPVPN_API_BASE` override):
 /// debug and CI test builds only; off in shipping release builds.
 #[frb(sync)]
 pub fn test_env_allowed() -> bool {
@@ -697,14 +697,14 @@ pub struct UiLaunchAtLogin {
     pub needs_approval: bool,
 }
 
-/// Read again whenever it is shown: the system can change it. Windows and
-/// Linux: on macOS lib/settings.dart asks the runner (ppvpn/login-item).
+/// Read again whenever it is shown: the system can change it. Windows:
+/// on macOS lib/settings.dart asks the runner (ppvpn/login-item).
 #[frb(sync)]
 pub fn launch_at_login() -> Result<UiLaunchAtLogin, String> {
     crate::autostart::state()
 }
 
-/// Registers or removes the login entry (Windows and Linux start the app
+/// Registers or removes the login entry (Windows starts the app
 /// with `--background`). Read [`launch_at_login`] again after either.
 #[frb(sync)]
 pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
@@ -712,7 +712,7 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
 }
 
 /// Where the system holds the entry back: Login Items (macOS), Startup
-/// apps (Windows). Nothing on Linux.
+/// apps (Windows).
 #[frb(sync)]
 pub fn open_launch_at_login_settings() -> Result<(), String> {
     crate::autostart::open_settings()
@@ -744,13 +744,6 @@ pub struct UiUpdater {
     /// Windows: WinSparkle checks on its own schedule
     /// ([`set_auto_check_updates`]).
     pub auto_check: bool,
-    /// Linux: the repository's latest.json, to compare with `build` (a
-    /// notice, the package manager upgrades); `None` in a development build.
-    pub notice_feed: Option<String>,
-    /// This build, `<version>.<build number>`, as latest.json's `build`.
-    pub build: String,
-    /// Linux: the upgrade command for this install's package format.
-    pub upgrade_command: String,
 }
 
 /// Loads the updater (Windows: WinSparkle; checks wait for the initial policy) and

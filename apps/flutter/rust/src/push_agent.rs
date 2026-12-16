@@ -11,10 +11,6 @@
 //! the app starts with Windows. The agent removes the value itself when its
 //! push token is revoked; the installer removes it on uninstall.
 //!
-//! Linux, as the native app's PPVPNApplication.cs: the agent is started
-//! once when the app starts (it exits at once when it already runs);
-//! autostart covers later sessions (the package's).
-//!
 //! A development build has no agent next to it: nothing is started then.
 
 use std::sync::Arc;
@@ -27,25 +23,6 @@ pub(crate) fn start(client: &Arc<Client>, data_dir: &str) {
     win::follow(client.clone(), data_dir);
     #[cfg(not(windows))]
     let _ = (client, data_dir);
-    #[cfg(target_os = "linux")]
-    start_linux();
-}
-
-#[cfg(target_os = "linux")]
-fn start_linux() {
-    use std::process::{Command, Stdio};
-
-    const AGENT: &str = "/usr/lib/ppvpn/ppvpn-push-agent";
-    if !std::path::Path::new(AGENT).is_file() {
-        return;
-    }
-    match Command::new(AGENT).stdin(Stdio::null()).spawn() {
-        // Reaped on a thread of its own: it runs as long as the session.
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
-        }
-        Err(error) => tracing::warn!("push agent not started: {error}"),
-    }
 }
 
 #[cfg(windows)]

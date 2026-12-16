@@ -6,9 +6,7 @@
 // - Windows: WinSparkle in the bridge (rust/src/update.rs). Once its
 //   installer runs, the app hides (activation.dart, `onUpdate`) until the
 //   installer asks it to quit.
-// - Linux: a notice in the settings page when the repository has a newer
-//   build (apps/linux/Update/UpdateNotifier.cs): its latest.json shortly
-//   after launch and every 24 hours, and the upgrade command to copy.
+// - Android: APK distribution channel on `ppvpn/update`.
 // Builds without a feed (development builds) have none of it.
 //
 // Silent updates (#548, docs/host-integration.md section 16) on macOS and
@@ -32,22 +30,18 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'src/rust/api.dart' as rust;
-import 'update_feed.dart';
 
 const _channel = MethodChannel('ppvpn/update');
 
-/// A newer build in the Linux repository or Android APK feed.
+/// A newer build in the Android APK feed.
 class UpdateNotice {
-  const UpdateNotice({required this.version, required this.command});
+  const UpdateNotice({required this.version});
 
-  /// As shown: x.y.z, with the build when only the build differs ("0.6.4 (3)").
+  /// As shown: x.y.z with the build code ("0.6.4 (3)").
   final String version;
-
-  /// Linux's upgrade command; null for APKs installed through Android's UI.
-  final String? command;
 }
 
-/// How the Linux or Android update check ended.
+/// How an APK update check the user asked for ended (WinSparkle and Sparkle show their own).
 enum CheckResult { upToDate, available, failed }
 
 /// Only an active check or download prevents a retry.
@@ -99,16 +93,13 @@ class Updates {
   /// Quits the app once the service accepted an idle install (main.dart).
   static Future<void> Function() _quit = () async {};
 
-  /// Current Linux or website Android update, while there is one.
+  /// Android APK feed: the newer build, while there is one.
   static final ValueNotifier<UpdateNotice?> notice = ValueNotifier(null);
 
+  /// Android APK feed: the last check the user asked for.
   static final ValueNotifier<CheckResult?> checked = ValueNotifier(null);
   static final ValueNotifier<ApkStatus?> apkStatus = ValueNotifier(null);
   static bool _apk = false;
-
-  static String? _feed;
-  static String _build = '';
-  static String _command = '';
 
   /// Identifies an actual newer-build relaunch from the existing updater.
   static Future<bool> takeUpdateRelaunch() async {
@@ -193,18 +184,6 @@ class Updates {
       final updater = rust.startUpdater();
       installs = updater.installs;
       if (installs) checks = updater.autoCheck;
-      _feed = updater.noticeFeed;
-      _build = updater.build;
-      _command = updater.upgradeCommand;
-      if (_feed != null) {
-        unawaited(() async {
-          await Future<void>.delayed(const Duration(seconds: 15));
-          while (true) {
-            await _checkFeed();
-            await Future<void>.delayed(const Duration(hours: 24));
-          }
-        }());
-      }
     }
     if (!installs) return;
     // The first launch with the switch takes the old automatic-check
@@ -339,11 +318,7 @@ class Updates {
     }
   }
 
-  /// Linux: there is a feed to check.
-  static bool get notices => _feed != null;
-
-  /// A check the user asked for: Sparkle's or WinSparkle's own windows, or
-  /// (Linux) the repository's latest.json.
+  /// A check the user asked for: Android APK feed, or Sparkle's / WinSparkle's own windows.
   static Future<void> check() async {
     if (_apk) {
       if (apkStatus.value?.busy == true) return;
@@ -356,7 +331,7 @@ class Updates {
         final next = await _channel.invokeMapMethod<String, Object?>('check');
         notice.value = next == null
             ? null
-            : UpdateNotice(version: '${next['version']} (${next['versionCode']})', command: null);
+            : UpdateNotice(version: '${next['version']} (${next['versionCode']})');
         checked.value = next == null ? CheckResult.upToDate : CheckResult.available;
       } on PlatformException catch (error) {
         debugPrint('APK update check: $error');
@@ -368,9 +343,6 @@ class Updates {
       await _channel.invokeMethod<void>('check');
     } else if (installs) {
       rust.checkForUpdates();
-    } else if (notices) {
-      checked.value = null;
-      checked.value = await _checkFeed();
     }
   }
 
@@ -397,49 +369,5 @@ class Updates {
     // On: the channel within the minute.
     if (enabled) _due = DateTime.now();
     await _promptChecks();
-  }
-
-  static Future<CheckResult> _checkFeed() async {
-    final feed = _feed;
-    if (feed == null) return CheckResult.failed;
-    try {
-      final latest = await fetchUpdateFeed(Uri.parse(feed), userAgent: 'PPVPN/$_build (linux)');
-      final version = latest is Map ? latest['version'] : null;
-      final build = latest is Map ? _parts(latest['build']) : null;
-      final installed = _parts(_build);
-      if (version is! String || version.trim().isEmpty || build == null || installed == null) {
-        throw const FormatException('latest.json has no version or build');
-      }
-      if (_compare(build, installed) <= 0) {
-        debugPrint('update: up to date ($_build)');
-        return CheckResult.upToDate;
-      }
-      // Only the build differs: show it, or "0.6.4 is available" reads as the
-      // version already installed.
-      final sameVersion = build[0] == installed[0] && build[1] == installed[1] && build[2] == installed[2];
-      notice.value = UpdateNotice(
-        version: sameVersion ? '${version.trim()} (${build[3]})' : version.trim(),
-        command: _command,
-      );
-      return CheckResult.available;
-    } catch (error) {
-      debugPrint('update check failed: $error');
-      return CheckResult.failed;
-    }
-  }
-
-  /// "a.b.c.d" as four numbers.
-  static List<int>? _parts(Object? build) {
-    if (build is! String) return null;
-    final parts = build.trim().split('.').map(int.tryParse).toList();
-    if (parts.length != 4 || parts.contains(null)) return null;
-    return parts.cast<int>();
-  }
-
-  static int _compare(List<int> a, List<int> b) {
-    for (var i = 0; i < 4; i++) {
-      if (a[i] != b[i]) return a[i].compareTo(b[i]);
-    }
-    return 0;
   }
 }

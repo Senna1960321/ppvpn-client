@@ -645,6 +645,7 @@ pub(crate) async fn local_proxies(
 
 /// The routed user of the shared local proxy: Profile rules, then the selected node, following
 /// `routing_mode`. `node_id` is empty.
+#[cfg(test)]
 pub(crate) async fn routed_local_proxy(
     core: &dyn CoreTransport,
 ) -> Result<Option<LocalProxy>, CoreCallError> {

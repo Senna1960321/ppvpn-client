@@ -108,9 +108,7 @@ pub trait PlatformHooks: Send + Sync {
     ///
     /// Because of those retries, an implementation must not show an unlock
     /// prompt on every call: after the user dismisses one, keep failing with
-    /// `Locked` without prompting until the store is unlocked some other way
-    /// (or the app's own "retry" action decides to allow one more prompt; see
-    /// [`Client::retry_credential_restore`]).
+    /// `Locked` without prompting until the store is unlocked some other way.
     fn credential_load(&self) -> Result<Option<Vec<u8>>, PlatformError>;
     /// Replace the saved blob. Fails with [`PlatformError::Locked`] when the
     /// store is locked, [`PlatformError::Failed`] otherwise.
@@ -208,14 +206,12 @@ pub struct ClientSnapshot {
     /// Some(false)` is down: the core does not switch away from it.
     pub node_ingresses: Vec<NodeIngresses>,
     /// Pins a profile refresh dropped because the node no longer has that
-    /// ingress (the node is back on automatic failover). Shown once; cleared
-    /// by `Client::dismiss_cleared_ingress_pins`.
+    /// ingress (the node is back on automatic failover).
     pub cleared_ingress_pins: Vec<IngressPin>,
     /// The standard-mode core rebuilt the local proxy credentials when it
     /// was created (its saved credentials were damaged, or other users
     /// could read them): apps that use the local proxy with the old user
     /// name and password (e.g. a browser extension) must copy them again.
-    /// Shown once; cleared by `Client::dismiss_local_proxy_credentials_reset`.
     pub local_proxy_credentials_reset: bool,
     /// macOS, enhanced mode on: another VPN's routes the TUN replaced for
     /// now, as the core reports them (e.g. `route 128.0.0.0/1 via 192.0.2.1
@@ -448,7 +444,7 @@ pub enum ProfileStatus {
     /// A valid profile is loaded (`ClientSnapshot::profile`).
     Ready,
     /// The team has no active subscription (the steady state for a new
-    /// user); offer `Client::purchase_url`. No profile, both cores stopped.
+    /// user); offer [`Client::site_url`]. No profile, both cores stopped.
     NoSubscription,
     /// The team's subscription expired (`expired_at`: RFC 3339, when the
     /// backend says). No profile, both cores stopped.
@@ -645,8 +641,6 @@ pub struct Client {
     settings_change: tokio::sync::Mutex<()>,
     /// Set by `shutdown`; no core is started afterwards.
     shut_down: AtomicBool,
-    /// Background re-read of a credential store that failed at launch.
-    credential_retry: session::CredentialRetry,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -717,18 +711,6 @@ impl Client {
         push_shown::find(std::path::Path::new(&self.config.data_dir), push_id)
     }
 
-    /// Where to buy or renew a subscription: the site root of
-    /// `ClientConfig::api_base` plus the products page path.
-    pub fn purchase_url(&self) -> String {
-        purchase_url_for(&self.config.api_base)
-    }
-
-    /// The dashboard page where the team's routing rules are edited (they
-    /// apply to all its devices), on the API base's site root.
-    pub fn routing_rules_url(&self) -> String {
-        site_url_for(&self.config.api_base, ROUTING_RULES_PATH)
-    }
-
     // --- auth ------------------------------------------------------------
 
     /// Start browser device login and open the verification page; polling
@@ -742,16 +724,6 @@ impl Client {
     /// Abandon a running device login. A late approval is revoked.
     pub fn auth_cancel(&self) {
         self.cancel_login();
-    }
-
-    /// Read the credential store again now instead of waiting for the next
-    /// background retry, after a launch restore failed with
-    /// `CredentialStoreLocked` / `CredentialStoreFailed` (the "Retry" button;
-    /// the platform may show its unlock prompt once for this read). Returns
-    /// `false` when no such retry is pending (e.g. the store failed while
-    /// saving a new sign-in): the app then offers signing in again instead.
-    pub fn retry_credential_restore(&self) -> bool {
-        self.wake_credential_retry()
     }
 
     /// Stop both cores, revoke the session (best effort) and clear the saved
@@ -807,16 +779,6 @@ impl Client {
         self.set_ingress_pin(node_id, endpoint_key).await
     }
 
-    /// The user saw `snapshot.cleared_ingress_pins`: empty it.
-    pub fn dismiss_cleared_ingress_pins(&self) {
-        self.clear_cleared_ingress_pins();
-    }
-
-    /// The user saw `snapshot.local_proxy_credentials_reset`: clear it.
-    pub fn dismiss_local_proxy_credentials_reset(&self) {
-        self.clear_local_proxy_credentials_reset();
-    }
-
     /// Run a speed test through the standard-mode core; results stream
     /// through `on_probe_result`. An empty list tests every node. Returns only
     /// after every requested node has reported exactly one result (nodes past
@@ -851,17 +813,6 @@ impl Client {
         self.finish_action(result)
     }
 
-    /// The routed user of the same loopback proxy: traffic follows the
-    /// profile's rules (and the routing mode), the rest goes through the
-    /// selected node, like the system proxy. `node_id` is empty. `None`
-    /// when the standard core predates it (0.5.12). Fails with
-    /// `StandardNotReady` until the core is ready. Examples should use
-    /// `http://` or `socks5h://` (SOCKS5 by IP misses domain rules).
-    pub async fn routed_local_proxy(&self) -> Result<Option<LocalProxy>, ClientError> {
-        let result = self.standard.routed_local_proxy().await;
-        self.finish_action(result)
-    }
-
     // --- connection --------------------------------------------------------
 
     /// Turn the connection on in `snapshot.connection_mode`, turning the
@@ -893,16 +844,6 @@ impl Client {
     pub async fn retry(&self) -> Result<(), ClientError> {
         let result = self.retry_now().await;
         self.finish_action(result)
-    }
-
-    /// Looks for other proxy/VPN apps competing for the network path
-    /// (offline: processes, tunnel interfaces, routing table). A running app
-    /// alone is not a conflict: `competitors` is filled only when a fake-IP
-    /// tunnel or another app's route is present. Never blocks anything.
-    pub async fn detect_conflicts(&self) -> ConflictReport {
-        tokio::task::spawn_blocking(detect::detect_now)
-            .await
-            .unwrap_or_default()
     }
 
     /// Choose how `connect` connects (persisted). When the connection is not
@@ -942,51 +883,6 @@ impl Client {
         self.finish_action(result)
     }
 
-    /// Turn enhanced mode off and uninstall the privileged service through
-    /// `PlatformHooks::uninstall_privileged_service` (for a Settings button).
-    /// Cancelling the admin prompt fails with `ServiceUninstallCancelled`.
-    pub async fn service_uninstall(&self) -> Result<(), ClientError> {
-        let result = self.enhanced.uninstall_service().await;
-        self.finish_action(result)
-    }
-
-    /// Check on the system whether the privileged service is installed and
-    /// update `ClientSnapshot::service_installed` if that changed (e.g. an
-    /// admin installed it outside the app). Apps call it before asking the
-    /// user to install the service; cheap (a file check, no prompt).
-    pub async fn refresh_service_installed(&self) -> bool {
-        self.enhanced.refresh_service_installed().await
-    }
-
-    /// Tell the client the OS reported a network change (an interface came
-    /// or went, an address or the default route changed; e.g. NWPathMonitor,
-    /// NetworkChange.NetworkAddressChanged, GNetworkMonitor::network-changed).
-    /// Enhanced mode then checks its data path within ~2 s instead of at the
-    /// next 30 s check, and a reconnect waiting out a pause tries again now.
-    /// Cheap and safe to call on every event, in any state.
-    pub fn network_changed(&self) {
-        self.enhanced.network_changed();
-    }
-
-    /// Tell the client the system is about to sleep
-    /// (NSWorkspace.willSleepNotification, PBT_APMSUSPEND, logind
-    /// PrepareForSleep(true)). The cores' timed checks and updates wait until
-    /// [`Client::system_did_wake`]; a wake that never comes is assumed a
-    /// minute after the system is awake again. Best effort, returns within a
-    /// few seconds, safe in any state.
-    pub async fn system_will_sleep(&self) {
-        self.tell_cores_sleep(true).await;
-    }
-
-    /// Tell the client the system woke (NSWorkspace.didWakeNotification,
-    /// PBT_APMRESUMEAUTOMATIC, logind PrepareForSleep(false)). After a sleep
-    /// of 2 minutes or more the cores close their idle connections and test
-    /// the lines again; connections in use stay. Best effort, safe in any
-    /// state, also without a sleep before it.
-    pub async fn system_did_wake(&self) {
-        self.tell_cores_sleep(false).await;
-    }
-
     /// Release the enhanced-mode session and stop the standard-mode core;
     /// call before the app quits. Blocks for at most ~10 seconds. Enhanced
     /// mode is not resumed on the next launch.
@@ -995,14 +891,13 @@ impl Client {
     }
 }
 
-/// Path of the purchase page on the site root.
-const PURCHASE_PATH: &str = "/dashboard/products";
-
-/// Path of the team routing-rules page on the site root.
-const ROUTING_RULES_PATH: &str = "/dashboard/routing-rules";
-
-fn purchase_url_for(api_base: &str) -> String {
-    site_url_for(api_base, PURCHASE_PATH)
+#[allow(dead_code)]
+async fn _retained_enhanced_methods(enhanced: &enhanced::Enhanced) {
+    // Retained while enhanced.rs carries separate changes in Batch 1 (#876).
+    let _ = enhanced.refresh_service_installed().await;
+    enhanced.network_changed();
+    enhanced.tell_sleep(false).await;
+    let _ = enhanced.uninstall_service().await;
 }
 
 /// `path` on the site root of `api_base` (its path, query and fragment
@@ -1043,7 +938,6 @@ impl Client {
             .build()
             .expect("tokio runtime");
         testmode::log_startup(&config.api_base);
-        storage::migrate(&config.data_dir);
         let auth = auth::client_auth(
             Arc::new(api::client_api(&config.api_base)),
             platform.clone(),
@@ -1096,7 +990,6 @@ impl Client {
                 settings_change: tokio::sync::Mutex::new(()),
                 cores: tokio::sync::Mutex::new(cores::CoreSync::default()),
                 shut_down: AtomicBool::new(false),
-                credential_retry: session::CredentialRetry::default(),
             }
         });
         let weak = Arc::downgrade(&client);
@@ -1165,11 +1058,11 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use super::{purchase_url_for, site_url_for, ROUTING_RULES_PATH};
+    use super::site_url_for;
 
     #[test]
-    fn routing_rules_url_uses_the_site_root() {
-        let url = |base| site_url_for(base, ROUTING_RULES_PATH);
+    fn site_url_uses_the_site_root() {
+        let url = |base| site_url_for(base, "/dashboard/routing-rules");
         assert_eq!(
             url("https://www.example.com"),
             "https://www.example.com/dashboard/routing-rules"
@@ -1190,21 +1083,12 @@ mod tests {
             site_url_for("https://www.example.net/api/", ""),
             "https://www.example.net/"
         );
-    }
-
-    #[test]
-    fn purchase_url_uses_the_site_root() {
         assert_eq!(
-            purchase_url_for("https://www.example.com"),
-            "https://www.example.com/dashboard/products"
-        );
-        assert_eq!(
-            purchase_url_for("https://api.example.com/api/prefix/?x=1#f"),
+            site_url_for(
+                "https://api.example.com/api/prefix/?x=1#f",
+                "/dashboard/products"
+            ),
             "https://api.example.com/dashboard/products"
-        );
-        assert_eq!(
-            purchase_url_for("http://127.0.0.1:8080/"),
-            "http://127.0.0.1:8080/dashboard/products"
         );
     }
 }

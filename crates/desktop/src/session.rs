@@ -7,7 +7,6 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -61,25 +60,6 @@ const CREDENTIAL_RETRY: RetrySchedule = if cfg!(test) {
 } else {
     RetrySchedule::CREDENTIAL_STORE
 };
-
-/// The background re-read of a credential store that failed at launch
-/// ([`Client::spawn_credential_retry`]), and the wake-up for an immediate
-/// attempt (`Client::retry_credential_restore`).
-#[derive(Default)]
-pub(crate) struct CredentialRetry {
-    /// Set while the retry loop runs.
-    active: Arc<AtomicBool>,
-    wake: Arc<tokio::sync::Notify>,
-}
-
-/// Clears [`CredentialRetry::active`] when the retry loop ends, however it ends.
-struct RetryActive(Arc<AtomicBool>);
-
-impl Drop for RetryActive {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
 
 fn is_store_error(code: Option<ErrorCode>) -> bool {
     matches!(
@@ -525,22 +505,12 @@ impl Client {
         let generation = self.auth.generation();
         let session = self.session_state().session;
         let weak = self.this.clone();
-        let wake = self.credential_retry.wake.clone();
-        self.credential_retry.active.store(true, Ordering::SeqCst);
-        let active = RetryActive(self.credential_retry.active.clone());
         self.runtime.spawn(async move {
-            let _active = active;
             let started = tokio::time::Instant::now();
             let mut attempt: u32 = 0;
             loop {
                 attempt = attempt.saturating_add(1);
-                let delay = CREDENTIAL_RETRY.delay(started.elapsed());
-                tokio::select! {
-                    () = tokio::time::sleep(delay) => {}
-                    () = wake.notified() => {
-                        tracing::info!("credential retry: attempt {attempt} requested by the app");
-                    }
-                }
+                tokio::time::sleep(CREDENTIAL_RETRY.delay(started.elapsed())).await;
                 let Some(client) = ClientRef::upgrade(&weak) else {
                     return;
                 };
@@ -625,17 +595,6 @@ impl Client {
                 }
             }
         });
-    }
-
-    /// Wake a pending credential retry for an immediate attempt; `false`
-    /// when none is running.
-    pub(crate) fn wake_credential_retry(&self) -> bool {
-        if !self.credential_retry.active.load(Ordering::SeqCst) {
-            tracing::info!("credential retry requested, but none is pending");
-            return false;
-        }
-        self.credential_retry.wake.notify_waiters();
-        true
     }
 
     pub(crate) async fn start_login(&self) -> Result<DeviceCode, ClientError> {
@@ -2121,22 +2080,11 @@ mod tests {
         // The saved login is kept while the store is locked.
         assert_eq!(inner.stored().unwrap()["active_refresh"], "jyr_old");
 
-        // "Retry" wakes the pending background read.
-        assert!(client.retry_credential_restore());
         *store.failures.lock().unwrap() = 0;
         let snapshot = wait_for(&client, |s| s.profile.is_some());
         assert!(matches!(snapshot.auth, AuthState::SignedIn));
         assert!(snapshot.last_error.is_none());
         assert_eq!(inner.stored().unwrap()["active_refresh"], "jyr_active");
-        // Restored: nothing left to retry.
-        assert!(!client.retry_credential_restore());
-    }
-
-    #[test]
-    fn retry_credential_restore_without_a_pending_retry_is_false() {
-        let (client, _) = client("http://127.0.0.1:9", Arc::new(MemoryPlatform::default()));
-        wait_for(&client, |s| matches!(s.auth, AuthState::SignedOut));
-        assert!(!client.retry_credential_restore());
     }
 
     #[test]
