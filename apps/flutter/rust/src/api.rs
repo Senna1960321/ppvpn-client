@@ -599,9 +599,14 @@ pub fn shown_push(push_id: i64) -> Result<Option<UiPush>, String> {
 /// A notification click, or another launch of the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiActivation {
-    /// The clicked notification's push id ([`shown_push`]); `None`: only
-    /// show the window.
+    /// The clicked notification's numeric push id ([`shown_push`]), if the
+    /// launch carried one; `None` for non-numeric `ppvpn://push/<ref>` or
+    /// plain window activations.
     pub push_id: Option<i64>,
+    /// True when the launch came from a validated notification activation
+    /// (`ppvpn://push/<ref>` or COM toast callback) and the app should open
+    /// and refresh the authenticated message center.
+    pub open_messages: bool,
     /// The installer asks the app to quit (Windows): quit as the tray's
     /// Quit does, `push_id` is `None`.
     pub quit: bool,

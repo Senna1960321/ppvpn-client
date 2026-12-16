@@ -35,10 +35,13 @@ jni.workspace = true
 # `--set-shortcut-aumid` (aumid.rs), as the push agent's WinRT toasts use
 # the same crate.
 windows = { version = "0.61", features = [
+    "Foundation",
+    "Networking_PushNotifications",
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
@@ -55,6 +58,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",

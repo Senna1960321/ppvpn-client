@@ -437,6 +437,10 @@ jobs:
       # Signs the binaries, the uninstaller and the installer (sign-file.ps1).
       - name: Build installer and release metadata
         shell: powershell
+        env:
+          PPVPN_WINDOWS_MSIX_IDENTITY_NAME: ${{ vars.PPVPN_WINDOWS_MSIX_IDENTITY_NAME }}
+          PPVPN_WINDOWS_MSIX_PUBLISHER: ${{ vars.PPVPN_WINDOWS_MSIX_PUBLISHER }}
+          PPVPN_WINDOWS_MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.PPVPN_WINDOWS_MSIX_PUBLISHER_DISPLAY_NAME }}
         run: apps/flutter/scripts/package-windows.ps1 -ServiceDir build\windows-service -PushAgent target\release\ppvpn-push-agent.exe
       - name: The installer's signer
         if: env.ARTIFACT_SIGNING == 'true'

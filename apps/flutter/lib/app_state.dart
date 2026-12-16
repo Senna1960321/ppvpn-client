@@ -223,8 +223,26 @@ class AppState with WidgetsBindingObserver {
       return false;
     }
     if (signedIn) {
-      if (push != null)
+      if (push != null) {
         messages.requestOpen((messageId: messageId, push: push.message));
+      } else {
+        unawaited(messages.reload());
+      }
+      showPage(WindowPage.messages);
+    }
+    return true;
+  }
+
+  /// A notification click that carries a validated non-numeric reference
+  /// (`ppvpn://push/<ref>`): open the message center and refresh the
+  /// authenticated inbox without trusting any payload fields.
+  Future<bool> openPushInbox() async {
+    if (fixed) return true;
+    final session = messages.session.value;
+    await _restored();
+    if (session != messages.session.value) return true;
+    if (snapshot.value.auth == rust.UiAuth.signedIn) {
+      unawaited(messages.reload());
       showPage(WindowPage.messages);
     }
     return true;

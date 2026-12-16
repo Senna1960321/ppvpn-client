@@ -787,7 +787,7 @@ jobs:
           cargo test -p ppvpn-desktop --lib --locked --target x86_64-pc-windows-msvc -- enhanced::tests::control_health --test-threads=1 --nocapture
           cargo test -p ppvpn-push-agent --locked --target x86_64-pc-windows-msvc
           cargo test -p ppvpn-service --bin ppvpn-service --locked --target x86_64-pc-windows-msvc -- ipc::tests::windows_ update::
-          cargo test -p ppvpn-flutter --lib --locked --target x86_64-pc-windows-msvc -- silent::tests update::policy_tests --nocapture
+          cargo test -p ppvpn-flutter --lib --locked --target x86_64-pc-windows-msvc -- silent::tests update::policy_tests wns::tests instance::tests --nocapture
       # The release's Windows signing scripts (#489), which sign only in a
       # release environment: they parse, the signing client downloads and
       # checks out (no signing: that needs Azure), and the signer check
@@ -1071,12 +1071,14 @@ jobs:
         env:
           CARGO_PROFILE_SERVICE_LTO: 'false'
           CARGO_PROFILE_SERVICE_CODEGEN_UNITS: '16'
-        run: apps/flutter/scripts/package-windows.ps1
+        run: apps/flutter/scripts/package-windows.ps1 -TestSparseMsix
       - name: Installer smoke test (Windows)
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'windows-latest'
         timeout-minutes: 30
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File apps/flutter/scripts/smoke-installer.ps1 -Installer "$(cygpath -w "$(ls dist/windows/*-setup.exe)")"
+          powershell -NoProfile -ExecutionPolicy Bypass -File apps/flutter/scripts/smoke-installer.ps1 \
+            -Installer "$(cygpath -w "$(ls dist/windows/*-setup.exe)")" \
+            -SparseTestCert "$(cygpath -w "dist/windows/ppvpn-ci-sparse-test.cer")"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         timeout-minutes: 10
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'windows-latest'

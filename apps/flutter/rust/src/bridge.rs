@@ -286,7 +286,7 @@ pub(crate) fn start() -> Result<&'static Bridge, String> {
         })
         .is_ok()
     {
-        crate::push_agent::start(&agent_client, &data_dir);
+        crate::wns::start(&agent_client, &data_dir);
     }
     get()
 }

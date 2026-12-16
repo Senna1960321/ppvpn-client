@@ -134,8 +134,9 @@ fn needs_new_token(error: &ClientError) -> bool {
 }
 
 impl Client {
-    /// The APNs device token (iOS/macOS) or FCM registration token (Android)
-    /// the OS gave the app, and the app's bundle id / package name when known.
+    /// Official push platforms: the APNs device token (iOS/macOS), FCM
+    /// registration token (Android), or WNS channel URI (Windows) the OS gave
+    /// the app, and the app's bundle id / package name when known.
     pub fn set_push_token(&self, token: String, bundle_id: Option<String>) {
         self.set_push_token_with_environment(token, bundle_id, None);
     }
@@ -150,7 +151,8 @@ impl Client {
     ) {
         if !official_push(&self.config.platform) {
             tracing::warn!(
-                "push registration: OS push tokens are for official-push platforms only"
+                "push registration: OS push tokens are not used on {}",
+                self.config.platform
             );
             return;
         }
@@ -879,7 +881,7 @@ mod tests {
     }
 
     fn client(base: &str, data_dir: &str) -> Arc<Client> {
-        client_on(base, data_dir, "windows")
+        client_on(base, data_dir, "linux")
     }
 
     fn client_on(base: &str, data_dir: &str, platform: &str) -> Arc<Client> {
@@ -923,7 +925,7 @@ mod tests {
 
     #[test]
     fn local_logout_finishes_before_a_stalled_device_unregistration() {
-        for platform in ["windows", "ios"] {
+        for platform in ["linux", "windows", "ios"] {
             let backend = Backend::new();
             let base = serve(backend.clone());
             let dir = temp_dir("ppvpn-logout-before-unregister");
@@ -1086,6 +1088,55 @@ mod tests {
         assert_eq!(backend.requests_matching("/devices/register").len(), 1);
         assert!(read_agent_file(&dir).is_none());
         assert!(client.snapshot().last_error.is_none());
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn windows_registers_its_wns_channel_rotates_and_unregisters_at_sign_out() {
+        let backend = Backend::new();
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-wns-device-test");
+        let client = client_on(&base, &dir, "windows");
+        let bodies = || backend.device_bodies.lock().unwrap().clone();
+
+        // Signed in without a WNS channel URI (e.g. LTSC / wpnservice disabled):
+        // no registration and no push-agent file written, non-fatal.
+        wait_until(|| client.snapshot().auth == crate::AuthState::SignedIn);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(backend.requests_matching("/devices/").is_empty());
+        assert!(read_agent_file(&dir).is_none());
+        assert!(client.snapshot().last_error.is_none());
+
+        let uri_1 = "https://dm3p.notify.windows.com/?token=wns-1";
+        client.set_push_token(uri_1.into(), None);
+        wait_until(|| !bodies().is_empty());
+        let body = &bodies()[0];
+        assert_eq!(body["platform"], "windows");
+        assert_eq!(body["token"], uri_1);
+        assert!(body.get("installation_id").is_none());
+        assert!(body.get("bundle_id").is_none());
+        assert!(read_agent_file(&dir).is_none());
+        wait_until(|| client.session_state().device == DeviceState::Registered);
+
+        // Same URI again is a no-op.
+        client.set_push_token(uri_1.into(), None);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(bodies().len(), 1);
+
+        // Rotated URI: old URI is unregistered, new URI upserted.
+        let uri_2 = "https://dm3p.notify.windows.com/?token=wns-2";
+        client.set_push_token(uri_2.into(), None);
+        wait_until(|| bodies().len() == 3);
+        assert_eq!(bodies()[1], serde_json::json!({"token": uri_1}));
+        assert_eq!(bodies()[2]["platform"], "windows");
+        assert_eq!(bodies()[2]["token"], uri_2);
+        wait_until(|| client.session_state().device == DeviceState::Registered);
+
+        block_on(client.logout()).unwrap();
+        assert_eq!(bodies()[3], serde_json::json!({"token": uri_2}));
+        assert!(backend.requests_matching("DELETE").is_empty());
+        assert_eq!(read_os_token(&dir).unwrap().token, uri_2);
         client.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

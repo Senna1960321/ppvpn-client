@@ -171,8 +171,8 @@ pub struct AppleInstallationState {
     pub registration_id: Option<String>,
 }
 
-/// `ios` / `macos` / `android` for APNs / FCM; Windows and Linux use
-/// the `desktop-*` self-hosted channel.
+/// `ios` / `macos` / `android` / `windows` (APNs, FCM, WNS); `desktop-linux`
+/// (the self-hosted channel) elsewhere.
 pub fn push_platform(platform: &str) -> String {
     if official_push(platform) {
         platform.to_string()
@@ -181,10 +181,10 @@ pub fn push_platform(platform: &str) -> String {
     }
 }
 
-/// The platform registers an OS push token (APNs, FCM) rather than a
+/// The platform registers an OS push token (APNs, FCM, WNS) rather than a
 /// self-hosted push agent.
 pub fn official_push(platform: &str) -> bool {
-    matches!(platform, "ios" | "macos" | "android")
+    matches!(platform, "ios" | "macos" | "android" | "windows")
 }
 
 /// The platform uses the Apple per-installation push binding endpoints.
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn registration_body_and_platform() {
-        assert_eq!(push_platform("windows"), "desktop-windows");
+        assert_eq!(push_platform("windows"), "windows");
         assert_eq!(push_platform("linux"), "desktop-linux");
         assert_eq!(push_platform("ios"), "ios");
         assert_eq!(push_platform("macos"), "macos");
@@ -435,8 +435,13 @@ mod tests {
         assert!(apple_push("macos"));
         assert!(!apple_push("android"));
         assert!(!apple_push("windows"));
+        assert!(official_push("ios"));
+        assert!(official_push("macos"));
+        assert!(official_push("android"));
+        assert!(official_push("windows"));
+        assert!(!official_push("linux"));
         let body = serde_json::to_value(DeviceRegistrationRequest {
-            platform: push_platform("windows"),
+            platform: push_platform("linux"),
             installation_id: Some("id".into()),
             token: None,
             bundle_id: None,
@@ -448,7 +453,7 @@ mod tests {
         assert_eq!(
             body,
             serde_json::json!({
-                "platform": "desktop-windows",
+                "platform": "desktop-linux",
                 "installation_id": "id",
                 "app_version": "1.2.3",
                 "locale": "zh-CN",

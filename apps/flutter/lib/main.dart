@@ -132,7 +132,7 @@ Future<void> main() async {
     runApp(PrototypeApp(app: app, notice: InstallingNotice(onDone: done)));
     // Its close button quits too, as does the Windows installer's quit.
     windowManager.addListener(_QuitOnClose(done));
-    listenForActivations(onShow: () {}, onPush: (_) {}, onQuit: done, onUserQuit: done, onUpdate: () {});
+    listenForActivations(onShow: () {}, onPush: (_) {}, onMessages: () {}, onQuit: done, onUserQuit: done, onUpdate: () {});
     if (!await Updates.promptDeferred()) {
       await windowManager.show(inactive: true);
       // Recheck after the asynchronous native show request before focus.
@@ -225,6 +225,9 @@ Future<void> main() async {
       },
       onPush: (pushId) => unawaited(() async {
         if (await app.openPush(pushId)) await open();
+      }()),
+      onMessages: () => unawaited(() async {
+        if (await app.openPushInbox()) await open();
       }()),
       // The installer is about to replace the app's files.
       onQuit: () => unawaited(quit(update: false)),

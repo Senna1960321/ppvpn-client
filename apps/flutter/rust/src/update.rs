@@ -303,6 +303,7 @@ mod platform {
         tracing::info!("update: installer launched; hiding until it asks the app to quit");
         crate::instance::deliver(UiActivation {
             push_id: None,
+            open_messages: false,
             quit: false,
             update: true,
         });
@@ -313,6 +314,7 @@ mod platform {
                 tracing::warn!("update: the installer did not ask the app to quit; quitting");
                 crate::instance::deliver(UiActivation {
                     push_id: None,
+                    open_messages: false,
                     quit: true,
                     update: false,
                 });

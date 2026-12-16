@@ -1748,7 +1748,7 @@ mod tests {
     }
 
     fn logout_with_unusable_access(access: &str) {
-        for platform in ["windows", "ios"] {
+        for platform in ["linux", "windows", "ios"] {
             let backend = crate::test_backend::Backend::new();
             let (client, store, dir) = registered_client(&backend, platform);
             let refreshes = backend.requests_matching("/auth/device/refresh");
@@ -1816,7 +1816,7 @@ mod tests {
 
         let backend = crate::test_backend::Backend::new();
         *backend.activation_refresh.lock().unwrap() = Some("jyr_new_session".into());
-        let (client, store, dir) = registered_client(&backend, "windows");
+        let (client, store, dir) = registered_client(&backend, "linux");
         let (release, gate) = std::sync::mpsc::channel();
         let cleanup_path = if cancel_logout {
             *backend.revoke_gate.lock().unwrap() = Some(gate);
