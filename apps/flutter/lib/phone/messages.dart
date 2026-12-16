@@ -282,6 +282,19 @@ class _MessageDetail extends StatelessWidget {
   final MessagesState messages;
   @override
   Widget build(BuildContext context) {
+    // A push may share an ID with an unrelated inbox item.
+    if (readOnly) return _detail(context, null);
+    return ValueListenableBuilder(
+      valueListenable: messages.view,
+      builder: (context, view, _) => _detail(
+        context,
+        view.items.where((item) => item.id == message.id).firstOrNull,
+      ),
+    );
+  }
+
+  Widget _detail(BuildContext context, rust.UiMessage? current) {
+    final message = current ?? this.message;
     final t = Tokens.of(context);
     final s = S.current;
     final date = DateTime.tryParse(message.createdAt)?.toLocal();
@@ -310,26 +323,18 @@ class _MessageDetail extends StatelessWidget {
           const SizedBox(height: 28),
           if (message.deepLink != null && canOpenUrl(message.deepLink!))
             Button(
+              key: ValueKey(message.deepLink),
               kind: ButtonKind.primary,
               label: s('viewDetails'),
               onPress: () => messages.openLink(message, readOnly: readOnly),
             ),
           const SizedBox(height: 8),
-          ValueListenableBuilder(
-            valueListenable: messages.view,
-            builder: (context, view, _) {
-              final current = view.items
-                  .where((m) => m.id == message.id)
-                  .firstOrNull;
-              if (readOnly || current == null) return const SizedBox.shrink();
-              return Button(
-                kind: ButtonKind.text,
-                label: s(current.read ? 'markUnread' : 'markRead'),
-                onPress: () =>
-                    unawaited(messages.setRead(current, !current.read)),
-              );
-            },
-          ),
+          if (current != null)
+            Button(
+              kind: ButtonKind.text,
+              label: s(current.read ? 'markUnread' : 'markRead'),
+              onPress: () => unawaited(messages.setRead(current, !current.read)),
+            ),
         ],
       ),
     );
