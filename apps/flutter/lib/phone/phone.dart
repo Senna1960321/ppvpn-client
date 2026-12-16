@@ -118,7 +118,9 @@ class _PhoneShellState extends State<PhoneShell> {
           bell: bell,
           onNodes: () => setState(() => _tab = _Tab.nodes),
         ),
-        _Tab.nodes => PhoneNodes(app: app),
+        // A replacement account can arrive without an intervening sign-in
+        // screen. Keep search text and region filters within this session.
+        _Tab.nodes => PhoneNodes(key: ValueKey(session), app: app),
         _Tab.me => PhoneScaffold(
           title: s('me'),
           trailing: bell,
