@@ -71,8 +71,6 @@ const SSE_FALLBACK_THRESHOLD: u32 = 3;
 const SSE_RECOVERY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Preferred `wait` seconds during long-poll fallback (server max 90 s).
 const PULL_FALLBACK_WAIT_SECS: u64 = 55;
-/// Legacy `wait` cap used when an older server answers 422 to `wait=55`.
-const PULL_LEGACY_WAIT_SECS: u64 = 25;
 /// Extra HTTP deadline margin above `wait` on `GET /api/v1/push/pull`.
 const PULL_HTTP_MARGIN_SECS: u64 = 15;
 /// Minimum pause after an immediate empty `GET /api/v1/push/pull` response
@@ -616,7 +614,6 @@ struct Engine {
     sse_recovery_interval: Duration,
     unestablished_sse: u32,
     fallback_until: Option<tokio::time::Instant>,
-    pull_wait_secs: u64,
 }
 
 impl Engine {
@@ -655,7 +652,6 @@ impl Engine {
             sse_recovery_interval: SSE_RECOVERY_INTERVAL,
             unestablished_sse: 0,
             fallback_until: None,
-            pull_wait_secs: PULL_FALLBACK_WAIT_SECS,
         }
     }
 
@@ -710,7 +706,6 @@ impl Engine {
             self.session = None;
             self.unestablished_sse = 0;
             self.fallback_until = None;
-            self.pull_wait_secs = PULL_FALLBACK_WAIT_SECS;
             self.set_state(PushAgentState::Idle {
                 reason: "not registered (no push-agent.json)".to_string(),
             });
@@ -732,7 +727,6 @@ impl Engine {
             self.backoff_step = 0;
             self.unestablished_sse = 0;
             self.fallback_until = None;
-            self.pull_wait_secs = PULL_FALLBACK_WAIT_SECS;
         }
         if self.session.as_ref().is_some_and(|session| session.revoked) {
             self.set_state(PushAgentState::Revoked);
@@ -754,7 +748,6 @@ impl Engine {
             tracing::info!("push agent: long-poll fallback window ended; probing SSE stream");
             self.fallback_until = None;
             self.unestablished_sse = 0;
-            self.pull_wait_secs = PULL_FALLBACK_WAIT_SECS;
             self.backoff_step = 0;
         }
 
@@ -776,7 +769,6 @@ impl Engine {
                         );
                         self.fallback_until =
                             Some(tokio::time::Instant::now() + self.sse_recovery_interval);
-                        self.pull_wait_secs = PULL_FALLBACK_WAIT_SECS;
                         self.backoff_step = 0;
                         return if matches!(error, StreamError::RateLimited { .. }) {
                             self.wait(RATE_LIMITED_WAIT).await
@@ -841,7 +833,7 @@ impl Engine {
         let retry = self.retry.clone();
         let started = tokio::time::Instant::now();
         let pulled = tokio::select! {
-            result = self.pull_once(self.pull_wait_secs) => Some(result),
+            result = self.pull_once(PULL_FALLBACK_WAIT_SECS) => Some(result),
             _ = stop.wait_for(|stopped| *stopped) => return true,
             _ = retry.notified() => None,
         };
@@ -873,15 +865,6 @@ impl Engine {
             Err(PullError::RateLimited) => {
                 tracing::info!("push agent: long-poll rate limited (429)");
                 self.wait(RATE_LIMITED_WAIT).await
-            }
-            Err(PullError::Unprocessable) if self.pull_wait_secs > PULL_LEGACY_WAIT_SECS => {
-                tracing::info!(
-                    legacy_wait = PULL_LEGACY_WAIT_SECS,
-                    "push agent: server rejected wait={}; clamping to legacy wait",
-                    self.pull_wait_secs
-                );
-                self.pull_wait_secs = PULL_LEGACY_WAIT_SECS;
-                false
             }
             Err(PullError::Unprocessable) => {
                 tracing::error!("push agent: pull rejected as invalid (422)");
@@ -1856,19 +1839,17 @@ mod tests {
     }
 
     #[test]
-    fn proxy_buffered_sse_times_out_first_frame_and_clamps_wait_for_legacy_pull() {
+    fn proxy_buffered_sse_times_out_first_frame_and_falls_back_to_pull() {
         let backend = Backend::new();
-        // Simulate a proxy buffering SSE body (200 headers sent, `: connected` withheld)
-        // AND an un-upgraded server whose /push/pull rejects wait > 25 with 422.
+        // Simulate a proxy buffering SSE body (200 headers sent, `: connected` withheld).
         backend
             .push_stream_buffer_body
             .store(true, Ordering::SeqCst);
-        *backend.push_pull_max_wait.lock().unwrap() = 25;
         *backend.push_pull_hold_cap.lock().unwrap() = Some(Duration::from_millis(30));
         backend.add_push(8, "2099-01-01T00:00:00Z");
 
         let base = serve(backend.clone());
-        let dir = temp_dir("ppvpn-agent-buffered-legacy");
+        let dir = temp_dir("ppvpn-agent-buffered-pull");
         write_file(&dir, &base, PUSH_TOKEN);
         let recorder = Arc::new(Recorder::default());
         let running = start_with(
@@ -1884,15 +1865,10 @@ mod tests {
             },
         );
 
-        // 3 fast first-frame timeouts -> tries wait=55 (422) -> clamps to wait=25 (200) -> delivers 8!
+        // 3 fast first-frame timeouts -> falls back to wait=55 and delivers 8.
         wait_until(|| {
             !backend
                 .requests_matching("/push/pull?after=0&wait=55")
-                .is_empty()
-        });
-        wait_until(|| {
-            !backend
-                .requests_matching("/push/pull?after=0&wait=25")
                 .is_empty()
         });
         wait_until(|| acked(&backend) == vec![8] && cursor(&dir) == Some(8));

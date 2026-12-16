@@ -580,7 +580,6 @@ impl Api {
     }
 
     /// `PUT /messages/{id}/unread`.
-    // TODO(backend): endpoint requested, contract not yet confirmed.
     pub async fn mark_message_unread(&self, token: &str, id: u64) -> Result<(), ApiError> {
         let _: Value = self
             .put_query(&format!("{PATH_MESSAGES}/{id}/unread"), token, &[])

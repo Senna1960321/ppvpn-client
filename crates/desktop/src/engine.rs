@@ -20,12 +20,6 @@ use crate::errors::{ClientErrorInfo, ErrorCode};
 use crate::standard::{CoreLauncher, Launched};
 use crate::ClientConfig;
 
-/// Engine and sail versions, for diagnostics.
-#[allow(dead_code)]
-pub(crate) fn version() -> ppvpn_core::VersionInfo {
-    Engine::version()
-}
-
 // ---------------------------------------------------------------------------
 // Launcher
 // ---------------------------------------------------------------------------
@@ -290,7 +284,7 @@ mod tests {
 
     #[test]
     fn the_rust_core_links() {
-        let version = super::version();
+        let version = Engine::version();
         assert!(!version.core_version.is_empty());
         assert!(!version.sail_version.is_empty());
         assert!(!version.sail_commit.is_empty());

@@ -22,7 +22,7 @@
 
 ## CI
 
-测试按依赖分三层，各个 job 和平台测试的约定见 [测试分层](testing.md)。只有两个 workflow：
+测试按依赖分三层，各个 job 和平台测试的约定见 [测试分层](testing.md)。持续集成与版本发布由两个主 workflow 负责（另有按需手动触发的设备与更新验收 workflow）：
 
 - `ci.yml`：PR 推送时按变更范围运行测试，各平台和 Android 更新测试的入口见[测试分层](testing.md)。
 - `release.yml`：
@@ -54,7 +54,7 @@
 - 应用里，登录页只信任这个地址的同源 Origin（同时接受该同源地址或以 `/` 开头的同源相对路径 `verification_uri` / `verification_uri_complete`，统一解析到 `PPVPN_API_BASE` 的 Origin，见 #667），代理配置的规则集下载同样支持将 `/` 同源相对路径按 `PPVPN_API_BASE` 补全为绝对 `https` URL，增强模式的健康检查对它的主机做完整检查，应用打开的网页（购买、路由规则、手机「我的」里的页面）也从它推出。
 - 本地构建不设它时：Flutter 应用需要环境变量 `PPVPN_API_BASE`（或调试构建的设置项），CLI 按 dev 构建处理，也需要 `PPVPN_API_BASE`。
 - 换后端域名只改变量，不改代码。
-- 原生版（`apps/macos`、`apps/windows`、`apps/linux`）不再发行，它们的构建文件里还留着旧的默认地址，没有改。
+- 原生桌面版已全部下线并由 Flutter 版（`apps/flutter`）替代；`apps/macos` 仅保留嵌入 Flutter 应用包的 macOS 推送代理（`PPVPNAgent`）与打包脚本。
 
 ## Android 分发与签名
 

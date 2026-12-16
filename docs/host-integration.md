@@ -80,7 +80,7 @@ impl Drop for Engine { /* 最后一个句柄：交给清理线程，见下文 */
     - Windows：不需要清扫。强杀后 Wintun 适配器及其路由、DNS 随进程一起消失：Wintun 在创建它的进程的句柄关闭时删除适配器，路由和 DNS 挂在适配器上。依据是 Sail 在 VM 上的两次实测（Win11，sail 0.16.0 windows-gnu，Wintun 0.14.1，双栈）：
       - tun + auto_route：`Stop-Process -Force` 后 3 秒内，适配器、它的 `0.0.0.0/0` 和 `::/0` 路由、它的 DNS 都没有了；运行中重启 VM 后也没有适配器和 PnP 记录；再次启动用同一 GUID 重建正常。
       - 再加 `strict_route` 和排除段（绕开 `10.0.0.0/8`、`192.168.0.0/16`，加 `::/0`）：运行时有 Wintun 适配器、metric 0 的路由、TUN 的 DNS、6 个 WFP 过滤器和 1 个名为 sail 的子层；强杀后约 0.5 秒内全部消失，+1、+3、+10 秒都没有回来；物理默认路由没有被改动，之后出口和 DNS 正常；第二次启动再强杀，结果相同。WFP 过滤器属于动态会话，随进程一起撤掉。
-      - 我们的 MSVC 构建也在 CI 里验证了强杀（ci.yml 的 windows 作业）：Tun 实例加 auto_route 和 `strict_route`，进程被强杀后，适配器、路由、TUN 的 DNS 和 WFP 过滤器都回到启动前，再次启动成功。局限：CI 用的是测试配置（`strict_route` 只路由 198.18.0.0/16），不是翻译出的全量配置；全量配置下的强杀由 G5 实机验收（`docs/rust-parity.md` R1）。实例失败而进程还在的情形见第 9 节。
+      - 我们的 MSVC 构建也在 CI 里验证了强杀（ci.yml 的 windows 作业）：Tun 实例加 auto_route 和 `strict_route`，进程被强杀后，适配器、路由、TUN 的 DNS 和 WFP 过滤器都回到启动前，再次启动成功。局限：CI 用的是测试配置（`strict_route` 只路由 198.18.0.0/16），不是翻译出的全量配置；全量配置下的强杀由 G5 实机验收。实例失败而进程还在的情形见第 9 节。
   - 清扫的结果记一行 info 日志。
 - **运行时**：`new` 可以在 tokio 运行时上下文里调用，也可以不在。
   - 在**多线程**的 tokio 运行时里调用 `new` 时，实例跑在这个运行时上（Sail 的 `Runtime::Host`），每个实例只另占 Sail 的一个线程；在单线程运行时里或不在 tokio 里调用时，实例用 Sail 自带的运行时。用多线程运行时的宿主，要让它启用 I/O 和定时器（`enable_all()`），并一直活到 `shutdown` 返回；运行时先没了，实例会失败（`Fatal`），系统改动仍由 Sail 自己的线程撤销。Sail 会用这个运行时的 blocking 线程池（系统解析器的查询等），宿主自己的阻塞任务接近上限时要调大 `max_blocking_threads`。
@@ -142,7 +142,7 @@ pub fn validate(request: &ApplyRequest) -> Result<(), Error>; // 不需要实例
 - **`pins` 的校验**：`pins` 里同一个节点出现多次时，按校验错误拒绝：`PINS_INVALID`（field=`pins[i].node_id`，retryable=false）。
 - **pin 的处理**：`pins` 是宿主持久化的完整集合。新 Profile 里已经不存在的节点或入口，它的 pin 会被清除，并在 `cleared_pins` 里返回，同时发出 `NodeIngressPinCleared` 事件。返回值和事件内容相同：返回值给发起 apply 的调用方，事件给其他订阅者。宿主对两者的处理应当是幂等的。
 - **校验顺序**（D3，#214 已决定）：先校验**原始** Profile，再沿用当前选中的节点。
-  - `default_node_id` 不存在时，报 `DEFAULT_NODE_NOT_FOUND`（field=`selection.default_node_id`），与 `validate` 一致。Go 0.5.21 在这种情况下会接受，见 `docs/rust-parity.md`。
+  - `default_node_id` 不存在时，报 `DEFAULT_NODE_NOT_FOUND`（field=`selection.default_node_id`），与 `validate` 一致（Go 0.5.21 在这种情况下会接受）。
   - 后端保证 `default_node_id` 指向下发的节点之一（`nodes[0]`），所以被拒只会发生在异常的 Profile 上。
   - 校验通过后选节点：传入的 `selected_node_id` 仍在新 Profile 里就用它；不在（或没有传）就用 `default_node_id`，传了却不在时 `selection_reset=true`。不再看实例内部"当前选中的节点"，所以重建实例和不重建的结果一样。
 - **过期**（`expires_at`，与 Go 0.5.21 相同）：
@@ -152,7 +152,7 @@ pub fn validate(request: &ApplyRequest) -> Result<(), Error>; // 不需要实例
   - 但之后任何需要重新构建配置的操作都会失败，报 `PROFILE_EXPIRED` 并发出 `ReloadFailed`，已生效的配置不变。这些操作包括：宿主的 apply、规则集刷新、网卡变化后的重新探测。
   - 什么时候换上新 Profile、过期后还能不能继续用，由宿主决定（第 9 节）。
 - **规则集**：apply 前会准备规则集，总共最多等 10 秒。只从 `allowed_rule_set_hosts` 列出的主机下载（宿主传拉取 Profile 的 API 主机）；为空时一个也不下载，只用本地已有的、sha256 相符的缓存，其余规则集报 `RULE_SET_HOST_NOT_PINNED`（和 Go 一致，默认拒绝）。不为空时，Profile 里的规则集 URL 必须都在这些主机上，否则 apply 被拒。下载失败的规则集按降级规则处理，不会让 apply 失败。之后的定时刷新和失败后的恢复都在引擎内部完成，每次状态变化发出 `RuleSetChanged`。宿主不需要（也没有）`reload`。准备阶段下载的规则集是独立的不可变文件；只有配置成功激活后才更新重启缓存。翻译或切换失败时，旧配置及其规则集内容都不变。后台刷新后的重建被拒绝时，会按有上限的退避重试，直到成功激活；同一实例只保留一个正在重建或等待重建的任务。
-- **热切换**：运行中的 apply 原地换掉配置，不关监听，已有连接留在原处继续运行。Rust 版没有“旧内核排空”：Sail 在同一个实例里原地 reload，进行中的连接不迁移、也不需要等待，没有旧内核可排空，所以不发 `KernelDrained`，`status.draining_kernels` 恒为 0（与 Go 0.5.21 的差异：Go 换一个新内核，旧内核带着连接排空，最长 10 分钟）。Go 在切换时还会主动关掉三类连接，这一点和排空无关、Rust 照做：所用节点被新 Profile 删除的、经本地代理进来而其用户已不在新列表里的、新规则会拒绝的；`KernelSwitched` 的 `closed_connections` 是这样关掉的连接数，`kept_connections` 是留下的。三类都已实现：被删用户的连接由 Sail 在 reload 时关掉，计数时也算在内；新规则会拒绝的那一类由 Sail 的复查完成：每次 reload 后，Sail 按新路由把进行中的连接重新匹配一遍（不产生副作用），新规则拒绝或丢弃的就关掉，并报告它们的 id 和对应规则。UDP 会话按它的第一个目的地复查。同一个连接属于多类时只计一次。监听的变化大多也原地完成：新增的监听建起来，消失的移除，地址、端口或选项变了的就地替换；被移除或替换的那个监听断开它自己的连接，其他连接不受影响。这些仍算 `KernelSwitch`，`ApplyResult.listeners` 列出哪些监听被增、删、换。route 的网卡选项（`default_interface`、`auto_detect_interface`、`default_mark` 等）的变化也由 reload 接受，不需要重启，进行中的连接保留原来的套接字；新连接改用新值（`default_interface` 由我们的 netns CI 验证；`default_mark` 由 Sail 的 CI 覆盖：Linux 网络命名空间里以 root 运行，sail 41ea4db8；其余选项按 Sail 的说明，尚未验证）。选项指向一张不存在的网卡时，运行时拒绝这次 reload，运行中的配置不变，apply 返回 `CORE_OPERATION_FAILED`（retryable=false），并发出 `ReloadFailed`。只有 TUN 的变化、或者运行时自己表示必须重启时，才走 `FullRestart`（停止再启动，所有连接断开，`reasons` 说明原因，例如 `tun options changed`；这时 `listeners` 为空）。这是 Rust 版和 Go 0.5.21 的行为差异：Go 对任何监听变化都整体重启。重启和 `start` 一样会重新检查监听端口（被占就换，发 `LocalProxyEndpointChanged`），本地代理监听起不来时不带它启动（`Degraded{LocalProxyUnavailable}`）。重启期间状态保持 `Running`，不发 `CoreStopped`、`CoreStarted` 或 `StateChanged`；已有连接断开，监听短暂关闭，宿主从 apply 的结果 `switch = FullRestart { reasons }` 得知发生了重启。新配置启动失败时恢复原来的配置，apply 返回错误；原配置也起不来时实例停止（`CoreStopped`）。细节和 Go 版一致（`docs/core-api.md` 热更新一节，`docs/rust-parity.md` 第 1 组）。
+- **热切换**：运行中的 apply 原地换掉配置，不关监听，已有连接留在原处继续运行。Rust 版没有“旧内核排空”：Sail 在同一个实例里原地 reload，进行中的连接不迁移、也不需要等待，没有旧内核可排空，所以不发 `KernelDrained`，`status.draining_kernels` 恒为 0（与 Go 0.5.21 的差异：Go 换一个新内核，旧内核带着连接排空，最长 10 分钟）。Go 在切换时还会主动关掉三类连接，这一点和排空无关、Rust 照做：所用节点被新 Profile 删除的、经本地代理进来而其用户已不在新列表里的、新规则会拒绝的；`KernelSwitched` 的 `closed_connections` 是这样关掉的连接数，`kept_connections` 是留下的。三类都已实现：被删用户的连接由 Sail 在 reload 时关掉，计数时也算在内；新规则会拒绝的那一类由 Sail 的复查完成：每次 reload 后，Sail 按新路由把进行中的连接重新匹配一遍（不产生副作用），新规则拒绝或丢弃的就关掉，并报告它们的 id 和对应规则。UDP 会话按它的第一个目的地复查。同一个连接属于多类时只计一次。监听的变化大多也原地完成：新增的监听建起来，消失的移除，地址、端口或选项变了的就地替换；被移除或替换的那个监听断开它自己的连接，其他连接不受影响。这些仍算 `KernelSwitch`，`ApplyResult.listeners` 列出哪些监听被增、删、换。route 的网卡选项（`default_interface`、`auto_detect_interface`、`default_mark` 等）的变化也由 reload 接受，不需要重启，进行中的连接保留原来的套接字；新连接改用新值（`default_interface` 由我们的 netns CI 验证；`default_mark` 由 Sail 的 CI 覆盖：Linux 网络命名空间里以 root 运行，sail 41ea4db8；其余选项按 Sail 的说明，尚未验证）。选项指向一张不存在的网卡时，运行时拒绝这次 reload，运行中的配置不变，apply 返回 `CORE_OPERATION_FAILED`（retryable=false），并发出 `ReloadFailed`。只有 TUN 的变化、或者运行时自己表示必须重启时，才走 `FullRestart`（停止再启动，所有连接断开，`reasons` 说明原因，例如 `tun options changed`；这时 `listeners` 为空）。这是 Rust 版和 Go 0.5.21 的行为差异：Go 对任何监听变化都整体重启。重启和 `start` 一样会重新检查监听端口（被占就换，发 `LocalProxyEndpointChanged`），本地代理监听起不来时不带它启动（`Degraded{LocalProxyUnavailable}`）。重启期间状态保持 `Running`，不发 `CoreStopped`、`CoreStarted` 或 `StateChanged`；已有连接断开，监听短暂关闭，宿主从 apply 的结果 `switch = FullRestart { reasons }` 得知发生了重启。新配置启动失败时恢复原来的配置，apply 返回错误；原配置也起不来时实例停止（`CoreStopped`）。细节和 Go 版一致（`docs/core-api.md` 热更新一节）。
 
 ### 4.2 start / stop
 
@@ -189,7 +189,7 @@ pub fn version() -> VersionInfo;                  // 关联函数，不需要实
 pub fn logs(&self) -> LogReceiver;                // LogSink::Channel 时的日志行，只能取一次，见第 10 节
 ```
 
-- **运行时数据的时效**：`status` 里的节点健康和当前入口、`traffic`、`connections` 都是引擎最近一次从运行时读到的值。引擎不为它们定时轮询，免得实例空闲时也被唤醒。宿主开始读取后，引擎每秒读一次运行时；宿主停止读取 10 秒后，就不再读。所以空闲后的第一次读取可能是旧值，`Traffic::measured_at` 标明了读取时间，下一次读取就是新的。例外是 `start` 和运行中的切换（热切换和完整重启）：它们结束前各读一次运行时，所以紧接着的第一次读取就是这一刻的值（`measured_at` 不早于它），不会是空的或上一次运行的；之后的变化要等下一次读取。宿主比较一段时间前后的流量时，“之后”那次要取 `measured_at` 晚于这段时间结束的读数。还从没读到过运行时的值时（例如 start 之前，或 start 末尾那次读取失败），计数为 0、`measured_at` 是 Unix 纪元（`1970-01-01T00:00:00Z`），比任何时刻都早，不会被当成新鲜的值。入口切换（`NodeIngressSwitched`）和拨号失败会立即触发一次读取，不受这个节奏影响。`status.tun_routing` 不属于这类数据：它由路由守护实时更新。只有 Linux 的 TUN 实例有守护（补回路由，所以有 `Restoring`、`Unguarded`）。macOS 和 Windows 由 Sail 检测：别的程序改动了 TUN 的路由或地址时，引擎发 `TunRoutingBroken`，`tun_routing` 变为 `broken`，状态进入 `Degraded{TunRoutingBroken}`，实例继续运行；Sail 不补回，所以 `broken` 一直保持到实例下一次 start（或完整重启）重新装上路由为止，这两个平台上也不会出现 `Restoring` 或 `Unguarded`（`docs/rust-parity.md` N2）。
+- **运行时数据的时效**：`status` 里的节点健康和当前入口、`traffic`、`connections` 都是引擎最近一次从运行时读到的值。引擎不为它们定时轮询，免得实例空闲时也被唤醒。宿主开始读取后，引擎每秒读一次运行时；宿主停止读取 10 秒后，就不再读。所以空闲后的第一次读取可能是旧值，`Traffic::measured_at` 标明了读取时间，下一次读取就是新的。例外是 `start` 和运行中的切换（热切换和完整重启）：它们结束前各读一次运行时，所以紧接着的第一次读取就是这一刻的值（`measured_at` 不早于它），不会是空的或上一次运行的；之后的变化要等下一次读取。宿主比较一段时间前后的流量时，“之后”那次要取 `measured_at` 晚于这段时间结束的读数。还从没读到过运行时的值时（例如 start 之前，或 start 末尾那次读取失败），计数为 0、`measured_at` 是 Unix 纪元（`1970-01-01T00:00:00Z`），比任何时刻都早，不会被当成新鲜的值。入口切换（`NodeIngressSwitched`）和拨号失败会立即触发一次读取，不受这个节奏影响。`status.tun_routing` 不属于这类数据：它由路由守护实时更新。只有 Linux 的 TUN 实例有守护（补回路由，所以有 `Restoring`、`Unguarded`）。macOS 和 Windows 由 Sail 检测：别的程序改动了 TUN 的路由或地址时，引擎发 `TunRoutingBroken`，`tun_routing` 变为 `broken`，状态进入 `Degraded{TunRoutingBroken}`，实例继续运行；Sail 不补回，所以 `broken` 一直保持到实例下一次 start（或完整重启）重新装上路由为止，这两个平台上也不会出现 `Restoring` 或 `Unguarded`。
 
 `VersionInfo` 包含以下字段：
 
@@ -424,7 +424,7 @@ pub struct Error {
 
 ## 8. 路由与数据面的约定（摘要）
 
-完整的行为基准是 `testdata/golden/routing`、`test/lab/engine/cases` 和 `docs/rust-parity.md`。和宿主直接相关的几点：
+完整的行为基准是 `testdata/golden/routing` 和 `test/lab/engine/cases`。和宿主直接相关的几点：
 
 - **客户端底线规则**：私网、CGNAT 和保留地址段直连，排在所有 Profile 规则之前；隧道自身网段和不带域名的 fake-ip 段直接拒绝。
 - **按节点用户**：本地代理的按节点用户固定走该节点，不受规则影响；routed 用户和系统代理按 Profile 规则走。

@@ -54,42 +54,6 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      update_upgrade_reuse_run:
-        description: "Reuse unchanged normal Windows A/B installers for observer-only upgrade QA"
-        type: string
-        default: ""
-      update_engine_symbols:
-        description: "Resolve captured pinned engine offsets offline, without building or launching a client"
-        type: boolean
-        default: false
-      update_macos_activation_trace:
-        description: "Trace native reopen/show/activation stacks on the unchanged reused Mac app"
-        type: boolean
-        default: false
-      update_macos_reuse_run:
-        description: "Reuse a verified normal macOS client artifact for observer-only QA"
-        type: string
-        default: ""
-      update_macos_client_qa:
-        description: "Run the normal macOS client build and fullscreen QA only"
-        type: boolean
-        default: false
-      update_layout_trace:
-        description: "Record fixed native window calls in the diagnostic plugin only"
-        type: boolean
-        default: false
-      update_layout_probe:
-        description: "Compile the pinned native layout fix and diagnose it with an existing A installer"
-        type: boolean
-        default: false
-      update_startup_run:
-        description: "Reuse an existing Windows QA installer run for startup focus diagnosis (no client build)"
-        type: string
-        default: ""
-      update_client_upgrade:
-        description: "Disposable Windows: actual existing client A-to-B update acceptance"
-        type: boolean
-        default: false
       runs:
         description: "windows: runs of the runtime's failure tests (twenty on the pull request that adds one)"
         type: number
@@ -101,7 +65,7 @@ permissions:
 
 # A pull request's newer push cancels its older run.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}${{ inputs.update_upgrade_reuse_run && format('-upgrade-reuse-{0}', github.sha) || '' }}${{ inputs.update_engine_symbols && '-engine-symbols' || '' }}${{ inputs.update_client_upgrade && format('-update-client-{0}', github.sha) || '' }}${{ inputs.update_startup_run && format('-startup-{0}', github.sha) || '' }}${{ inputs.update_macos_client_qa && '-macos-client' || '' }}${{ inputs.update_macos_reuse_run && format('-macos-reuse-{0}', github.sha) || '' }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -116,24 +80,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  update-engine-symbols:
-    if: github.event_name == 'workflow_dispatch' && inputs.update_engine_symbols && startsWith(github.ref, 'refs/heads/codex/update-fullscreen-')
-    uses: ./.github/workflows/update-engine-symbols-qa.yml
-
-  update-notification-qa:
-    if: github.event_name == 'workflow_dispatch' && !inputs.update_engine_symbols && !inputs.update_macos_client_qa && startsWith(github.ref, 'refs/heads/codex/update-fullscreen-')
-    uses: ./.github/workflows/update-notification-qa.yml
-    with:
-      full_client_run: ${{ inputs.update_upgrade_reuse_run || '' }}
-      full_client: ${{ inputs.update_client_upgrade || false }}
-      startup_run: ${{ inputs.update_startup_run || '' }}
-      macos_client_run: ${{ inputs.update_macos_reuse_run || '' }}
-      layout_probe: ${{ inputs.update_layout_probe || false }}
-      layout_trace: ${{ inputs.update_layout_trace || false }}
-      macos_activation_trace: ${{ inputs.update_macos_activation_trace || false }}
-
   lint:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     name: lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -207,7 +154,8 @@ jobs:
           tools/release-features-check.sh -p ppvpn-cli
           tools/release-features-check.sh -p ppvpn-desktop
           for features in "-p ppvpn-core --features fault-injection" "-p ppvpn-core --features testing" \
-                          "-p ppvpn-core --features lab" "-p ppvpn-cli --features testing"; do
+                          "-p ppvpn-core --features lab" "-p ppvpn-cli --features testing" \
+                          "-p ppvpn-account --features controlled-auto" "-p ppvpn-desktop --features controlled-auto"; do
             if tools/release-features-check.sh $features; then
               echo "::error::the check let $features through"; exit 1
             fi
@@ -219,7 +167,9 @@ jobs:
       # desktop's.
       - name: clippy
         if: steps.scope.outputs.code == 'true'
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy -p ppvpn-account --features controlled-auto --all-targets --locked -- -D warnings
       - name: scripts
         if: steps.scope.outputs.code == 'true'
         run: |
@@ -233,7 +183,6 @@ jobs:
   # and is a warning on the others, so that it shows without blocking
   # unrelated work. The binary is cargo-deny's release, checked by hash.
   advisories:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     name: advisories
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -291,7 +240,6 @@ jobs:
 
   # L1 on Linux.
   unit:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     name: unit
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -321,13 +269,14 @@ jobs:
           targets: x86_64-unknown-linux-gnu
       - name: L1 (make test-unit)
         if: steps.scope.outputs.code == 'true'
-        run: make test-unit
+        run: |
+          make test-unit
+          cargo test --locked -p ppvpn-account --features controlled-auto
 
   # L2 on Linux, beside L1: the CLI's Secret Service store against a real
   # keyring, in a D-Bus session of its own with an unlocked login keyring
   # (no desktop session).
   integration:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     name: integration
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -377,7 +326,6 @@ jobs:
   #                   the policy rules and routing table, traffic through the
   #                   node, the cleanup after a disconnect and after kill -9
   linux:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     name: linux
     runs-on: ubuntu-latest
     timeout-minutes: 75
@@ -523,7 +471,6 @@ jobs:
   #   - Swift bindings, then the AppLogic tests of the macOS push agent (no
   #     AppKit), with the Swift it is developed with.
   desktop:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     name: desktop
     # Pinned to the image the Swift toolchain is built for (ubuntu24.04):
     # newer images ship libxml2 with a different soname and swift-test
@@ -580,6 +527,8 @@ jobs:
         run: |
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked -p ppvpn-desktop --lib --features controlled-auto
+          cargo clippy --locked -p ppvpn-desktop --lib --tests --features controlled-auto -- -D warnings
       - name: Flutter bridge and push agent
         if: steps.scope.outputs.code == 'true'
         run: |
@@ -648,7 +597,6 @@ jobs:
   # Not the native app's build (#459): the Flutter app replaced it, and the
   # upgrade from it is tested with its last release (0.6.4).
   macos:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     name: macos
     runs-on: macos-15
     timeout-minutes: 90
@@ -783,7 +731,6 @@ jobs:
   # Not the native app's build (#459, #522): the Flutter app replaced it,
   # and the upgrade from it is tested with its last release (0.6.4).
   windows:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     name: windows
     runs-on: windows-latest
     timeout-minutes: 90
@@ -910,12 +857,11 @@ jobs:
   # release.yml's cache-*: the codegen's cargo expand, the release library and
   # what the later steps build.
   flutter:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_reuse_run }}
     name: flutter (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.update_macos_client_qa && '["macos-15"]' || '["ubuntu-latest","macos-15","windows-latest"]') }}
+        os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -996,21 +942,6 @@ jobs:
         run: |
           flutter analyze --no-pub --no-fatal-infos
           flutter test --no-pub checks
-      - name: Preserve the normal macOS client for observer-only reruns
-        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'macos-15'
-        run: |
-          mkdir -p build/macos-update-client-bundle
-          ditto -c -k --sequesterRsrc --keepParent "${{ steps.build.outputs.bundle }}" build/macos-update-client-bundle/normal-client.zip
-          git rev-parse HEAD > build/macos-update-client-bundle/source.txt
-          python3 tools/desktop/macos/client-qa-inputs.py > build/macos-update-client-bundle/product-inputs.txt
-          shasum -a 256 "${{ steps.build.outputs.bundle }}/Contents/MacOS/PPVPN" > build/macos-update-client-bundle/client-exe-sha256.txt
-          (cd build/macos-update-client-bundle && shasum -a 256 normal-client.zip > archive-sha256.txt)
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'macos-15'
-        with:
-          name: normal-macos-client-for-update-qa
-          retention-days: 7
-          path: build/macos-update-client-bundle/
       - name: Actual macOS updater manual result and client first-show during fullscreen
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'macos-15'
         timeout-minutes: 20
@@ -1180,7 +1111,6 @@ jobs:
           if-no-files-found: ignore
 
   android:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     # The Flutter app's Android target (#448 step 3): the bridge and the
     # tunnel host for arm64 and x86_64 (the NDK's clang), the APK (signed
     # with the debug key until the Play upload key exists: the artifact
@@ -1331,7 +1261,6 @@ jobs:
           retention-days: 14
 
   ios:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     # The Flutter app's iOS target (#448): the bridge as a static library
     # for Apple silicon's simulator (BoringSSL built from source: btls has
     # no iOS prebuilts), the app (debug, unsigned), and the app started on
@@ -1404,7 +1333,6 @@ jobs:
         run: apps/flutter/e2e/ios_smoke.sh
 
   tunnel:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     # The mobile tunnel host for the iOS packet tunnel extension (#448):
     # crates/tunnel-host/scripts/build-xcframework.sh, the device slice only
     # (a network extension never runs in the simulator; the full
@@ -1456,7 +1384,6 @@ jobs:
           retention-days: 14
 
   tunnel-android:
-    if: ${{ !inputs.update_upgrade_reuse_run && !inputs.update_engine_symbols && !inputs.update_client_upgrade && !inputs.update_startup_run && !inputs.update_macos_client_qa && !inputs.update_macos_reuse_run }}
     # The mobile tunnel host for Android's VpnService (#448):
     # crates/tunnel-host/scripts/build-android.sh, arm64-v8a only (the
     # emulator's x86_64 builds the same code), with clippy for Android: its

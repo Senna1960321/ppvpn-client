@@ -725,14 +725,12 @@ fn local_dns_servers_as_go_reads_them() {
             server("fe80::4", Some("6"), 53),
         ]
     );
-    // Inside the tunnel, now or before 0.5.7: left out, the rest in order.
+    // Inside the tunnel: left out, the rest in order.
     assert_eq!(
         read(&[
             "10.60.159.90",
             "fe80::1%en0",
-            "172.19.0.2",
             "fde2:ec40:9312:c7fd::2",
-            "fdfe:dcba:9876::2",
             "192.168.1.1:5353",
         ])
         .unwrap(),

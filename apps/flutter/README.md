@@ -53,8 +53,8 @@ and current device-validation scope are described in
 - `runner/<os>/`: our files over the generated runner (`flutter create`).
   On macOS that is `MainFlutterWindow.swift`, for the `ppvpn://` links and
   reopens; `scripts/ci-build.sh` also registers the scheme in its
-  Info.plist. The app icons are the native apps' (`AppIcon.appiconset`
-  from `apps/macos`, `app_icon.ico` from `apps/windows`).
+  Info.plist. `runner/macos` carries `AppIcon.appiconset` and `runner/windows`
+  carries `resources/app_icon.ico`.
 - The native apps' identity (#401 step 5), set by `scripts/ci-build.sh` in
   the generated runner:
   - macOS: `PPVPN.app`, bundle id `com.peakpassvpn.ppvpn.desktop`, macOS
@@ -70,10 +70,9 @@ and current device-validation scope are described in
   release.yml gives the installer jobs. macOS's `CFBundleVersion` is
   `<version>.<build>`, as the native app's. The Dart package stays
   `ppvpn_flutter`, and so does the bridge library (`libppvpn_flutter`).
-- `assets/tray/`: the shipped tray icons, copied from the native apps: the
-  macOS template images (`menubar-*`, from `apps/macos` `MenuBar-*`) and
-  the Windows and Linux colour icons (`tray-*`, from `apps/assets/icons`)
-  for not connected, in progress, connected and error.
+- `assets/tray/`: the shipped tray icons: the macOS template images
+  (`menubar-*`) and the Windows colour icons (`tray-*`) for not connected,
+  in progress, connected and error.
 
 ## What it does and does not do
 

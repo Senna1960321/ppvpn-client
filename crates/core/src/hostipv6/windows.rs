@@ -1,6 +1,8 @@
 //! Windows: the Tcpip6 DisabledComponents policy and the IPv6 adapters
 //! (GetAdaptersAddresses).
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::net::Ipv6Addr;
 
 use super::global_unicast;

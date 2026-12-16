@@ -106,6 +106,7 @@ impl Cache {
 
     /// The resolvers to ask, read first when needed. Concurrent callers wait
     /// for one read.
+    #[cfg(test)]
     pub fn get(&self) -> Result<Vec<Server>, LocalDnsError> {
         self.resolve().map(|(_, servers)| servers)
     }
@@ -347,7 +348,7 @@ mod tests {
                 "127.0.0.1",
                 "::1",
                 "10.60.159.90",
-                "172.19.0.2",
+                "fde2:ec40:9312:c7fd::2",
                 "fec0:0:0:ffff::1",
             ],
         );

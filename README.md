@@ -28,13 +28,11 @@
 - [Core API v1](docs/core-api.md)：认证、请求/响应、所有方法、DTO、事件及错误码
 - [桌面平台接入](docs/desktop.md)：Windows 与 macOS 都由特权 service 以 TUN 模式运行 core
 - [移动端接入](docs/mobile.md)：隧道宿主、Android Play / 官网 APK 分发与应用内更新
-- [Rust 版行为对照](docs/rust-parity.md)：Go 测试与 Rust `ppvpn-core`（`crates/core`）用例的逐条对照（#214 硬切换的前提）
 - [测试分层](docs/testing.md)：L1 单元、L2 集成、L3 系统，各层的依赖、入口和 CI 时机
 - [宿主接入](docs/host-integration.md)：Rust API 契约
 - [贡献须知](CONTRIBUTING.md)：敏感信息检查与 pre-push 钩子（每个 clone 执行 `git config core.hooksPath .githooks`）
 - [安全模型](docs/security.md)：密钥边界、IPC、日志、持久化和威胁假设
 - [构建与发布](docs/release.md)：测试门禁、跨平台构建、校验和与发布检查表
-- [完成度审计](docs/completion-audit.md)：需求到代码和测试证据的映射
 
 ## 开发命令
 
@@ -47,8 +45,6 @@ cargo fmt --all --check
 ```
 
 分层和 CI 的安排见 [docs/testing.md](docs/testing.md)。
-
-> 下列文档描述的是 Go 内核（v0.5.21），保留作参考：完成度审计、构建与发布中关于 Go 构建的部分。
 
 ## 许可证
 

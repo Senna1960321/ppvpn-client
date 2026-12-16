@@ -17,16 +17,12 @@
 //! A process alone is not a conflict (an open app is not an active tunnel):
 //! competitors are reported only when signal 2, 3 or 4 holds. Tunnel-only apps
 //! (Tailscale, ZeroTier) count only when they hold the route. Our own TUN
-//! (10.60.159.89, 172.19.0.1 before core 0.5.7; see ppvpn-core's builder)
-//! and our own processes are excluded.
+//! (10.60.159.89; see ppvpn-core's builder) and our own processes are excluded.
 
 use std::net::Ipv4Addr;
 
-/// Addresses of our own TUN interface (ppvpn-core `addTUN`): 0.5.7 moved
-/// it off 172.19.0.1, the sing-box default other tunnels use too; a core
-/// from before still runs until the service is reinstalled.
-const OWN_TUN_ADDRESSES: [Ipv4Addr; 2] =
-    [Ipv4Addr::new(10, 60, 159, 89), Ipv4Addr::new(172, 19, 0, 1)];
+/// Address of our own TUN interface (`ppvpn_core` `TUN_INET4_ADDRESS`).
+const OWN_TUN_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 60, 159, 89);
 
 /// Result of [`crate::Client::detect_conflicts`].
 #[derive(uniffi::Record, Clone, Debug, Default, PartialEq, Eq)]
@@ -362,9 +358,7 @@ fn is_fake_ip(ip: Ipv4Addr) -> bool {
 }
 
 fn is_own_interface(interface: &InterfaceInfo) -> bool {
-    OWN_TUN_ADDRESSES
-        .iter()
-        .any(|own| interface.ipv4.contains(own))
+    interface.ipv4.contains(&OWN_TUN_ADDRESS)
 }
 
 fn push_unique(list: &mut Vec<String>, value: &str) {
@@ -1389,7 +1383,9 @@ resolver #2\n\
         // Our TUN came up too and `route get` picks it, but Surge's utun
         // still holds the split-default routes.
         let mut inputs = surge_inputs();
-        inputs.interfaces.push(interface("utun6", &["172.19.0.1"])); // a core before 0.5.7
+        inputs
+            .interfaces
+            .push(interface("utun6", &["10.60.159.89"]));
         inputs.route_interface = Some("utun6".into());
         inputs.default_routes.insert(0, "utun6".into());
         let report = evaluate(&inputs);

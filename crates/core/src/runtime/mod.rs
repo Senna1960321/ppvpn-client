@@ -8,8 +8,6 @@
 //! the Engine's codes is [`RuntimeError::to_error`], here, not in the
 //! implementation.
 
-#![allow(dead_code)] // the Engine is wired to it with the sail implementation
-
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime};
@@ -370,12 +368,14 @@ pub(crate) trait Runtime: Send + Sync + 'static {
 
     /// Subscribe first, then read.
     fn states(&self) -> watch::Receiver<RuntimeState>;
+    #[cfg_attr(not(test), allow(dead_code))]
     fn state(&self) -> RuntimeState;
 
     async fn groups(&self) -> Result<Vec<GroupInfo>, RuntimeError>;
     /// Selects `member` (selector) or fixes it (fallback).
     async fn select(&self, group: &str, member: &str) -> Result<(), RuntimeError>;
     /// Back to automatic.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn unfix(&self, group: &str) -> Result<(), RuntimeError>;
     /// Has the group test its members now, with its own URLs and timeouts,
     /// within `within`; the group chooses from the results as from its
@@ -418,6 +418,7 @@ pub(crate) trait Runtime: Send + Sync + 'static {
     /// The users of `inbound` become `users` (name, password) without
     /// rebinding its listener. Not atomic: a step that fails leaves the
     /// steps before it done.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn replace_inbound_users(
         &self,
         inbound: &str,
@@ -436,6 +437,7 @@ pub(crate) trait Runtime: Send + Sync + 'static {
     /// without a TUN, and where the name is not known yet: on macOS the
     /// kernel picks the utun and sail does not report it (until sail::embed
     /// does, the configured name is all there is, and macOS sets none).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn tun_name(&self) -> Option<String>;
 
     /// The network now; None while the runtime does not run.
@@ -487,6 +489,7 @@ pub(crate) fn made_up_kind(old: &NetworkSnapshot, new: &NetworkSnapshot) -> &'st
 }
 
 /// The `interface_name` of the configuration's tun inbound, if it has one.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn configured_tun_name(config: &str) -> Option<String> {
     let config: serde_json::Value = serde_json::from_str(config).ok()?;
     config["inbounds"]

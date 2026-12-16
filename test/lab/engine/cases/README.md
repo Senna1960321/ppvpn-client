@@ -4,7 +4,7 @@ Assertions on core behaviour that need the lab (UDP, DNS hijack, reverse
 mapping, TUN, failover): one file per group, `cases/<group>.sh`, run inside
 the client by `lab.sh case <group> [engine]` (engine `sing` = Go core,
 default; `rust` = ppvpn-core-lab). Same script, same expectations on every
-engine; that is what makes them parity cases (docs/rust-parity.md).
+engine; that is what makes them parity cases (#214).
 
 Write a group as:
 

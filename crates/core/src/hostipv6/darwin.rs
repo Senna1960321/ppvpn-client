@@ -2,6 +2,8 @@
 //! addresses (getifaddrs). macOS keeps IPv6 enabled; it cannot be switched
 //! off system-wide.
 
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::net::Ipv6Addr;
 
 use super::global_unicast;

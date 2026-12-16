@@ -110,7 +110,7 @@ TUN 实例由引擎让 Sail 创建 TUN 设备。在 Linux、macOS、Windows 上�
 
 引擎不获取权限，不安装驱动，不设置系统代理，也不承载平台 UI。权限由宿主提供：桌面端由特权 service 运行 TUN 实例；Windows 的 wintun.dll 由宿主随安装包分发。TUN 内部的 DNS 归引擎；macOS 上把系统 DNS 指向 TUN 的那一项也由引擎通过 Sail 设置（Sail 0.17.0 起，见 [宿主接入](host-integration.md) 第 2 节），其他平台上系统层面的 DNS 设置归 service。TUN 启动失败时，宿主保持未连接并通知用户，不静默回退到系统代理。
 
-Linux 上，路由规则被删时由守护补回，补不回来进入 `Fatal{TunRoutingBroken}`。macOS 和 Windows 的路由完整性检查还没有，`status.tun_routing` 恒为 `ok`（`docs/rust-parity.md` N2）。
+Linux 上，路由规则被删时由守护补回，补不回来进入 `Fatal{TunRoutingBroken}`。macOS 和 Windows 由 Sail 检测 TUN 路由与地址变化：别的程序改动后发出 `TunRoutingBroken`，状态进入 `Degraded{TunRoutingBroken}`，详见 [宿主接入](host-integration.md)。
 
 移动平台的情况见 [移动端接入](mobile.md)。
 

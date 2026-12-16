@@ -501,7 +501,7 @@ pub(crate) fn route_restore_order(routes: &[Route]) -> Vec<Route> {
 }
 
 /// The rules' and routes' strings, for logs and the status.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn names(rules: &[Rule], routes: &[Route]) -> Vec<String> {
     names_all(rules, routes, &[])
 }

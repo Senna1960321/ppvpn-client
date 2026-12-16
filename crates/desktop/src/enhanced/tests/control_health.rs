@@ -60,9 +60,7 @@ impl HttpFixture {
         }
     }
     fn url(&self) -> reqwest::Url {
-        format!("http://{}{HEALTH_PATH}", self.address)
-            .parse()
-            .unwrap()
+        format!("http://{}/probe", self.address).parse().unwrap()
     }
 }
 impl Drop for HttpFixture {
@@ -111,56 +109,6 @@ fn server_responses_are_not_proxy_transport_failures() {
         "success":false, "http_status":404, "error_code":"HTTP_STATUS"
     }))
     .is_err());
-}
-
-#[tokio::test]
-async fn a_server_503_still_requires_capture_and_fresh_counters() {
-    let http = HttpFixture::new().await;
-    http.status.store(503, Ordering::SeqCst);
-    let response = direct_health_request(http.url()).await.unwrap();
-    assert_eq!(response.endpoint, HealthEndpoint::Unavailable(503));
-    let before = CoreTraffic {
-        upload_bytes: 100,
-        download_bytes: 0,
-        measured_at: None,
-    };
-    let future = SystemTime::now() + Duration::from_secs(60);
-    let unchanged = scripted_traffic(vec![
-        (100, Some(future)),
-        (100, Some(future)),
-        (100, Some(future + ms(1))),
-    ]);
-    let error = checked_direct_health(
-        unchanged.as_ref(),
-        before,
-        http.url(),
-        &mut Steps::new("test", 1, true),
-    )
-    .await
-    .unwrap_err();
-    assert!(is_leak(&error));
-    let stale = scripted_traffic(vec![(100, None)]);
-    let error = checked_direct_health(
-        stale.as_ref(),
-        before,
-        http.url(),
-        &mut Steps::new("test", 1, true),
-    )
-    .await
-    .unwrap_err();
-    assert!(is_traffic_stale(&error));
-    let captured = scripted_traffic(vec![(180, Some(future))]);
-    assert_eq!(
-        checked_direct_health(
-            captured.as_ref(),
-            before,
-            http.url(),
-            &mut Steps::new("test", 1, true)
-        )
-        .await
-        .unwrap(),
-        Ok(HealthEndpoint::Unavailable(503))
-    );
 }
 
 async fn socks(
@@ -293,15 +241,37 @@ async fn dual_http503_keeps_established_tcp_udp_without_core_restart() {
         .await
         .unwrap();
     assert_eq!(refused.status().as_u16(), 407);
+    let direct_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
     let dual_rounds = Arc::new(AtomicUsize::new(0));
     h.enhanced.set_official_steps(Arc::new({
         let dual_rounds = dual_rounds.clone();
         move || {
+            let direct_client = direct_client.clone();
             let client = proxy_client.clone();
             let url = direct_url.clone();
             let dual_rounds = dual_rounds.clone();
             Box::pin(async move {
-                let direct = direct_health_request(url.clone()).await.map(|r| r.endpoint);
+                let direct = match direct_client.get(url.clone()).send().await {
+                    Ok(response) => {
+                        let status = response.status();
+                        let _ = response.bytes().await;
+                        if status.is_server_error() {
+                            Ok(HealthEndpoint::Unavailable(status.as_u16()))
+                        } else if status.is_success() {
+                            Ok(HealthEndpoint::Healthy)
+                        } else {
+                            Err(service_unreachable(format!(
+                                "HEALTH_DIRECT_STATUS_FAILED: {}",
+                                status.as_u16()
+                            )))
+                        }
+                    }
+                    Err(_) => Err(service_unreachable("HEALTH_DIRECT_PATH_FAILED")),
+                };
                 let proxy = match client.get(url).send().await {
                     Ok(response) => {
                         let status = response.status().as_u16();

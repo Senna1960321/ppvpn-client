@@ -8,7 +8,7 @@ description = "PPVPN desktop client logic shared by the native macOS and Windows
 
 [lib]
 name = "ppvpn_client"
-crate-type = ["staticlib", "cdylib", "lib"]
+crate-type = ["cdylib", "lib"]
 
 [[bin]]
 name = "uniffi-bindgen"

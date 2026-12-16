@@ -17,8 +17,6 @@
 //! rejected. What a rule cannot know (the selected node, an ingress of a
 //! failover group) is the Engine's.
 
-#![allow(dead_code)] // the Engine is wired to it with the runtime
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::IpAddr;
@@ -33,7 +31,6 @@ use crate::profile::{
 use crate::request::RoutingMode;
 
 mod tun;
-#[allow(unused_imports)] // the Engine's, once it is wired to the runtime
 pub(crate) use tun::{
     in_tunnel, interface_name, local_dns_servers, LocalDns, Tun, DNS_LOCAL_TAG,
     IPROUTE2_DNS_TABLE_INDEX, IPROUTE2_RULE_INDEX, IPROUTE2_TABLE_INDEX, TUN_DNS_ADDRESS,
