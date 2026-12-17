@@ -109,9 +109,8 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
                             style: t.phoneNote,
                           ),
                         ),
-                        Button(
-                          kind: ButtonKind.text,
-                          height: 44,
+                        _markAllButton(
+                          messages: messages,
                           label: s('markAllRead'),
                           onPress: unread > 0 && view.loaded
                               ? () => unawaited(messages.markAllRead())
@@ -270,6 +269,31 @@ Widget _inboxHeader(Widget child) => SliverToBoxAdapter(
     child: child,
   ),
 );
+
+Widget _markAllButton({
+  required MessagesState messages,
+  required String label,
+  required VoidCallback? onPress,
+}) {
+  final session = messages.session.value;
+  return ValueListenableBuilder(
+    valueListenable: messages.pendingMarkAll,
+    builder: (_, pending, _) => Button(
+      kind: ButtonKind.text,
+      height: Tokens.phoneControl,
+      label: label,
+      onPress: pending != 0 || onPress == null
+          ? null
+          : () {
+              // A second tap can arrive before the disabled button paints.
+              if (session == messages.session.value &&
+                  messages.pendingMarkAll.value == 0) {
+                onPress();
+              }
+            },
+    ),
+  );
+}
 
 class _MessageDetail extends StatefulWidget {
   const _MessageDetail({

@@ -103,6 +103,7 @@ class MessagesState {
     _openRequest = null;
     _readChanges = Expando<_ReadChanges>();
     _session.value++;
+    _pendingMarkAll.value = 0;
     view.value = const MessagesView();
   }
 
@@ -283,9 +284,16 @@ class MessagesState {
     }
   }
 
+  // The badge may lag a bulk write, even across closing and reopening
+  // the inbox. Count overlapping callers without changing write ordering.
+  final _pendingMarkAll = ValueNotifier(0);
+  ValueListenable<int> get pendingMarkAll => _pendingMarkAll;
+
   Future<void> markAllRead() async {
     final account = session.value;
     final operation = _beginRead(true);
+    if (account != session.value) return;
+    _pendingMarkAll.value++;
     try {
       if (!fixed) await rust.markAllNotificationsRead();
       if (account == session.value) _finishRead(operation, succeeded: true);
@@ -293,6 +301,8 @@ class MessagesState {
       if (account != session.value) return;
       _finishRead(operation, succeeded: false);
       onError('$error');
+    } finally {
+      if (account == session.value) _pendingMarkAll.value--;
     }
   }
 
