@@ -346,30 +346,42 @@ class _MessageDetailState extends State<_MessageDetail> {
             style: t.phoneBody.copyWith(height: 1.6),
           ),
           const SizedBox(height: 28),
-          if ((readOnly || _present) &&
-              message.deepLink != null &&
-              canOpenUrl(message.deepLink!))
-            Button(
-              key: ValueKey(message.deepLink),
-              kind: ButtonKind.primary,
-              label: s('viewDetails'),
-              onPress: () {
+          // This pushed route sits outside the shell's text scaling limit.
+          // Keep only the fixed-height controls within that limit.
+          MediaQuery.withClampedTextScaling(
+            maxScaleFactor: Tokens.phoneTextMax,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
                 if ((readOnly || _present) &&
-                    message.deepLink == _latest.deepLink) {
-                  messages.openLink(message, readOnly: readOnly);
-                }
-              },
-            ),
-          const SizedBox(height: 8),
-          if (_present)
-            Button(
-              kind: ButtonKind.text,
-              label: s(message.read ? 'markUnread' : 'markRead'),
-              onPress: () {
+                    message.deepLink != null &&
+                    canOpenUrl(message.deepLink!))
+                  Button(
+                    key: ValueKey(message.deepLink),
+                    kind: ButtonKind.primary,
+                    height: Tokens.phoneControl,
+                    label: s('viewDetails'),
+                    onPress: () {
+                      if ((readOnly || _present) &&
+                          message.deepLink == _latest.deepLink) {
+                        messages.openLink(message, readOnly: readOnly);
+                      }
+                    },
+                  ),
+                const SizedBox(height: 8),
                 if (_present)
-                  unawaited(messages.setRead(_latest, !message.read));
-              },
+                  Button(
+                    kind: ButtonKind.text,
+                    height: Tokens.phoneControl,
+                    label: s(message.read ? 'markUnread' : 'markRead'),
+                    onPress: () {
+                      if (_present)
+                        unawaited(messages.setRead(_latest, !message.read));
+                    },
+                  ),
+              ],
             ),
+          ),
         ],
       ),
     );
