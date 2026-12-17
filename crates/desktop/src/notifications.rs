@@ -111,7 +111,6 @@ fn is_forbidden(error: &ClientError) -> bool {
     )
 }
 
-#[uniffi::export]
 impl Client {
     /// Official-push hosts: stop background unread polling and refresh on resume.
     pub fn set_notification_foreground(&self, foreground: bool) {
