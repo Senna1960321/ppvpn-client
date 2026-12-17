@@ -68,6 +68,22 @@ class _ReadChanges {
   bool confirmed;
   int confirmedOperation = 0;
   final pending = <({int operation, bool read})>[];
+
+  bool finish(int operation, bool succeeded) {
+    final index = pending.indexWhere((change) => change.operation == operation);
+    if (index < 0) return false;
+    if (succeeded) {
+      // A later successful user action supersedes earlier actions even
+      // when their requests complete afterwards. Later pending actions
+      // still win; if they fail, this becomes their rollback baseline.
+      confirmed = pending[index].read;
+      confirmedOperation = operation;
+      pending.removeRange(0, index + 1);
+    } else {
+      pending.removeAt(index);
+    }
+    return true;
+  }
 }
 
 class MessagesState {
@@ -101,6 +117,7 @@ class MessagesState {
     _reloading = null;
     _loadingMore = null;
     _openRequest = null;
+    _incomingReads.clear();
     _readChanges = Expando<_ReadChanges>();
     _session.value++;
     view.value = const MessagesView();
@@ -114,6 +131,10 @@ class MessagesState {
   // Expando does not retain messages after the list is cleared/replaced.
   var _readChanges = Expando<_ReadChanges>();
   int _readOperation = 0;
+
+  // An external click may target a row that has no object yet. Only
+  // the page already in flight can predate such a write.
+  final _incomingReads = <int, _ReadChanges>{};
 
   /// The failed load was a further page (retry loads it again).
   bool _failedMore = false;
@@ -164,6 +185,7 @@ class MessagesState {
   Future<void> _reload() async {
     if (fixed) return;
     final generation = ++_generation;
+    _incomingReads.clear();
     final operationAtStart = _readOperation;
     view.value = view.value.copyWith(loading: true, loadingMore: false, failed: false);
     try {
@@ -171,10 +193,12 @@ class MessagesState {
       if (generation != _generation) return;
       _pages = 1;
       final items = _refreshedItems(page.items, operationAtStart);
+      _incomingReads.clear();
       view.value = MessagesView(items: items, total: page.total, loaded: true);
     } catch (error) {
       if (generation != _generation) return;
       debugPrint('notifications: $error');
+      _incomingReads.clear();
       _failedMore = false;
       view.value = view.value.copyWith(loading: false, failed: true);
     }
@@ -195,12 +219,19 @@ class MessagesState {
     };
     return items.map((row) {
       final old = byId[row.id];
-      if (old == null) return row;
+      if (old == null) return _incomingRow(row);
       final baseline = old.confirmedOperation > operationAtStart ? old.confirmed : row.read;
       final changes = _ReadChanges(baseline)
         ..pending.addAll(old.pending.where((change) => change.operation > operationAtStart));
       return _applyRead(row, changes);
     }).toList();
+  }
+
+  rust.UiMessage _incomingRow(rust.UiMessage row) {
+    final changes = _incomingReads[row.id];
+    if (changes == null) return row;
+    if (changes.confirmedOperation == 0) changes.confirmed = row.read;
+    return _applyRead(row, changes);
   }
 
   /// The next page, when there is one and nothing else loads (the one
@@ -224,7 +255,12 @@ class MessagesState {
       _pages++;
       // New messages shift the pages: skip what is already shown.
       final shown = {for (final message in view.value.items) message.id};
-      final items = [...view.value.items, ...page.items.where((message) => !shown.contains(message.id))];
+      final items = [
+        ...view.value.items,
+        for (final row in page.items)
+          if (!shown.contains(row.id)) _incomingRow(row),
+      ];
+      _incomingReads.clear();
       view.value = view.value.copyWith(
         items: items,
         // An empty page: the total was stale, stop asking.
@@ -234,6 +270,7 @@ class MessagesState {
     } catch (error) {
       if (generation != _generation) return;
       debugPrint('notifications: $error');
+      _incomingReads.clear();
       _failedMore = true;
       view.value = view.value.copyWith(loadingMore: false, failed: true);
     }
@@ -309,6 +346,11 @@ class MessagesState {
 
   int _beginRead(bool read, {int? id}) {
     final operation = ++_readOperation;
+    final current = view.value;
+    if (id != null && (current.loading || current.loadingMore) && !current.items.any((item) => item.id == id)) {
+      final changes = _incomingReads.putIfAbsent(id, () => _ReadChanges(false));
+      changes.pending.add((operation: operation, read: read));
+    }
     view.value = view.value.copyWith(
       items: [for (final message in view.value.items)
         if (id == null || message.id == id)
@@ -333,22 +375,14 @@ class MessagesState {
   }
 
   void _finishRead(int operation, {required bool succeeded}) {
+    for (final changes in _incomingReads.values) {
+      changes.finish(operation, succeeded);
+    }
     var changed = false;
     final items = view.value.items.map((message) {
       final changes = _readChanges[message];
       if (changes == null) return message;
-      final index = changes.pending.indexWhere((change) => change.operation == operation);
-      if (index < 0) return message;
-      if (succeeded) {
-        // A later successful user action supersedes earlier actions even
-        // when their requests complete afterwards. Later pending actions
-        // still win; if they fail, this becomes their rollback baseline.
-        changes.confirmed = changes.pending[index].read;
-        changes.confirmedOperation = operation;
-        changes.pending.removeRange(0, index + 1);
-      } else {
-        changes.pending.removeAt(index);
-      }
+      if (!changes.finish(operation, succeeded)) return message;
       changed = true;
       // A successful write can finish before the page that predates it.
       return _applyRead(message, changes, keepConfirmed: view.value.loading && changes.confirmedOperation != 0);

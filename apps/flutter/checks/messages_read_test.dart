@@ -416,4 +416,66 @@ void main() {
     expect(messages.view.value.items.single.read, isFalse);
     expect(messages.view.value.items.single.title, 'newest');
   });
+
+  for (final more in [false, true]) {
+    for (final writeFirst in [false, true]) {
+      test(
+        'a push read survives an older uncached page (more=$more, writeFirst=$writeFirst)',
+        () async {
+          if (more) await messages.reload();
+          final reply = api.delayed = Completer<UiMessagePage>();
+          final fetching = more ? messages.loadMore() : messages.reload();
+          final marking = messages.markLinkedPushRead(21);
+          final response = api.single.single.response;
+          if (writeFirst) await succeed(response, marking);
+          reply.complete(pageOf([21, 22], total: 22));
+          await fetching;
+          expect(
+            messages.view.value.items.where((m) => m.read).map((m) => m.id),
+            [21],
+          );
+          if (!writeFirst) await succeed(response, marking);
+          expect(
+            messages.view.value.items.firstWhere((m) => m.id == 21).read,
+            isTrue,
+          );
+          await load(pageOf([21], total: 1));
+          expect(messages.view.value.items.single.read, isFalse);
+        },
+      );
+    }
+  }
+
+  for (final wasRead in [false, true]) {
+    test(
+      'a failed push restores the incoming flag (wasRead=$wasRead)',
+      () async {
+        final reply = api.delayed = Completer<UiMessagePage>();
+        final fetching = messages.reload();
+        final marking = messages.markLinkedPushRead(21);
+        reply.complete(pageOf([21], total: 1, read: wasRead));
+        await fetching;
+        expect(messages.view.value.items.single.read, isTrue);
+        final failed = expectLater(marking, throwsStateError);
+        api.single.single.response.completeError(StateError('offline'));
+        await failed;
+        expect(messages.view.value.items.single.read, wasRead);
+      },
+    );
+  }
+
+  test(
+    'an uncached push read cannot follow the same ID to another session',
+    () async {
+      final reply = api.delayed = Completer<UiMessagePage>();
+      final fetching = messages.reload();
+      final marking = messages.markLinkedPushRead(21);
+      messages.reset();
+      await load(pageOf([21], total: 1));
+      await succeed(api.single.single.response, marking);
+      reply.complete(pageOf([21], total: 1, read: true));
+      await fetching;
+      expect(messages.view.value.items.single.read, isFalse);
+    },
+  );
 }
