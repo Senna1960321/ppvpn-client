@@ -10,7 +10,7 @@
 
 | Job | 运行环境 | 桌面端的内容 |
 | --- | --- | --- |
-| `desktop` | ubuntu-latest | 桌面各层，客户端 crate 只编译一次（`CARGO_BUILD_TARGET` 固定目标目录）：`crates/service`（进程内托管 TUN 引擎）的 `cargo test` 和 clippy（`-D warnings`）；`ppvpn-client` 的测试和 clippy（链接 Rust `ppvpn-core`、sail 和预编译 BoringSSL）；`bash -n` 和 `tools/desktop/ci` 的 Python 测试；Swift 绑定（`apps/macos/scripts/build-swift-linux.sh`，Swift 用 swift.org 的工具链并校验签名）和 macOS 推送代理的 `AppLogic` 测试（不含 AppKit） |
+| `desktop` | ubuntu-24.04 | 桌面各层，客户端 crate 只编译一次（`CARGO_BUILD_TARGET` 固定目标目录）：`crates/service`（进程内托管 TUN 引擎）的 `cargo test` 和 clippy（`-D warnings`）；`ppvpn-client` 与 `ppvpn-flutter` 桥接 crate 的测试和 clippy（链接 Rust `ppvpn-core`、sail 和预编译 BoringSSL）；`bash -n` 和 `tools/desktop/ci` 的 Python/Node 测试 |
 | `linux` | ubuntu-latest | 增强模式端到端：以 root 运行特权 service，客户端 crate 经它连接和断开（`src/e2e_linux.rs`，feature `linux-e2e`），本地假后端和 Shadowsocks 节点（`test/fakenode`）；检查 TUN、策略路由、经节点的流量，以及断开后和 kill -9 后的清理 |
 | `macos` | macos-15 | Rust 平台检查和客户端、service 的平台测试；不构建旧原生 app 或推送代理。Flutter app 的构建、APNs profile/Swift mailbox 测试和安装包检查在 `flutter (macos-15)` 中 |
 | `windows` | windows-latest | 客户端和 service 在 MSVC 上的 clippy；`ppvpn-client` 的平台测试；G7 Windows。不打安装包，不签名 |

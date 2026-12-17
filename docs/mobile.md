@@ -87,7 +87,7 @@
 - 推送走官方通道（#539）：iOS 和 macOS 用 APNs，Android 用 FCM。原生层申请通知权限、向系统注册，拿到 APNs device token 或 FCM registration token 后调用 `set_push_token(token, bundle_id, environment)`（Flutter 桥接）。每次启动和令牌轮换时都要调用，令牌保存在 UI 进程数据目录的 `push-token.json`（0600），退出登录后保留供下次登录使用。
   - **iOS 与 macOS（Apple 按安装绑定）**：先查询 `GET /api/v1/devices/apple/config` 确认服务端能力、topic 与环境，再用本地私有的 32 字节 base64url 安装证明（`apple-push-installation.json`，0600）调用 `POST /api/v1/devices/apple/installations`、`POST …/{id}/bindings` 绑定当前登录会话，并经 `POST …/{id}/registrations` 登记或轮换十六进制 APNs token；不再通过旧 `POST /api/v1/devices` 接口登记 `ios` 或 `macos`。同账号旧登记（含旧接口或重装留下的旧安装）及已登出会话的登记由服务端直接接管，无需先注销；退出登录时调用 `DELETE …/bindings/{binding_id}` 解绑。五类 409 按契约分类处理：`DEVICE_TOKEN_OWNERSHIP_CONFLICT` 记日志、当次不重试且不提示用户重登，等下次启动或系统回调新 token 再按正常流程登记；`DEVICE_BINDING_CONFLICT` / `DEVICE_REGISTRATION_CONFLICT` 重查安装拿到最新 ID 后重试一次；`DEVICE_REQUEST_CONFLICT` 换新 `request_id` 重发；`DEVICE_INSTALLATION_SCOPE_CONFLICT` 新建 `installation_id` 重试一次。通知载荷带 `delivery_id=push:<id>`，点击后用当前登录会话请求 `GET /api/v1/messages/deliveries/{delivery_id}` 换出当前用户的站内信，绝不信任载荷中的账号、正文或链接，404 时也不回退使用载荷中的 `message_id`。macOS 宿主与打包说明见 [macOS 通知](../apps/flutter/README.md#macos-push-notifications)。
   - **Android（FCM）**：沿用 `POST /api/v1/devices/register`（`platform=android`）登记 FCM registration token，轮换与退出登录时调用 `POST /api/v1/devices/unregister` 注销。
-  - Windows 与 Linux 桌面端仍走自建推送代理。
+  - **Windows（WNS）**：通过 External-Location Sparse MSIX 获取包身份与 WNS channel URI，经 `POST /api/v1/devices/register`（`platform=windows`）登记并在退出登录时注销；自建推送代理已退役（#940）。
 
 ### iOS APNs 宿主（#539）
 

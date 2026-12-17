@@ -33,7 +33,6 @@ tree pins none, none is given.
 
 | Component | Version | Licence | Upstream |
 |---|---|---|---|
-| uniffi (bindings runtime in `ppvpn-client`, and the Swift generator) | 0.31.0 | MPL-2.0 | https://github.com/mozilla/uniffi-rs |
 
 `ppvpn-client` and `ppvpn-service` link further crates from crates.io (tokio,
 reqwest with rustls, serde, tracing, log4rs, sysinfo and others). Their exact

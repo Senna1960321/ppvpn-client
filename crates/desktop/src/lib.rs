@@ -1,6 +1,5 @@
-//! PPVPN desktop client logic: the Flutter app's bridge and push agent
-//! (`apps/flutter`) link it directly, and the macOS push agent (`apps/macos`)
-//! uses [`PushAgent`] through UniFFI.
+//! PPVPN desktop and mobile client logic, linked directly by the Flutter app's
+//! Rust bridge (`apps/flutter/rust`).
 //!
 //! The UI owns nothing but presentation: every state change arrives as a full
 //! [`ClientSnapshot`] through [`ClientListener::on_snapshot`], and everything
@@ -40,7 +39,6 @@ mod ingress;
 mod logging;
 mod monitor;
 mod notifications;
-mod push_agent;
 mod push_shown;
 mod reachability;
 mod routing;
@@ -68,9 +66,7 @@ mod tunnel_mode;
 
 pub use detect::ConflictReport;
 pub use errors::{ClientError, ClientErrorInfo, ErrorCode};
-pub use push_agent::{PushAgent, PushAgentConfig, PushAgentListener, PushAgentState, PushMessage};
-
-uniffi::setup_scaffolding!();
+pub use push_shown::PushMessage;
 
 // ---------------------------------------------------------------------------
 // Configuration and platform hooks
@@ -363,8 +359,8 @@ pub struct ProfileSummary {
     pub node_count: u32,
 }
 
-/// A backend message (inbox entry). OS pop-ups come from the push agent
-/// ([`PushAgent`]), not from the inbox.
+/// A backend message (inbox entry). OS notifications arrive through official
+/// platform push channels (APNs, FCM, WNS).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InboxMessage {
     pub id: u64,
@@ -389,7 +385,7 @@ pub struct InboxMessage {
 }
 
 /// What a backend message is about.
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageCategory {
     /// `subscription.expire_reminder_*`.
@@ -407,7 +403,7 @@ pub enum MessageCategory {
     Other,
 }
 
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageSeverity {
     Critical,
@@ -706,10 +702,8 @@ impl Client {
         self.get_notification_by_delivery(&delivery_id).await
     }
 
-    /// The push the push agent showed as OS notification `push_id` (the
-    /// only thing a notification carries), or `None` when it is unknown,
-    /// older than 7 days or no longer among the 50 newest. Reads
-    /// `<data_dir>/push-agent-shown.json` (see [`PushAgent`]); no network.
+    /// Looks up a legacy shown push by numeric id.
+    /// Reads `<data_dir>/push-agent-shown.json`; no network.
     pub fn shown_push(&self, push_id: u64) -> Option<PushMessage> {
         push_shown::find(std::path::Path::new(&self.config.data_dir), push_id)
     }

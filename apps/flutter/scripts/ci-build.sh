@@ -487,8 +487,7 @@ PY
   ruby -e 'require "xcodeproj"' 2>/dev/null || gem install --user-install --no-document xcodeproj -v 1.27.0
   ruby scripts/ios-tunnel-target.rb ios/Runner.xcodeproj "$version" "$build"
 elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
-  # Match the Runner project and build-apple.sh. A different minimum
-  # when building the bridge invalidates the Swift client's native deps.
+  # Match the Runner project's minimum macOS deployment target.
   export MACOSX_DEPLOYMENT_TARGET=13.0
   # Flutter's release app is universal; package-app.sh thins each DMG's copy.
   slices=()
@@ -509,19 +508,14 @@ elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
     lipo -create "${slices[@]}" -output "$lib/libppvpn_flutter.dylib"
   fi
 else
-  # Windows ships the push agent: built in the same invocation, its
-  # features unify with the bridge's (tokio's signal, the windows crate's),
-  # so the dependencies they share compile once, and package-windows.ps1's
-  # build, the same command, finds them built.
-  agent=()
   python=python3
-  case $os in windows) agent=(-p ppvpn-push-agent); python=python ;; esac
+  case $os in windows) python=python ;; esac
   # Cargo's build.target adds a triple below target_directory even when
   # building for the host. Use this invocation's artifact, never a guess.
   lib=$(
     cd "$root"
     cargo build --release --locked --message-format=json-render-diagnostics \
-      -p ppvpn-flutter ${agent[@]+"${agent[@]}"} | "$python" -c '
+      -p ppvpn-flutter | "$python" -c '
 import json, sys
 from pathlib import Path
 name = "ppvpn_flutter.dll" if sys.argv[1] == "windows" else "libppvpn_flutter.dylib"

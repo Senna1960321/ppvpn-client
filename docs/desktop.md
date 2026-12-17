@@ -42,8 +42,7 @@ service 用 `scutil` 写下、可能残留的 `State:/Network/Service/com.peakpa
 Desktop 不使用 Network Extension 或 System Extension，也不需要 NE entitlement。发布应用使用 Developer ID
 签名；APNs 使用自己的 production entitlement 和 provisioning profile，见 [发布配置](release.md#macos-apns-签名与配置)。
 
-保留的 `PPVPNClientFFI` XCFramework 是客户端 crate 的旧 UniFFI 绑定产物，不是 core 的产物；macOS Flutter
-安装包已不再携带它或旧推送代理。应用直接接收 APNs，构建和迁移说明见 [macOS 打包](../apps/flutter/README.md#macos-packaging)。
+macOS Flutter 应用直接接收 APNs，旧推送代理与 UniFFI 绑定已退役（#940），构建和迁移说明见 [macOS 打包](../apps/flutter/README.md#macos-packaging)。
 
 ### Flow adapter（`PPVPNCore.xcframework`，目前没有宿主使用）
 

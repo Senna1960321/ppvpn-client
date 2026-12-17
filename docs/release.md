@@ -10,8 +10,7 @@
   不再从源码构建。
 - 版本号接着 Go 版往上走：Rust 的第一个对外版本是 **0.6.0**（Go 的最后一版是 0.5.21）。引擎、账号、CLI、
   桌面客户端和特权服务用同一个版本，写在根 `Cargo.toml` 的 `[workspace.package] version`，各 crate 用
-  `version.workspace = true` 继承，`Cargo.lock` 随之更新。`apps/macos/project.yml` 的 `MARKETING_VERSION`
-  与它保持一致，改版本时一起改。手动触发 dev 或 stable 时，版本可带前缀 `v`。
+  `version.workspace = true` 继承，`Cargo.lock` 随之更新。手动触发 dev 或 stable 时，版本可带前缀 `v`。
   Windows 文件版本的每一段占 16 位，`X.Y.Z` 三段须各为 0 到 65535 的十进制整数，不能带前导零。
 - 一个版本一个 tag `vX.Y.Z`、一个 GitHub Release：里面是 macOS 与 Windows 桌面安装包、Linux（`x86_64` / `aarch64` 静态二进制）与 macOS CLI 的 `tar.gz` 归档，以及启用时的官网 Android APK（Linux 桌面图形安装包与 APT/DNF 软件源已下线，#677）。发行时安装包的版本
   来自手动触发时填的版本（必须在 tag `v<版本>` 上运行）；CLI 的构建核对它等于 `Cargo.toml` 的版本，不等则
@@ -55,7 +54,7 @@
 - 应用里，登录页只信任这个地址的同源 Origin（同时接受该同源地址或以 `/` 开头的同源相对路径 `verification_uri` / `verification_uri_complete`，统一解析到 `PPVPN_API_BASE` 的 Origin，见 #667），代理配置的规则集下载同样支持将 `/` 同源相对路径按 `PPVPN_API_BASE` 补全为绝对 `https` URL，增强模式的健康检查对它的主机做完整检查，应用打开的网页（购买、路由规则、手机「我的」里的页面）也从它推出。
 - 本地构建不设它时：Flutter 应用需要环境变量 `PPVPN_API_BASE`（或调试构建的设置项），CLI 按 dev 构建处理，也需要 `PPVPN_API_BASE`。
 - 换后端域名只改变量，不改代码。
-- 原生桌面版已全部下线并由 Flutter 版（`apps/flutter`）替代；`apps/macos` 仅保留嵌入 Flutter 应用包的 macOS 推送代理（`PPVPNAgent`）与打包脚本。
+- 原生桌面版与自建推送代理已全部退役并由 Flutter 版（`apps/flutter`）及官方推送通道替代（#940）；`apps/macos` 仅保留 macOS 打包脚本与旧推送代理注销迁移 plist。
 
 ## Android 分发与签名
 

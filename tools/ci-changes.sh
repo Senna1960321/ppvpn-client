@@ -113,13 +113,12 @@ while IFS= read -r f; do
       code=true
       if [[ ${1:-} == ios ]]; then flutter=true; fi
       ;;
-    apps/flutter/rust/* | apps/flutter/push-agent/*) flutter=true code=true ;;
+    apps/flutter/rust/*) flutter=true code=true ;;
     apps/flutter/*) flutter=true ;;
     tools/desktop/ci/android-update-tests/*) android=true code=true ;;
     crates/desktop/* | crates/engine-host/* | crates/service/* | tools/desktop/cargo-target-dir.sh) flutter=true code=true ;;
     crates/account/* | crates/core/*) flutter=true code=true ;;
-    apps/macos/scripts/* | apps/macos/PPVPNAgent/* | apps/macos/AppLogic/* | \
-    apps/macos/LaunchAgents/* | apps/macos/packaging/* | apps/macos/project.yml)
+    apps/macos/scripts/* | apps/macos/LaunchAgents/* | apps/macos/packaging/*)
       flutter=true code=true ;;
     tools/desktop/macos/*) flutter=true code=true ;;
     tools/desktop/windows/build-winsparkle.ps1 | tools/desktop/windows/winsparkle-*.patch | \

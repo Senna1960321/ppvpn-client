@@ -1,42 +1,21 @@
-# PPVPN for macOS: packaging and legacy helpers
+# PPVPN for macOS: packaging helpers
 
 The macOS app is the Flutter one (`apps/flutter`, #401); the native SwiftUI app
-is gone (#522). What stays here:
+(#522) and the legacy `PPVPNAgent` / `AppLogic` push agent (#940) are gone.
+What stays here:
 
-- `PPVPNAgent`, the retired Swift push agent, and its `LaunchAgents/`
-  plist. The executable is no longer built or bundled by the packager;
-  only the plist remains in the app for unregistering an installed job.
-  The Flutter runner now receives APNs directly (#539).
-- `AppLogic`, the legacy SwiftPM package `PPVPNAppLogic`: its log and app
-  directory helpers still have Linux CI tests and contain no AppKit.
-- `project.yml` (XcodeGen), retained for the legacy agent. Shipping
-  packages resolve Sparkle independently through
-  `apps/flutter/packaging/macos/SparkleArtifacts/Package.resolved`.
+- `LaunchAgents/com.peakpassvpn.ppvpn.desktop.agent.plist`: bundled into the
+  Flutter app solely so `SMAppService.agent(plistName:).unregister()` can
+  unregister the retired launchd job on upgrade. The Flutter runner receives
+  APNs directly (#539).
 - `scripts/package-app.sh` and `packaging/postinstall`: thinning, signing,
   the DMG, the .pkg and the release metadata, run by
-  `apps/flutter/scripts/package-macos.sh`.
+  `apps/flutter/scripts/package-macos.sh`. Shipping packages resolve Sparkle
+  independently through
+  `apps/flutter/packaging/macos/SparkleArtifacts/Package.resolved`.
 
-Paths and commands here are relative to the repository root.
-
-## Build and test
-
-```bash
-# Legacy agent only: not needed to package the Flutter app
-# PPVPNClient Swift package + PPVPN.xcodeproj
-apps/macos/scripts/bootstrap.sh            # --release for an optimised crate
-xcodebuild -project apps/macos/PPVPN.xcodeproj -scheme PPVPNAgent -configuration Debug build
-
-# AppLogic's tests: macOS, after bootstrap.sh
-swift test --package-path apps/macos/AppLogic
-# Linux (CI pins Swift 6.4.0): builds the crate and a Linux PPVPNClient package
-apps/macos/scripts/build-swift-linux.sh
-swift test --package-path apps/macos/AppLogic
-```
-
-`PPVPN.xcodeproj` and `PPVPNClient/` are generated and git-ignored; re-run
-`bootstrap.sh` after `project.yml` or the ppvpn-client interface changes
-when working on that legacy code. Current app builds and APNs tests are
-documented in [apps/flutter](../flutter/README.md) and
+Paths and commands here are relative to the repository root. Current app builds
+and APNs tests are documented in [apps/flutter](../flutter/README.md) and
 [testing](../../docs/testing.md#macos-apns-与打包检查).
 
 ## Release DMG and package

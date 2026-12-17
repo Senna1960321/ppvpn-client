@@ -7,8 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::TcpListener;
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,13 +16,6 @@ use serde_json::{json, Value};
 use crate::auth::test_support::token_set;
 
 pub(crate) const PUSH_TOKEN: &str = "ppd_test_token";
-
-/// Scripted action injected into the active `GET /api/v1/push/stream` socket.
-pub(crate) enum StreamAction {
-    Raw(Vec<u8>),
-    Revoked(&'static str),
-    Close,
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct MockAppleInstallation {
@@ -49,27 +41,6 @@ pub(crate) struct Backend {
     pub(crate) unread: Mutex<u64>,
     /// Hold the next unread reply after capturing its count.
     pub(crate) unread_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-    /// Push queue: items not yet acked are delivered.
-    pub(crate) push_items: Mutex<Vec<Value>>,
-    pub(crate) acked: Mutex<Vec<u64>>,
-    /// The push token the queue accepts (401 otherwise).
-    pub(crate) push_token: Mutex<String>,
-    /// Request heads (lower-cased) of `GET /api/v1/push/stream`.
-    pub(crate) push_stream_heads: Mutex<Vec<String>>,
-    /// Optional non-200 HTTP statuses popped in order for `/api/v1/push/stream`.
-    pub(crate) push_stream_statuses: Mutex<VecDeque<&'static str>>,
-    /// Scripted SSE frames or disconnects sent on the active stream.
-    pub(crate) push_stream_actions: Mutex<VecDeque<StreamAction>>,
-    /// Optional `: ping` interval on `/api/v1/push/stream` (`None` disables pings).
-    pub(crate) push_stream_ping: Mutex<Option<Duration>>,
-    /// Format `event: push` payloads across multiple `data:` lines.
-    pub(crate) push_stream_multiline: AtomicBool,
-    /// Send `200 text/event-stream` headers and withhold `: connected` (proxy buffering).
-    pub(crate) push_stream_buffer_body: AtomicBool,
-    /// Maximum `wait` accepted by `GET /api/v1/push/pull` (`90` new, `25` legacy).
-    pub(crate) push_pull_max_wait: Mutex<u64>,
-    /// Optional cap on how long `GET /api/v1/push/pull` actually blocks in tests.
-    pub(crate) push_pull_hold_cap: Mutex<Option<Duration>>,
     /// Optional team list.
     pub(crate) teams: Mutex<Option<Value>>,
     /// Hold the next scripted reply after copying its contents.
@@ -116,9 +87,6 @@ pub(crate) struct Backend {
 impl Backend {
     pub(crate) fn new() -> Arc<Self> {
         let backend = Self::default();
-        *backend.push_token.lock().unwrap() = PUSH_TOKEN.to_string();
-        *backend.push_stream_ping.lock().unwrap() = Some(Duration::from_secs(45));
-        *backend.push_pull_max_wait.lock().unwrap() = 90;
         *backend.apple_config.lock().unwrap() = json!({
             "configured": true,
             "bundle_id_ios": "com.peakpassvpn.ppvpn",
@@ -158,44 +126,12 @@ impl Backend {
         }));
     }
 
-    pub(crate) fn add_push(&self, id: u64, created_at: &str) {
-        self.push_items.lock().unwrap().push(json!({
-            "id": id, "title": format!("p{id}"), "body": "b",
-            "deep_link": "/app/subscriptions/88", "severity": "critical",
-            "event_key": "invoice.issued", "created_at": created_at
-        }));
-    }
-
-    /// A push about inbox message `message_id` (`add_push` has none, like a
-    /// broadcast).
-    pub(crate) fn add_push_for_message(&self, id: u64, created_at: &str, message_id: u64) {
-        self.add_push(id, created_at);
-        let mut items = self.push_items.lock().unwrap();
-        if let Some(item) = items.last_mut() {
-            item["message_id"] = json!(message_id);
-        }
-    }
-
     pub(crate) fn requests_matching(&self, needle: &str) -> Vec<String> {
         self.requests
             .lock()
             .unwrap()
             .iter()
             .filter(|line| line.contains(needle))
-            .cloned()
-            .collect()
-    }
-
-    fn pending_push(&self, after: u64) -> Vec<Value> {
-        let acked = self.acked.lock().unwrap().clone();
-        self.push_items
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|item| {
-                let id = item["id"].as_u64().unwrap();
-                id > after && !acked.contains(&id)
-            })
             .cloned()
             .collect()
     }
@@ -226,18 +162,6 @@ impl Backend {
             }
             if let Some(status) = *self.unregister_status.lock().unwrap() {
                 return (status, r#"{"code":"AUTH_ACCESS_TOKEN_INVALID"}"#.into());
-            }
-        }
-        if path.starts_with("/api/v1/push/") {
-            let token = self.push_token.lock().unwrap().to_ascii_lowercase();
-            if headers.contains("x-push-token: ppd_forbidden") {
-                return ("403 Forbidden", r#"{"code":"PUSH_TOKEN_REVOKED"}"#.into());
-            }
-            if !headers.contains(&format!("x-push-token: {token}")) {
-                return (
-                    "401 Unauthorized",
-                    r#"{"code":"PUSH_TOKEN_INVALID"}"#.into(),
-                );
             }
         }
         match (method, path) {
@@ -628,7 +552,7 @@ impl Backend {
                     return (
                         "200 OK",
                         json!({"id": 42, "platform": request["platform"],
-                               "push_token": *self.push_token.lock().unwrap()})
+                               "push_token": PUSH_TOKEN})
                         .to_string(),
                     );
                 }
@@ -650,185 +574,7 @@ impl Backend {
                 ("200 OK", r#"{"message":"device unregistered"}"#.into())
             }
             ("DELETE", "/api/v1/devices/42") => ("204 No Content", String::new()),
-            ("GET", "/api/v1/push/pull") => {
-                let after = param("after").unwrap_or(0);
-                let wait = param("wait").unwrap_or(25);
-                let max_wait = *self.push_pull_max_wait.lock().unwrap();
-                if wait > max_wait {
-                    return ("422 Unprocessable Entity", "{}".into());
-                }
-                let requested = Duration::from_secs(wait);
-                let hold = self
-                    .push_pull_hold_cap
-                    .lock()
-                    .unwrap()
-                    .map_or(requested, |cap| requested.min(cap));
-                let deadline = Instant::now() + hold;
-                loop {
-                    let items = self.pending_push(after);
-                    if !items.is_empty() || Instant::now() >= deadline {
-                        let items: Vec<Value> = items.into_iter().take(50).collect();
-                        let cursor = items
-                            .iter()
-                            .filter_map(|item| item["id"].as_u64())
-                            .max()
-                            .unwrap_or(after);
-                        return (
-                            "200 OK",
-                            json!({"items": items, "cursor": cursor}).to_string(),
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-            }
-            ("POST", "/api/v1/push/ack") => {
-                let request: Value = serde_json::from_str(body).unwrap_or_default();
-                let ids: Vec<u64> = request["ids"]
-                    .as_array()
-                    .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
-                    .unwrap_or_default();
-                self.acked.lock().unwrap().extend(&ids);
-                ("200 OK", json!({"acked": ids.len()}).to_string())
-            }
             _ => ("404 Not Found", r#"{"code":"NOT_FOUND"}"#.into()),
-        }
-    }
-
-    fn stream_push(&self, mut socket: TcpStream, query: &str, headers: &str) {
-        self.push_stream_heads
-            .lock()
-            .unwrap()
-            .push(headers.to_string());
-        let write_json = |socket: &mut TcpStream, status: &str, body: &str| {
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = socket.write_all(response.as_bytes());
-        };
-        let token = self.push_token.lock().unwrap().to_ascii_lowercase();
-        if headers.contains("x-push-token: ppd_forbidden") {
-            write_json(
-                &mut socket,
-                "403 Forbidden",
-                r#"{"code":"PUSH_TOKEN_REVOKED"}"#,
-            );
-            return;
-        }
-        if !headers.contains(&format!("x-push-token: {token}")) {
-            write_json(
-                &mut socket,
-                "401 Unauthorized",
-                r#"{"code":"PUSH_TOKEN_INVALID"}"#,
-            );
-            return;
-        }
-        let forced_status = self.push_stream_statuses.lock().unwrap().pop_front();
-        if let Some(status) = forced_status {
-            write_json(&mut socket, status, "{}");
-            return;
-        }
-        let after_query = query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("after="))
-            .and_then(|value| value.parse::<u64>().ok());
-        let after_header = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("last-event-id:"))
-            .and_then(|value| value.trim().parse::<u64>().ok());
-        let mut sent_up_to = after_query.or(after_header).unwrap_or(0);
-
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
-        if socket.write_all(head.as_bytes()).is_err() || socket.flush().is_err() {
-            return;
-        }
-        let _ = socket.set_read_timeout(Some(Duration::from_millis(15)));
-        if self.push_stream_buffer_body.load(Ordering::SeqCst) {
-            let mut probe = [0u8; 1];
-            loop {
-                match socket.read(&mut probe) {
-                    Ok(0) => return,
-                    Ok(_) => {}
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(_) => return,
-                }
-            }
-        }
-        if socket.write_all(b": connected\n\n").is_err() || socket.flush().is_err() {
-            return;
-        }
-        let mut last_ping = Instant::now();
-        loop {
-            for item in self.pending_push(sent_up_to) {
-                let id = item["id"].as_u64().unwrap();
-                let multiline = self.push_stream_multiline.load(Ordering::SeqCst);
-                let encoded = if multiline {
-                    serde_json::to_string_pretty(&item).unwrap()
-                } else {
-                    item.to_string()
-                };
-                let mut frame = format!("event: push\nid: {id}\n");
-                for line in encoded.lines() {
-                    frame.push_str("data: ");
-                    frame.push_str(line);
-                    frame.push('\n');
-                }
-                frame.push('\n');
-                if socket.write_all(frame.as_bytes()).is_err() || socket.flush().is_err() {
-                    return;
-                }
-                sent_up_to = sent_up_to.max(id);
-            }
-            loop {
-                let next_action = self.push_stream_actions.lock().unwrap().pop_front();
-                let Some(action) = next_action else {
-                    break;
-                };
-                match action {
-                    StreamAction::Raw(bytes) => {
-                        if socket.write_all(&bytes).is_err() || socket.flush().is_err() {
-                            return;
-                        }
-                    }
-                    StreamAction::Revoked(code) => {
-                        let frame = format!("event: revoked\ndata: {{\"code\":\"{code}\"}}\n\n");
-                        let _ = socket.write_all(frame.as_bytes());
-                        let _ = socket.flush();
-                        return;
-                    }
-                    StreamAction::Close => return,
-                }
-            }
-            let ping_due = self
-                .push_stream_ping
-                .lock()
-                .unwrap()
-                .is_some_and(|every| last_ping.elapsed() >= every);
-            if ping_due {
-                if socket.write_all(b": ping\n\n").is_err() || socket.flush().is_err() {
-                    return;
-                }
-                last_ping = Instant::now();
-            }
-            let mut probe = [0u8; 1];
-            match socket.read(&mut probe) {
-                Ok(0) => return,
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => return,
-            }
         }
     }
 }
@@ -878,10 +624,6 @@ pub(crate) fn serve(backend: Arc<Backend>) -> String {
                     .unwrap()
                     .push(format!("{method} {target}"));
                 let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-                if method == "GET" && path == "/api/v1/push/stream" {
-                    backend.stream_push(socket, query, &head.to_ascii_lowercase());
-                    return;
-                }
                 let (status, response_body) =
                     backend.route(&method, path, query, &head.to_ascii_lowercase(), &body);
                 if path == "/api/v1/me/proxy-profile" {

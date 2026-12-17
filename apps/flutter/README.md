@@ -10,12 +10,8 @@ and current device-validation scope are described in
 
 - `rust/`: the bridge crate `ppvpn-flutter` (a workspace member). `api.rs` is
   everything Dart can call; `bridge.rs` holds the one `Client`, its listener
-  and the conversions; `hooks.rs` holds the platform hooks; `push_agent.rs`
-  starts the Windows/Linux push agent.
-- `push-agent/`: `ppvpn-push-agent` (a workspace member), which shows
-  backend pushes as notifications while the app is closed, on Windows and
-  Linux (macOS uses APNs). It replaces the .NET agents and
-  reads the app's data directory (`rust/src/dirs.rs`, compiled into both).
+  and the conversions; `hooks.rs` holds the platform hooks; `wns.rs` acquires
+  and refreshes the Windows WNS push channel.
 - `lib/app_state.dart` consumes the bridge's event stream. Each Test All
   action reserves a batch number in Rust before starting the async work.
   A new test or a change of the running core cancels the previous batch.

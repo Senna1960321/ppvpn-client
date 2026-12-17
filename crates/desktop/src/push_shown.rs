@@ -1,10 +1,8 @@
-//! Pushes the OS has shown, for notification clicks.
+//! Legacy shown-push cache for notification clicks (`<data_dir>/push-agent-shown.json`).
 //!
-//! The push agent records every push that [`crate::PushAgentListener::on_push`]
-//! accepted in `<data_dir>/push-agent-shown.json`; the main app looks one up
-//! with [`crate::Client::shown_push`] when the user clicks its notification.
-//! The notification itself carries only the push id, so nothing it carries is
-//! ever trusted as a link.
+//! Retained for reading any cached entries during upgrades from retired
+//! self-hosted push agents; [`crate::Client::shown_push`] looks up by numeric
+//! push id without trusting notification payload fields.
 //!
 //! File format (JSON, 0600 on Unix, replaced atomically with a temp file +
 //! rename), oldest first:
@@ -24,14 +22,43 @@
 //! corrupt file reads as empty, and an entry that does not parse is skipped.
 
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::PushMessage;
+use crate::{MessageCategory, MessageSeverity};
+
+/// A cached OS notification entry from `<data_dir>/push-agent-shown.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushMessage {
+    /// Push queue id: what the notification carries (launch arguments).
+    pub id: u64,
+    /// The inbox message this push is about; `None` when there is none
+    /// (e.g. a broadcast).
+    #[serde(default)]
+    pub message_id: Option<u64>,
+    pub title: String,
+    pub body: String,
+    pub severity: MessageSeverity,
+    pub category: MessageCategory,
+    pub event_key: String,
+    /// Absolute http(s) URL (relative links resolved against the site root).
+    pub deep_link: Option<String>,
+    /// RFC 3339.
+    pub created_at: String,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 pub(crate) const SHOWN_FILE: &str = "push-agent-shown.json";
 /// Entries kept at most (the newest).
+#[cfg(test)]
 pub(crate) const MAX_ENTRIES: usize = 50;
 /// Entries older than this are dropped.
 pub(crate) const TTL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -43,6 +70,7 @@ struct Entry {
     shown_at: u64,
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct FileOut<'a> {
     items: &'a [Entry],
@@ -80,6 +108,7 @@ fn live(entry: &Entry, now: u64) -> bool {
 
 /// Records `message` as shown at `now` (replacing an entry with the same id),
 /// then trims to the TTL and the cap.
+#[cfg(test)]
 pub(crate) fn record_at(data_dir: &Path, message: &PushMessage, now: u64) -> Result<(), String> {
     let path = shown_path(data_dir);
     let mut entries = load(&path, now);
@@ -95,8 +124,9 @@ pub(crate) fn record_at(data_dir: &Path, message: &PushMessage, now: u64) -> Res
     crate::device::write_private(&path, &raw)
 }
 
+#[cfg(test)]
 pub(crate) fn record(data_dir: &Path, message: &PushMessage) -> Result<(), String> {
-    record_at(data_dir, message, crate::push_agent::now_secs())
+    record_at(data_dir, message, now_secs())
 }
 
 /// The shown push `push_id`, if recorded and not expired at `now`.
@@ -109,7 +139,7 @@ pub(crate) fn find_at(data_dir: &Path, push_id: u64, now: u64) -> Option<PushMes
 }
 
 pub(crate) fn find(data_dir: &Path, push_id: u64) -> Option<PushMessage> {
-    find_at(data_dir, push_id, crate::push_agent::now_secs())
+    find_at(data_dir, push_id, now_secs())
 }
 
 #[cfg(test)]

@@ -465,21 +465,14 @@ jobs:
   #   - the privileged service (a workspace member, shipped with the
   #     "service" profile; it hosts the TUN engine): tests and clippy;
   #   - the client crate: tests and clippy;
-  #   - the Flutter app's Rust (its bridge and the push agent): clippy, and
-  #     the agent's tests;
-  #   - the desktop scripts: bash -n and their Python tests;
-  #   - Swift bindings, then the AppLogic tests of the macOS push agent (no
-  #     AppKit), with the Swift it is developed with.
+  #   - the Flutter app's Rust bridge: tests and clippy;
+  #   - the desktop scripts: bash -n and their Python tests.
   desktop:
     name: desktop
-    # Pinned to the image the Swift toolchain is built for (ubuntu24.04):
-    # newer images ship libxml2 with a different soname and swift-test
-    # cannot load libxml2.so.2.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
-      SWIFT_VERSION: 6.4.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: scope
@@ -529,12 +522,11 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked -p ppvpn-desktop --lib --features controlled-auto
           cargo clippy --locked -p ppvpn-desktop --lib --tests --features controlled-auto -- -D warnings
-      - name: Flutter bridge and push agent
+      - name: Flutter bridge
         if: steps.scope.outputs.code == 'true'
         run: |
-          cargo test --locked -p ppvpn-push-agent
           cargo test --locked -p ppvpn-flutter
-          cargo clippy --locked -p ppvpn-flutter -p ppvpn-push-agent --all-targets -- -D warnings
+          cargo clippy --locked -p ppvpn-flutter --all-targets -- -D warnings
           cargo test --locked -p ppvpn-flutter --lib -- silent::tests update::policy_tests --nocapture
       # The mobile tunnel host (#448) on Linux: its C functions, socket and
       # host with an engine that is never started. Its iOS build is the
@@ -553,37 +545,6 @@ jobs:
           python3 -m unittest discover -s tools/desktop/ci -p '*_test.py' -v
           npm --prefix tools/desktop/ci/android-update-tests ci --ignore-scripts
           npm --prefix tools/desktop/ci/android-update-tests test
-      # swift.org's toolchain for the runner's Ubuntu, its signature checked
-      # against swift.org's keys. Not cached: about 1 GB of the repository's
-      # 20 GB, for about a minute of download.
-      - name: Install Swift
-        if: steps.scope.outputs.code == 'true'
-        run: |
-          set -euo pipefail
-          sudo rm -f /var/lib/man-db/auto-update
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libedit2 libncurses-dev \
-            libpython3-dev libsqlite3-0 libxml2-dev libz3-dev
-          dir="$RUNNER_TEMP/swift"
-          if [ ! -x "$dir/usr/bin/swift" ]; then
-            name="swift-$SWIFT_VERSION-RELEASE-ubuntu24.04"
-            url="https://download.swift.org/swift-$SWIFT_VERSION-release/ubuntu2404/swift-$SWIFT_VERSION-RELEASE/$name.tar.gz"
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/swift.tar.gz" "$url"
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/swift.tar.gz.sig" "$url.sig"
-            export GNUPGHOME="$RUNNER_TEMP/gnupg"
-            install -d -m 700 "$GNUPGHOME"
-            curl -fsSL --retry 3 --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import
-            gpg --batch --verify "$RUNNER_TEMP/swift.tar.gz.sig" "$RUNNER_TEMP/swift.tar.gz"
-            mkdir -p "$dir"
-            tar -xzf "$RUNNER_TEMP/swift.tar.gz" -C "$dir" --strip-components=1
-          fi
-          echo "$dir/usr/bin" >> "$GITHUB_PATH"
-      - name: Build the Swift bindings
-        if: steps.scope.outputs.code == 'true'
-        run: apps/macos/scripts/build-swift-linux.sh
-      - name: Test AppLogic
-        if: steps.scope.outputs.code == 'true'
-        run: swift test --package-path apps/macos/AppLogic
 
   # macOS, for what Linux cannot cover (L1 and L2 run once, on Linux):
   #   - clippy over the whole workspace for aarch64-apple-darwin, so that
@@ -778,14 +739,13 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: |
           cargo clippy -p ppvpn-core -p ppvpn-account -p ppvpn-desktop -p ppvpn-engine-host -p ppvpn-service \
-            -p ppvpn-flutter -p ppvpn-push-agent --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+            -p ppvpn-flutter --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
       - name: Windows tests
         if: steps.scope.outputs.code == 'true'
         run: |
           cargo test -p ppvpn-core --lib --locked --target x86_64-pc-windows-msvc -- hostipv6::windows localdns::source probe::icmp
           cargo test -p ppvpn-desktop --lib --locked --target x86_64-pc-windows-msvc -- detect service sysproxy
           cargo test -p ppvpn-desktop --lib --locked --target x86_64-pc-windows-msvc -- enhanced::tests::control_health --test-threads=1 --nocapture
-          cargo test -p ppvpn-push-agent --locked --target x86_64-pc-windows-msvc
           cargo test -p ppvpn-service --bin ppvpn-service --locked --target x86_64-pc-windows-msvc -- ipc::tests::windows_ update::
           cargo test -p ppvpn-flutter --lib --locked --target x86_64-pc-windows-msvc -- silent::tests update::policy_tests wns::tests instance::tests --nocapture
       # The release's Windows signing scripts (#489), which sign only in a

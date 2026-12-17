@@ -34,8 +34,7 @@
 
   release.yml builds the service in a job of its own, beside the app's (#459):
   -ServiceOnly builds just step 2 into -OutDir (default build\windows-service),
-  and the packaging job passes that directory as -ServiceDir and the app job's
-  push agent as -PushAgent, so that it compiles nothing.
+  and the packaging job passes that directory as -ServiceDir, so that it compiles nothing.
 
   Environment:
     PPVPN_VERSION, PPVPN_BUILD_NUMBER                version and build number (see above)
@@ -70,9 +69,6 @@ param(
   [switch] $ServiceOnly,
   # The service helpers of a -ServiceOnly run, instead of building them.
   [string] $ServiceDir,
-  # Deprecated no-op kept for caller compatibility while Phase 3 removes the
-  # workspace push-agent crate.
-  [string] $PushAgent,
   # Opt-in for CI smoke tests only: pack and self-sign a test External-Location
   # Sparse MSIX without Partner Center credentials. Refused for signed or
   # channelled release builds.
@@ -109,7 +105,7 @@ $signStagedScript = Join-Path $PSScriptRoot "sign-staged-pe.ps1"
 $target = "x86_64-pc-windows-msvc"
 if (-not $Bundle) { $Bundle = Join-Path $flutterDir "build\windows\x64\runner\Release" }
 if (-not $OutDir) { $OutDir = Join-Path $repo $(if ($ServiceOnly) { "build\windows-service" } else { "dist\windows" }) }
-if ($ServiceOnly -and ($ServiceDir -or $PushAgent)) { throw "-ServiceOnly builds the service; it takes no -ServiceDir or -PushAgent." }
+if ($ServiceOnly -and $ServiceDir) { throw "-ServiceOnly builds the service; it takes no -ServiceDir." }
 $work = Join-Path $repo "staging\windows-flutter"
 $stage = Join-Path $work "app"
 
@@ -223,9 +219,6 @@ if ($ServiceOnly) {
 }
 
 # --- 3. External-Location Sparse MSIX inputs ---------------------------------------
-if ($PushAgent) {
-  Write-Host "ignoring -PushAgent (Windows notifications use WNS)"
-}
 $msixIdentityName = "$env:PPVPN_WINDOWS_MSIX_IDENTITY_NAME".Trim()
 $msixPublisher = "$env:PPVPN_WINDOWS_MSIX_PUBLISHER".Trim()
 $msixPublisherDisplayName = "$env:PPVPN_WINDOWS_MSIX_PUBLISHER_DISPLAY_NAME".Trim()

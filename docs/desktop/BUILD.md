@@ -1,10 +1,10 @@
 # 构建
 
 命令都在仓库根执行，路径相对仓库根。完整步骤在 `apps/flutter/README.md`（macOS 与 Windows 的 Flutter
-桌面应用和安装包）和 `apps/macos/README.md`（macOS 打包与保留的旧代理代码）。
+桌面应用和安装包）和 `apps/macos/README.md`（macOS 打包脚本与升级迁移 plist）。
 
 工具链：Rust 1.98.1（仓库根的 `rust-toolchain.toml`）；Flutter（`apps/flutter/scripts/install-flutter.sh`）；
-macOS 用 Xcode 和 Swift；当前打包不再需要 XcodeGen，只有手动构建旧代理才需要它。
+macOS 用 Xcode 和 Swift，不需要 XcodeGen。
 
 ## 共用的前置步骤
 

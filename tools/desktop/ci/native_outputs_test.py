@@ -121,14 +121,13 @@ $code" "$@"
         script = self.root / "sparse.ps1"
         script.write_text('''$ErrorActionPreference = "Stop"
 Set-StrictMode -Version 3
-$PushAgent = $env:provided
 $signing = ($env:signing -eq "1")
 $Channel = $env:channel
 $TestSparseMsix = ($env:test_sparse -eq "1")
 ''' + select + 'Write-Output "$msixIdentityName|$msixPublisher|$msixPublisherDisplayName"\n')
 
         def run(**extra):
-            env = dict(self.env, provided="", signing="0", channel="", test_sparse="0",
+            env = dict(self.env, signing="0", channel="", test_sparse="0",
                        PPVPN_WINDOWS_MSIX_IDENTITY_NAME="", PPVPN_WINDOWS_MSIX_PUBLISHER="",
                        PPVPN_WINDOWS_MSIX_PUBLISHER_DISPLAY_NAME="")
             env.update(extra)

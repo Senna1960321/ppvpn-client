@@ -74,10 +74,10 @@ macOS、Linux 的单次服务 IPC 请求共用一个总期限，覆盖连接 soc
 ```
 apps/
 ├── flutter/        # Flutter 应用（桌面和移动端）、推送代理（Windows、Linux）、安装包（packaging/）
-└── macos/          # 打包脚本；旧代理和 AppLogic 源码保留，但代理不再分发
+└── macos/          # 打包脚本与旧推送代理注销 plist（原推送代理与 AppLogic 已退役）
 crates/
 ├── account/        # 账号代码（与 CLI 共用）：后端 API、设备登录、推送设备注册、Profile 视图
-├── desktop/        # 共享客户端核心（会话、连接状态机、健康检查、UniFFI）
+├── desktop/        # 共享客户端核心（会话、连接状态机、健康检查）
 ├── engine-host/    # 进程内引擎上的 Core API v1（客户端与特权服务共用）
 └── service/        # 特权服务：进程内运行增强模式引擎、client↔service IPC、清理旧版残留的系统 DNS（macOS）
 tools/desktop/      # build-service.sh、签名与 CI 辅助脚本
