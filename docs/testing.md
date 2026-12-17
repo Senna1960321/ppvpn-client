@@ -77,7 +77,9 @@
 
 ## CI 什么时候跑哪一层
 
-只有两个 workflow：`.github/workflows/ci.yml` 在 PR 推送时跑全部测试，`.github/workflows/release.yml` 在合入 main 时构建安装包（见 [release.md](./release.md)）。没有合并队列，没有定时运行。
+`.github/workflows/ci.yml` 在 PR 推送时跑全部测试，`.github/workflows/release.yml` 在合入 main 时构建安装包（见 [release.md](./release.md)）。没有合并队列，没有定时运行。
+
+需要未签名的 iOS 真机应用时，手动运行 `.github/workflows/ios-device-check.yml`。下载并解压 `ios-device-check` 产物后，在含 `Runner.app.zip` 的目录运行 `shasum -a 256 -c SHA256SUMS` 校验归档。
 
 `ci.yml` 在每个 PR 的每次推送上按变更范围并行运行下面这些 job。命名规则：与平台无关的 job 按它检查的内容命名（实际跑在 ubuntu 上，只是实现细节）；平台 job 以系统命名，只覆盖该系统自己的代码。
 

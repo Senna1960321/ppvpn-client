@@ -52,7 +52,8 @@ jobs:
           mkdir -p device-check
           ditto -c -k --keepParent "$APP" device-check/Runner.app.zip
           git rev-parse HEAD > device-check/source-commit.txt
-          shasum -a 256 device-check/Runner.app.zip > device-check/SHA256SUMS
+          # The artifact contains the contents of device-check/ at its root.
+          (cd device-check && shasum -a 256 Runner.app.zip > SHA256SUMS)
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ios-device-check
