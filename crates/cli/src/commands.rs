@@ -347,7 +347,7 @@ async fn apply_and_start(
         }
     }
     if result["selection_reset"].as_bool() == Some(true) {
-        settings.selected_node_id = result["selected_node_id"].as_str().map(str::to_string);
+        settings.reset_selection(result["selected_node_id"].as_str());
         changed = true;
         warnings.push("Warning: the selected node is no longer in the profile; using the profile's default node.".into());
     }

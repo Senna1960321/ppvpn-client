@@ -281,18 +281,16 @@ fn ingress_pins_follow_core_and_are_saved() {
     assert!(session.settings().get("ingress_pins").is_none());
 }
 
-#[test]
-fn oversized_choices_leave_the_live_instance_and_saved_settings_unchanged() {
-    let session = Session::new();
+fn profile_with_pins(first_key_len: usize) -> (Value, ppvpn_cli::settings::Settings) {
     let mut profile = fixture();
     let mut settings = ppvpn_cli::settings::Settings::default();
     // Keep the two original nodes free for edits. Pin 250 additional nodes
-    // with valid 128-byte IDs and keys, shortening one key to fit exactly.
+    // with valid 128-byte IDs and keys, shortening one key to leave the requested space.
     for i in 0..250 {
         let mut node = profile["nodes"][1].clone();
         let id = format!("n{i:0127}");
         let key = if i == 0 {
-            format!("k{i:0122}")
+            "k".repeat(first_key_len)
         } else {
             format!("k{i:0127}")
         };
@@ -301,6 +299,32 @@ fn oversized_choices_leave_the_live_instance_and_saved_settings_unchanged() {
         profile["nodes"].as_array_mut().unwrap().push(node);
         settings.ingress_pins.insert(id, key);
     }
+    (profile, settings)
+}
+
+#[test]
+fn a_removed_node_near_the_settings_limit_still_allows_startup() {
+    let session = Session::new();
+    let (profile, mut settings) = profile_with_pins(95);
+    settings.selected_node_id = Some("gone".into());
+    session.write_profile(&profile);
+    let path = session.paths().settings;
+    settings.save(&path).unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > 65_500);
+    for _ in 0..2 {
+        let started = session.ok(&["start"]);
+        assert_eq!(started["selected_node_id"], TOKYO);
+        assert_eq!(started["state"], "running");
+    }
+    let saved = ppvpn_cli::settings::Settings::load(&path).unwrap();
+    assert_eq!(saved.selected_node_id, None);
+    assert_eq!(saved.ingress_pins, settings.ingress_pins);
+}
+
+#[test]
+fn oversized_choices_leave_the_live_instance_and_saved_settings_unchanged() {
+    let session = Session::new();
+    let (profile, settings) = profile_with_pins(123);
     session.write_profile(&profile);
     let path = session.paths().settings;
     settings.save(&path).unwrap();

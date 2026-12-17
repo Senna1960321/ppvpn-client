@@ -117,6 +117,16 @@ impl Settings {
         serde_json::from_slice(&data).map_err(|e| unreadable(e.to_string()))
     }
 
+    /// The automatic replacement of a missing node may have a longer ID.
+    /// An absent selection asks core to use the same profile default, so
+    /// persisting that ID must never crowd out explicit choices.
+    pub(crate) fn reset_selection(&mut self, default: Option<&str>) {
+        self.selected_node_id = default.map(str::to_owned);
+        if serde_json::to_vec(self).is_ok_and(|data| data.len() as u64 > MAX_SIZE) {
+            self.selected_node_id = None;
+        }
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         self.save_after(path, || Ok(()))
     }
