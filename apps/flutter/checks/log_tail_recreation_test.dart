@@ -23,4 +23,40 @@ void main() {
     await file.writeAsString('more\n', mode: FileMode.append);
     expect((await tail.poll()).lines, ['more']);
   });
+
+  for (final replacement in ['new\n', 'new line\n']) {
+    test(
+      'replacement between polls discards the old partial (size=${replacement.length})',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('ppvpn-log-tail-');
+        addTearDown(() => dir.delete(recursive: true));
+        final file = File('${dir.path}/today.log');
+        final tail = LogTail(file.path);
+        await file.writeAsString('old\npart');
+        expect((await tail.poll()).lines, ['old']);
+        await file.rename('${dir.path}/yesterday.log');
+        await file.writeAsString('now\n$replacement');
+        final changed = await tail.poll();
+        expect(changed.reset, isTrue);
+        expect(changed.lines, ['now', replacement.trim()]);
+        expect((await tail.poll()).reset, isFalse);
+        await file.writeAsString('more\n', mode: FileMode.append);
+        expect((await tail.poll()).lines, ['more']);
+      },
+    );
+  }
+
+  test('a partial line survives a pause followed by a small append', () async {
+    final dir = await Directory.systemTemp.createTemp('ppvpn-log-tail-');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/today.log');
+    final tail = LogTail(file.path);
+    await file.writeAsString('first\npar');
+    expect((await tail.poll()).lines, ['first']);
+    expect((await tail.poll()).reset, isFalse);
+    await file.writeAsString('t\n', mode: FileMode.append);
+    final appended = await tail.poll();
+    expect(appended.reset, isFalse);
+    expect(appended.lines, ['part']);
+  });
 }
