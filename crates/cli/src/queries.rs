@@ -177,6 +177,12 @@ fn bytes_text(bytes: u64) -> String {
 pub fn connections(env: &Env, out: &mut Printer) -> Result<()> {
     let paths = Paths::resolve(env)?;
     let data = call(&paths, Call::Connections)?;
+    let human = connections_text(&data);
+    out.success(&json!({"ok": true, "connections": data}), &human)
+        .map_err(output_error)
+}
+
+fn connections_text(data: &Value) -> String {
     let lines: Vec<String> = data
         .as_array()
         .into_iter()
@@ -187,18 +193,16 @@ pub fn connections(env: &Env, out: &mut Printer) -> Result<()> {
                 text(&c["node_id"]),
                 text(&c["network"]),
                 text(&c["destination"]),
-                c["upload_bytes"].as_u64().unwrap_or(0),
-                c["download_bytes"].as_u64().unwrap_or(0),
+                bytes_text(c["upload_bytes"].as_u64().unwrap_or(0)),
+                bytes_text(c["download_bytes"].as_u64().unwrap_or(0)),
             )
         })
         .collect();
-    let human = if lines.is_empty() {
+    if lines.is_empty() {
         "No active connections.".to_string()
     } else {
         lines.join("\n")
-    };
-    out.success(&json!({"ok": true, "connections": data}), &human)
-        .map_err(output_error)
+    }
 }
 
 pub fn probe(
@@ -582,6 +586,19 @@ mod tests {
             "1.0 TB (1000000000000 bytes)"
         );
         assert_eq!(bytes_text(u64::MAX).split(' ').nth(1), Some("TB"));
+    }
+
+    #[test]
+    fn connections_use_the_same_decimal_units_as_traffic() {
+        let data = json!([{
+            "node_id": "east", "network": "tcp", "destination": "fixture.invalid:443",
+            "upload_bytes": 1_500_000, "download_bytes": 999
+        }]);
+        assert_eq!(
+            connections_text(&data),
+            "east\ttcp\tfixture.invalid:443\tup 1.5 MB (1500000 bytes)\tdown 999 B"
+        );
+        assert_eq!(connections_text(&json!([])), "No active connections.");
     }
 
     #[test]
