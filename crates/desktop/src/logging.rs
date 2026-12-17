@@ -39,11 +39,19 @@ pub(crate) fn filter_directive(env: Option<&str>) -> String {
     }
 }
 
-/// The app log's filter: `directive` without the engine's targets, which
-/// have a log of their own. The more specific `=off` directives win over
-/// whatever `directive` says.
-fn file_directive(directive: &str) -> String {
-    format!("{directive},sail=off,ppvpn_core=off")
+/// A user directive can be more specific than a crate-level `=off`.
+/// Exclude engine targets independently on the application layer only.
+fn file_filter(
+    directive: &str,
+) -> impl tracing_subscriber::layer::Filter<tracing_subscriber::Registry> {
+    use tracing_subscriber::filter::{filter_fn, FilterExt};
+    let app = filter_fn(|meta| {
+        !matches!(
+            meta.target().split("::").next(),
+            Some("sail" | "ppvpn_core")
+        )
+    });
+    app.and(tracing_subscriber::EnvFilter::new(directive))
 }
 
 /// Days since the Unix epoch of a `YYYY-MM-DD` date.
@@ -133,9 +141,7 @@ pub(crate) fn install_with_prefix(log_dir: &str, prefix: &'static str, app_versi
         let file = tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_writer(appender)
-            .with_filter(tracing_subscriber::EnvFilter::new(file_directive(
-                &directive,
-            )));
+            .with_filter(file_filter(&directive));
         let registry = tracing_subscriber::registry().with(file);
         // Global (not thread-local): sail's and the engine's worker threads
         // log through it.
@@ -158,14 +164,40 @@ mod tests {
 
     #[test]
     fn the_app_log_leaves_the_engine_targets_to_the_engine() {
-        for directive in ["info", "debug", "ppvpn_client=trace,sail=debug"] {
-            let file = file_directive(directive);
-            assert!(file.ends_with(",sail=off,ppvpn_core=off"), "{file}");
-            assert!(
-                tracing_subscriber::EnvFilter::try_new(&file).is_ok(),
-                "{file}"
-            );
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::Context;
+
+        #[derive(Clone, Default)]
+        struct Targets(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> Layer<S> for Targets {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(event.metadata().target().to_owned());
+            }
         }
+
+        let app = Targets::default();
+        let all = Targets::default();
+        let filter =
+            file_filter("info,sail::codec=trace,ppvpn_core::status=debug,ppvpn_client=debug");
+        let subscriber = tracing_subscriber::registry()
+            .with(app.clone().with_filter(filter))
+            .with(all.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "sail", "root");
+            tracing::debug!(target: "sail::codec", "nested");
+            tracing::debug!(target: "ppvpn_core::status", "nested");
+            tracing::debug!(target: "ppvpn_client::status", "application");
+            tracing::debug!(target: "other", "below threshold");
+            tracing::info!(target: "sailboat", "unrelated");
+        });
+        assert_eq!(
+            app.0.lock().unwrap().as_slice(),
+            ["ppvpn_client::status", "sailboat"]
+        );
+        assert_eq!(all.0.lock().unwrap().len(), 6);
     }
 
     #[test]
