@@ -166,6 +166,7 @@ pub struct Credentials {
     pub shadowsocks: Option<ShadowsocksCredentials>,
     pub vless: Option<VlessCredentials>,
     pub anytls: Option<AnyTlsCredentials>,
+    pub sail: Option<SailCredentials>,
 }
 
 /// SIP022: `identity_keys` are the server's iPSKs (outermost first), absent
@@ -197,11 +198,30 @@ pub struct AnyTlsCredentials {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 #[non_exhaustive]
+pub struct SailCredentials {
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+#[non_exhaustive]
 pub struct Tls {
     pub server_name: String,
     pub alpn: Vec<String>,
     pub insecure: bool,
     pub reality: Option<Reality>,
+    pub utls: Option<Utls>,
+    pub record_fragment: bool,
+    pub certificate_public_key_sha256: Vec<String>,
+    pub certificate_sha256: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct Utls {
+    pub enabled: bool,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
