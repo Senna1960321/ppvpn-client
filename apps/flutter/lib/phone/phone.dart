@@ -683,7 +683,16 @@ Future<T?> pushPhonePage<T>(
     final t = Tokens.of(context);
     final content = FTheme(
       data: t.forui,
-      child: DefaultTextStyle(style: t.body, child: page),
+      // Pushed routes span the display. Keep controls clear of side
+      // cutouts, leaving top and bottom insets to the page itself.
+      child: ColoredBox(
+        color: t.bg,
+        child: SafeArea(
+          top: false,
+          bottom: false,
+          child: DefaultTextStyle(style: t.body, child: page),
+        ),
+      ),
     );
     if (session == null) return content;
     // A popped route can still paint while animating out.
