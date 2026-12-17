@@ -114,7 +114,7 @@ tools/perf/report.py compare rust.json --baseline go.json
 
   Every hour an apply-profile switches kernels.
 - **Samples.** Every 30 s: RSS, HWM, open descriptors, threads, the engine's TCP sockets, and CPU (recorded only).
-- **The verdict** (`soak.py summarize`): no leak means the idle samples do not climb. It compares the hourly medians of an early window of hours with a late one, and it checks that descriptors, threads and sockets return to the same values when idle. Failed and stalled connections are counted too.
+- **The verdict** (`soak.py summarize`): no leak means the idle samples do not climb. It compares the hourly medians of an early window of hours with a late one, and it checks that descriptors, threads and sockets return to the same values when idle. Failed and stalled connections are counted too. A failed sampler or load generator invalidates the run and writes `FAILED` to the status file.
 
 ```sh
 sudo -E tools/perf/soak.py run --engine go=./ppvpn-core-0.5.21 --fakenode "$FAKENODE" --loadgen "$LOADGEN" --out soak/go \

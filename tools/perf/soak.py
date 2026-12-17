@@ -21,7 +21,8 @@ an apply-profile that switches kernels (the rules change). Every --sample-second
 DIR/samples.csv: the time, the phase, VmRSS, VmHWM, open descriptors,
 threads, the engine's TCP sockets (established and all) and its CPU
 ticks. Each load's failed and stalled connections go into DIR/loads.csv.
-The run stops early, with a FAILED line, if the engine exits.
+The run records FAILED if the engine exits or a sampling or load worker
+raises. Failed connections reported by a working generator stay in loads.csv.
 
 `summarize` reads DIRs and prints, per run, what a leak would show: the
 median of the idle samples of each hour (RSS, descriptors, threads,
@@ -34,6 +35,8 @@ go into #214; nothing here runs in CI.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 import csv
 import json
 import os
@@ -112,18 +115,28 @@ def sampler(engine, phase, path, every, stop):
             f.flush()
 
 
+@contextmanager
+def sampling(engine, phase, path, every):
+    stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        watcher = pool.submit(sampler, engine, phase, path, every, stop)
+        try:
+            yield watcher
+        finally:
+            stop.set()
+        # A failure during the final sample must reach the status writer too.
+        watcher.result()
+
+
 def loads(args, credentials, ports, mode, seconds, *extra):
-    """mode on every node at once, for seconds; the results by node."""
-    results, threads = {}, []
-    for node, credential in credentials.items():
-        run = lambda node=node, credential=credential: results.__setitem__(node, measure.loadgen(
-            args, credential, ports, mode, "-duration", f"{seconds}s", *extra, failures_ok=True))
-        threads.append(threading.Thread(target=run))
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    return results
+    """Mode on every node at once. A worker error invalidates the whole phase."""
+    with ThreadPoolExecutor(max_workers=len(credentials)) as pool:
+        jobs = {
+            node: pool.submit(measure.loadgen, args, credential, ports, mode,
+                              "-duration", f"{seconds}s", *extra, failures_ok=True)
+            for node, credential in credentials.items()
+        }
+        return {node: job.result() for node, job in jobs.items()}
 
 
 def run(args):
@@ -140,9 +153,8 @@ def run(args):
     env = dict(os.environ, SSL_CERT_FILE=ports["certificate"])
     engine = measure.Engine(binary, work, name, ["--tun=false", "--local-proxy=true"], env=env,
                             wrap=lambda c: measure.pinned(args.engine_cpus, c))
-    phase, stop = Phase(), threading.Event()
-    watcher = threading.Thread(target=sampler, args=(engine, phase, os.path.join(args.out, "samples.csv"),
-                                                     args.sample_seconds, stop))
+    phase = Phase()
+    samples = os.path.join(args.out, "samples.csv")
     status = "OK"
     try:
         revision = 1
@@ -150,11 +162,11 @@ def run(args):
         engine.call("start")
         credentials = {node: engine.call("get-local-proxy-credential", {"node_id": node})
                        for node in measure.PROFILE_NODES}
-        watcher.start()
         started = time.monotonic()
         end = started + args.hours * 3600
         next_apply = started + args.apply_seconds
-        with open(os.path.join(args.out, "loads.csv"), "w", newline="") as f:
+        with sampling(engine, phase, samples, args.sample_seconds) as watcher, \
+                open(os.path.join(args.out, "loads.csv"), "w", newline="") as f:
             out = csv.writer(f)
             out.writerow(["seconds", "phase", "node", "connections", "failed", "stalled"])
             while time.monotonic() < end:
@@ -163,6 +175,8 @@ def run(args):
                         ("stream", "stream", STREAM_SECONDS, ("-conns", "8", "-rate-mbit", "10")),
                         ("churn", "churn", CHURN_SECONDS, ("-churn-rate", "50")),
                         ("pingpong", "pingpong", PINGPONG_SECONDS, ())):
+                    if watcher.done():
+                        watcher.result()
                     phase.set(name_)
                     for node, result in loads(args, credentials, ports, mode, seconds, *extra).items():
                         out.writerow([round(time.monotonic() - started), name_, node, result["connections"],
@@ -179,16 +193,14 @@ def run(args):
                 phase.set("idle")
                 rest = args.cycle_seconds - (time.monotonic() - cycle)
                 if rest > 0:
-                    time.sleep(min(rest, max(0, end - time.monotonic())))
+                    # Wake early if the sampler exits during the idle window.
+                    wait([watcher], timeout=min(rest, max(0, end - time.monotonic())))
                 if engine.process.poll() is not None:
                     raise RuntimeError(f"the engine exited ({engine.process.returncode})")
     except Exception as e:
         status = f"FAILED {e}"
         raise
     finally:
-        stop.set()
-        if watcher.is_alive():
-            watcher.join()
         with open(os.path.join(args.out, "status"), "w") as f:
             f.write(status + "\n")
         engine.stop()
