@@ -210,7 +210,7 @@ impl Inner {
     /// run is over).
     async fn open_local_proxy(&self, run: u64) -> bool {
         let _op = self.op.lock().await;
-        let (profile, mode, selected, pins) = {
+        let (profile, mode, selected, pins, ingress_order) = {
             let live = self.live();
             let Some(a) = live
                 .applied
@@ -224,6 +224,7 @@ impl Inner {
                 a.mode,
                 a.selected.clone(),
                 a.pins.clone(),
+                a.ingress_order.clone(),
             )
         };
         let moved = {
@@ -247,7 +248,10 @@ impl Inner {
         // The configuration with the listener back, differing from the
         // running one in it alone: an inbounds-only reload. A listener that
         // does not bind (`inbound_lost`) is still unavailable: retried.
-        let opened = match translate::translate(&profile, &self.options(mode, &selected, &pins)) {
+        let opened = match translate::translate(
+            &profile,
+            &self.options(mode, &selected, &pins, &ingress_order),
+        ) {
             Ok(translation) => match self.reload_inbounds(&translation).await {
                 Ok(()) => Ok(translation),
                 Err(e) => Err(self.runtime_error(&e)),
@@ -371,6 +375,7 @@ impl Inner {
                     a.mode,
                     a.selected.clone(),
                     a.pins.clone(),
+                    a.ingress_order.clone(),
                 )
             });
             (live.running, applied)
@@ -392,8 +397,11 @@ impl Inner {
             }
             proxies.system_proxy = enabled;
         }
-        if let (true, Some((profile, mode, selected, pins))) = (running, &applied) {
-            if let Err(error) = self.toggle_listener(profile, *mode, selected, pins).await {
+        if let (true, Some((profile, mode, selected, pins, ingress_order))) = (running, &applied) {
+            if let Err(error) = self
+                .toggle_listener(profile, *mode, selected, pins, ingress_order)
+                .await
+            {
                 if let Some(mut proxies) = self.proxies() {
                     proxies.system_proxy = !enabled;
                 }
@@ -440,11 +448,13 @@ impl Inner {
         mode: RoutingMode,
         selected: &str,
         pins: &BTreeMap<String, String>,
+        ingress_order: &BTreeMap<String, Vec<String>>,
     ) -> Result<(), Error> {
         // With the listener or without it, the configuration differs from
         // the running one in it alone: an inbounds-only reload adds it, or
         // removes it closing its own connections.
-        let translation = translate::translate(profile, &self.options(mode, selected, pins))?;
+        let translation =
+            translate::translate(profile, &self.options(mode, selected, pins, ingress_order))?;
         if let Err(e) = self.reload_inbounds(&translation).await {
             return Err(self.runtime_error(&e));
         }

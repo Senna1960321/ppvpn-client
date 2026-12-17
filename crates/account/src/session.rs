@@ -81,6 +81,7 @@ mod tests {
             code: None,
             expired_at: None,
             detail: None,
+            retry_after: None,
         }
     }
 

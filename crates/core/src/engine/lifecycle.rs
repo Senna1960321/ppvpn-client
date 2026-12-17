@@ -1,7 +1,7 @@
 //! apply, start and stop (docs/host-integration.md, 4.1 and 4.2), and the
 //! watcher that follows the runtime between calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -180,9 +180,11 @@ impl Inner {
             }
         }
 
-        // The dedupe key against the live values, select and pin included,
-        // and the hosts rule sets may come from (a new list may let a set be
-        // fetched).
+        let ingress_order = effective_ingress_order(&profile, &request.ingress_order);
+
+        // The dedupe key against the live values, select, pin and ingress
+        // order included, and the hosts rule sets may come from (a new list
+        // may let a set be fetched).
         let same_hosts = self.rule_set_hosts() == request.allowed_rule_set_hosts;
         let unchanged = same_hosts
             && self.live().applied.as_ref().is_some_and(|a| {
@@ -190,6 +192,7 @@ impl Inner {
                     && a.mode == request.routing_mode
                     && a.selected == selected
                     && a.pins == pins
+                    && a.ingress_order == ingress_order
             });
         if unchanged {
             // Nothing done, nothing sent; the result still tells the host
@@ -236,7 +239,7 @@ impl Inner {
         timer.mark("host_ipv6");
         let files = rule_sets.files();
         let build = || {
-            let mut options = self.options(request.routing_mode, &selected, &pins);
+            let mut options = self.options(request.routing_mode, &selected, &pins, &ingress_order);
             options.rule_sets = files.clone();
             translate::translate(&profile, &options)
         };
@@ -281,6 +284,7 @@ impl Inner {
                 mode: request.routing_mode,
                 selected: selected.clone(),
                 pins,
+                ingress_order,
                 translation,
             });
             self.settle(&mut live);
@@ -343,7 +347,7 @@ impl Inner {
     /// `start`'s work under the operation lock, not running, its phases
     /// marked on `timer`.
     async fn start_phases(self: &Arc<Self>, timer: &mut PhaseTimer) -> Result<(), Error> {
-        let (profile, mode, selected, pins) = {
+        let (profile, mode, selected, pins, ingress_order) = {
             let live = self.live();
             let Some(a) = &live.applied else {
                 return Err(not_applied());
@@ -353,6 +357,7 @@ impl Inner {
                 a.mode,
                 a.selected.clone(),
                 a.pins.clone(),
+                a.ingress_order.clone(),
             )
         };
         // The listeners' ports may have been taken while stopped.
@@ -364,8 +369,10 @@ impl Inner {
         if !self.prepare_linux_tun_ipv6() {
             // `prepare_linux_tun_ipv6` updated `tun.host` to IPv4-only.
         }
-        let mut translation =
-            translate::translate(&profile, &self.options(mode, &selected, &pins))?;
+        let mut translation = translate::translate(
+            &profile,
+            &self.options(mode, &selected, &pins, &ingress_order),
+        )?;
         timer.mark("build");
         self.live().needs_stop = true;
         let mut started = self.runtime.start(&translation.json).await;
@@ -375,8 +382,10 @@ impl Inner {
             if e.code != "panicked" && self.leave_out_local_proxy() {
                 tracing::warn!(error = %e, "start failed with the local proxy listener, starting without it");
                 let _ = self.prepare_linux_tun_ipv6();
-                translation =
-                    translate::translate(&profile, &self.options(mode, &selected, &pins))?;
+                translation = translate::translate(
+                    &profile,
+                    &self.options(mode, &selected, &pins, &ingress_order),
+                )?;
                 started = self.runtime.start(&translation.json).await;
             }
         }
@@ -785,4 +794,43 @@ pub(super) fn spawn_watcher(inner: &Arc<Inner>) -> Option<JoinHandle<()>> {
             }
         }
     }))
+}
+
+/// Normalizes a requested per-node `ingress_order` against `profile` into a
+/// deterministic map containing only nodes whose effective ingress order
+/// differs from the profile's natural order. Empty lists, unknown nodes, and
+/// unknown keys collapse to the natural order so they never trigger spurious
+/// reloads or break dedupe equivalence (`{node: []}` == `{}`).
+fn effective_ingress_order(
+    profile: &Profile,
+    requested: &HashMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for node in &profile.nodes {
+        let Some(order) = requested.get(&node.id).filter(|keys| !keys.is_empty()) else {
+            continue;
+        };
+        let mut seen = HashSet::with_capacity(node.ingresses.len());
+        let mut resolved = Vec::with_capacity(node.ingresses.len());
+        for key in order {
+            if let Some(ingress) = node.ingresses.iter().find(|i| i.endpoint_key == *key) {
+                if seen.insert(ingress.endpoint_key.as_str()) {
+                    resolved.push(ingress.endpoint_key.clone());
+                }
+            }
+        }
+        for ingress in &node.ingresses {
+            if seen.insert(ingress.endpoint_key.as_str()) {
+                resolved.push(ingress.endpoint_key.clone());
+            }
+        }
+        let natural_differs = resolved
+            .iter()
+            .zip(&node.ingresses)
+            .any(|(key, ingress)| key != &ingress.endpoint_key);
+        if natural_differs {
+            out.insert(node.id.clone(), resolved);
+        }
+    }
+    out
 }

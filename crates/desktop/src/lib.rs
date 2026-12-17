@@ -39,6 +39,8 @@ mod monitor;
 mod notifications;
 mod push_shown;
 mod reachability;
+#[allow(dead_code)]
+mod route_dispatch_cache;
 mod routing;
 mod saved_profile;
 mod service;

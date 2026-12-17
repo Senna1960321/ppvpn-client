@@ -274,7 +274,7 @@ impl Inner {
     /// the same profile (Go: `rebuildForRuleSets`).
     async fn rebuild_rule_sets(self: Arc<Self>) {
         let _op = self.op.lock().await;
-        let (profile, mode, selected, pins, running) = {
+        let (profile, mode, selected, pins, ingress_order, running) = {
             let live = self.live();
             if live.shut_down {
                 return;
@@ -287,6 +287,7 @@ impl Inner {
                 a.mode,
                 a.selected.clone(),
                 a.pins.clone(),
+                a.ingress_order.clone(),
                 live.running.then(|| a.translation.clone()),
             )
         };
@@ -307,7 +308,7 @@ impl Inner {
             return;
         }
         let build = || {
-            let mut options = self.options(mode, &selected, &pins);
+            let mut options = self.options(mode, &selected, &pins, &ingress_order);
             options.rule_sets = files.clone();
             translate::translate(&profile, &options)
         };

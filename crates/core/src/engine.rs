@@ -661,11 +661,16 @@ impl Inner {
         mode: RoutingMode,
         selected: &str,
         pins: &BTreeMap<String, String>,
+        ingress_order: &BTreeMap<String, Vec<String>>,
     ) -> translate::Options {
         translate::Options {
             mode,
             selected_node_id: Some(selected.to_owned()),
             pins: pins.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            ingress_order: ingress_order
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             local_proxy: self.local_proxy_options(),
             local_proxy_left_out: self.local_proxy_left_out(),
             system_proxy_port: self.system_proxy_options(),

@@ -406,7 +406,7 @@ impl Inner {
         // Like a lifecycle call: an apply that ran in between built for the
         // state now, and then nothing changes here.
         let _op = self.op.lock().await;
-        let (profile, mode, selected, pins, handed_off) = {
+        let (profile, mode, selected, pins, ingress_order, handed_off) = {
             let live = self.live();
             if live.offline {
                 tracing::debug!(
@@ -426,6 +426,7 @@ impl Inner {
                 a.mode,
                 a.selected.clone(),
                 a.pins.clone(),
+                a.ingress_order.clone(),
                 a.translation.direct_ipv6_hand_off,
             )
         };
@@ -442,7 +443,12 @@ impl Inner {
             return;
         }
         *self.tun.host.lock().expect("host ipv6") = state;
-        let build = || translate::translate(&profile, &self.options(mode, &selected, &pins));
+        let build = || {
+            translate::translate(
+                &profile,
+                &self.options(mode, &selected, &pins, &ingress_order),
+            )
+        };
         let translation = match build() {
             Ok(translation) => translation,
             Err(e) => {

@@ -1266,3 +1266,76 @@ fn sail_outbound_translates_token_and_tls_fields() {
         })
     );
 }
+
+#[test]
+fn ingress_order_reorders_fallback_group_appends_unlisted_and_keeps_manual_pin_priority() {
+    let profile = contract();
+    let tag_node1 = node_tag(NODE_1);
+    let tag_auto = format!("{tag_node1}{AUTO_SUFFIX}");
+    let tag_9001 = ingress_tag(NODE_1, "9001");
+    let tag_9002 = ingress_tag(NODE_1, "9002");
+
+    // Empty ingress_order preserves the profile's natural order.
+    let baseline = translate(&profile, &Options::default()).unwrap();
+    check(&baseline.json).unwrap();
+    let base_cfg = value(&baseline);
+    assert_eq!(
+        outbound(&base_cfg, &tag_auto)["outbounds"],
+        json!([tag_9001, tag_9002])
+    );
+    assert_eq!(outbound(&base_cfg, &tag_node1)["default"], json!(tag_auto));
+    assert_eq!(
+        baseline.members.get(&tag_node1),
+        Some(&vec![tag_9001.clone(), tag_9002.clone()])
+    );
+
+    // Custom ingress_order puts listed known ingresses first, deduplicates,
+    // ignores unknown keys, and appends unlisted ingresses in profile order.
+    let reordered = translate(
+        &profile,
+        &Options {
+            ingress_order: HashMap::from([(
+                NODE_1.to_owned(),
+                vec!["unknown-ep".into(), "9002".into(), "9002".into()],
+            )]),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    check(&reordered.json).unwrap();
+    let reordered_cfg = value(&reordered);
+    assert_eq!(
+        outbound(&reordered_cfg, &tag_auto)["outbounds"],
+        json!([tag_9002, tag_9001])
+    );
+    assert_eq!(
+        outbound(&reordered_cfg, &tag_node1)["default"],
+        json!(tag_auto)
+    );
+    assert_eq!(
+        reordered.members.get(&tag_node1),
+        Some(&vec![tag_9002.clone(), tag_9001.clone()])
+    );
+
+    // Manual pins keep highest priority even when ingress_order puts another
+    // ingress first.
+    let pinned = translate(
+        &profile,
+        &Options {
+            pins: HashMap::from([(NODE_1.to_owned(), "9001".to_owned())]),
+            ingress_order: HashMap::from([(NODE_1.to_owned(), vec!["9002".into(), "9001".into()])]),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    check(&pinned.json).unwrap();
+    let pinned_cfg = value(&pinned);
+    assert_eq!(
+        outbound(&pinned_cfg, &tag_auto)["outbounds"],
+        json!([tag_9002, tag_9001])
+    );
+    assert_eq!(
+        outbound(&pinned_cfg, &tag_node1)["default"],
+        json!(tag_9001)
+    );
+}

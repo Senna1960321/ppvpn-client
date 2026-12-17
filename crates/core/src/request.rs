@@ -2,7 +2,7 @@
 //! `validate_request` is everything `apply` checks before it touches the
 //! running instance; it needs no instance and no network.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,11 @@ pub struct ApplyRequest {
     /// Default none.
     #[serde(default)]
     pub pins: Vec<Pin>,
+    /// Optional per-node ingress failover order (`node_id -> endpoint_key[]`).
+    /// Unlisted ingresses keep their profile order behind listed ones; manual
+    /// `pins` still take precedence. Default empty (profile order unchanged).
+    #[serde(default)]
+    pub ingress_order: HashMap<String, Vec<String>>,
     /// The hosts rule sets may be downloaded from (the API the profile came
     /// from). Default none: nothing is downloaded, only verified cached
     /// copies are used (`RULE_SET_HOST_NOT_PINNED`); when given, every rule
@@ -95,6 +100,10 @@ impl ApplyRequest {
     }
     pub fn with_pins(mut self, pins: Vec<Pin>) -> Self {
         self.pins = pins;
+        self
+    }
+    pub fn with_ingress_order(mut self, ingress_order: HashMap<String, Vec<String>>) -> Self {
+        self.ingress_order = ingress_order;
         self
     }
     pub fn with_allowed_rule_set_hosts(mut self, hosts: Vec<String>) -> Self {
@@ -234,6 +243,7 @@ mod tests {
         assert_eq!(request.routing_mode, RoutingMode::Rules);
         assert_eq!(request.selected_node_id, None);
         assert!(request.pins.is_empty());
+        assert!(request.ingress_order.is_empty());
         assert!(request.allowed_rule_set_hosts.is_empty());
         assert_eq!(request.profile, br#"{"schema_version":1}"#.to_vec());
         // And it round-trips.

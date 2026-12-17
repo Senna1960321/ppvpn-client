@@ -33,6 +33,7 @@ pub const PATH_DEVICES_REGISTER: &str = "/api/v1/devices/register";
 pub const PATH_DEVICES_UNREGISTER: &str = "/api/v1/devices/unregister";
 pub const PATH_APPLE_CONFIG: &str = "/api/v1/devices/apple/config";
 pub const PATH_APPLE_INSTALLATIONS: &str = "/api/v1/devices/apple/installations";
+pub const PATH_TEAMS_BASE: &str = "/api/v1/teams";
 
 /// Longest backend problem code copied into an error detail.
 const MAX_PROBLEM_CODE_LEN: usize = 64;
@@ -82,6 +83,8 @@ pub enum ApiError {
         /// line, at most [`MAX_PROBLEM_DETAIL_LEN`] characters). Never
         /// branch on it: the code says what happened.
         detail: Option<String>,
+        /// Parsed integer-seconds `Retry-After` header (e.g. on `429`).
+        retry_after: Option<Duration>,
     },
     /// A success status with a body we could not decode.
     Decode(&'static str),
@@ -129,6 +132,14 @@ impl ApiError {
 
     pub fn is_rate_limited(&self) -> bool {
         matches!(self, Self::Status { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS)
+    }
+
+    /// Server-requested backoff from the `Retry-After` header, when present.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Status { retry_after, .. } => *retry_after,
+            _ => None,
+        }
     }
 
     pub fn status(&self) -> Option<StatusCode> {
@@ -751,6 +762,60 @@ impl Api {
         let bytes = response.bytes().await.map_err(ApiError::Transport)?;
         Ok(resolve_profile_rule_set_urls(&bytes, &self.base))
     }
+
+    /// `GET /api/v1/teams/{team_id}/route-dispatch`: fetches per-instance
+    /// primary/backup ingress order and failover policy.
+    pub async fn route_dispatch(
+        &self,
+        token: &str,
+        team_id: &str,
+        instance_id: Option<&str>,
+        network_type: Option<crate::route_dispatch::NetworkType>,
+    ) -> Result<crate::route_dispatch::RouteDispatchResponse, ApiError> {
+        if !crate::route_dispatch::valid_team_id(team_id) {
+            return Err(ApiError::Config("invalid team id"));
+        }
+        let path = format!("{PATH_TEAMS_BASE}/{team_id}/route-dispatch");
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(instance_id) = instance_id.filter(|id| !id.is_empty()) {
+            query.push(("instance_id", instance_id.to_string()));
+        }
+        if let Some(network_type) = network_type {
+            query.push(("network_type", network_type.as_str().to_string()));
+        }
+        if query.is_empty() {
+            self.get_bearer(&path, token).await
+        } else {
+            self.get_query(&path, token, &query).await
+        }
+    }
+
+    /// `POST /api/v1/teams/{team_id}/route-reports`: submits up to 16
+    /// anonymized ingress telemetry samples (`202 Accepted`).
+    pub async fn route_reports(
+        &self,
+        token: &str,
+        team_id: &str,
+        samples: &[crate::route_dispatch::RouteReportSample],
+    ) -> Result<crate::route_dispatch::RouteReportsResponse, ApiError> {
+        if !crate::route_dispatch::valid_team_id(team_id) {
+            return Err(ApiError::Config("invalid team id"));
+        }
+        if samples.is_empty() {
+            return Ok(crate::route_dispatch::RouteReportsResponse {
+                accepted: 0,
+                dropped: 0,
+            });
+        }
+        let path = format!("{PATH_TEAMS_BASE}/{team_id}/route-reports");
+        let body = crate::route_dispatch::RouteReportsRequest::from_samples_truncated(samples);
+        let request = self
+            .http
+            .post(self.endpoint(&path)?)
+            .bearer_auth(token)
+            .json(&body);
+        decode("POST", self.send(request).await).await
+    }
 }
 
 fn has_encoded_traversal_char(s: &str) -> bool {
@@ -908,6 +973,7 @@ async fn check_status(
     // Path only: queries (paging cursors) are left out, and credentials
     // travel in headers or bodies, never in the URL.
     let request = format!("{method} {}", response.url().path());
+    let retry_after = parse_retry_after(response.headers());
     let problem = response.json::<ApiProblem>().await.ok();
     let (code, message, expired_at, detail) = match problem {
         Some(problem) => (
@@ -935,7 +1001,15 @@ async fn check_status(
         code,
         expired_at,
         detail: detail.as_deref().and_then(display_detail),
+        retry_after,
     })
+}
+
+/// Parses an integer-seconds `Retry-After` response header.
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let secs: u64 = raw.trim().parse().ok()?;
+    Some(Duration::from_secs(secs))
 }
 
 /// `detail` as one printable line of at most [`MAX_PROBLEM_DETAIL_LEN`]
@@ -1260,6 +1334,7 @@ mod tests {
         let status = |status: u16, problem: Option<&str>| ApiError::Status {
             expired_at: None,
             detail: None,
+            retry_after: None,
             request: "GET /api/v1/users/me".to_string(),
             status: StatusCode::from_u16(status).unwrap(),
             code: problem.map(str::to_string),
@@ -1445,6 +1520,216 @@ mod tests {
             client
                 .unbind_apple_installation("tok", "../bad", "not-uuid", "secret")
                 .await,
+            Err(ApiError::Config(_))
+        ));
+    }
+
+    async fn serve_once(
+        status_line: &'static str,
+        extra_headers: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut content_length = 0usize;
+            let mut header_end = None;
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buf.len() >= end + content_length {
+                        break;
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn route_dispatch_fetches_plan_and_sends_optional_query_params() {
+        let body = r#"{
+            "schema_version": 1,
+            "generated_at": "2026-12-17T12:00:00Z",
+            "carrier": "cu",
+            "period": "day",
+            "ttl_seconds": 300,
+            "policy": {
+                "min_dwell_seconds": 60,
+                "recovery_hysteresis_seconds": 120,
+                "handshake_timeout_ms": 2000,
+                "stall_window_seconds": 10,
+                "stall_min_bps": 32768
+            },
+            "instances": [{
+                "instance_id": "inst-1",
+                "node_id": "node-1",
+                "entry_key": "sg-1",
+                "ttl_seconds": 180,
+                "primary": {
+                    "endpoint_key": "ep-1",
+                    "tier_rank": 1,
+                    "entry_latency_threshold_ms": 100,
+                    "health_state": "healthy"
+                },
+                "backups": [{
+                    "endpoint_key": "ep-2",
+                    "tier_rank": 2,
+                    "entry_latency_threshold_ms": 150,
+                    "health_state": "degraded"
+                }]
+            }]
+        }"#;
+        let (base, server) = serve_once("200 OK", "", body).await;
+        let client = api(&base, true);
+        let resp = client
+            .route_dispatch(
+                "tok-1",
+                "team-42",
+                Some("inst-1"),
+                Some(crate::route_dispatch::NetworkType::Wifi),
+            )
+            .await
+            .unwrap();
+        let req = server.await.unwrap();
+        assert!(req.starts_with(
+            "GET /api/v1/teams/team-42/route-dispatch?instance_id=inst-1&network_type=wifi HTTP/1.1"
+        ));
+        assert!(
+            req.contains("authorization: Bearer tok-1")
+                || req.contains("Authorization: Bearer tok-1")
+        );
+        assert_eq!(resp.schema_version, 1);
+        assert_eq!(resp.instances[0].primary.endpoint_key, "ep-1");
+        assert_eq!(
+            resp.instances[0].backups[0].health_state,
+            crate::route_dispatch::RouteHealthState::Degraded
+        );
+    }
+
+    #[tokio::test]
+    async fn route_reports_accepts_202_truncates_to_16_and_handles_empty() {
+        let client = api("http://127.0.0.1:1", true);
+        let empty = client.route_reports("tok", "team-1", &[]).await.unwrap();
+        assert_eq!(empty.accepted, 0);
+        assert_eq!(empty.dropped, 0);
+
+        let (base, server) = serve_once("202 Accepted", "", r#"{"accepted":16,"dropped":0}"#).await;
+        let client = api(&base, true);
+        let samples: Vec<crate::route_dispatch::RouteReportSample> = (0..20)
+            .map(|i| crate::route_dispatch::RouteReportSample {
+                endpoint_key: format!("ep-{i}"),
+                sampled_at: "2026-12-17T12:00:00Z".into(),
+                window_seconds: 60,
+                network_type: crate::route_dispatch::NetworkType::Cellular,
+                attempts: 5,
+                successes: 5,
+                handshake_timeouts: 0,
+                rtt_p50_ms: 50,
+                rtt_p90_ms: 90,
+                loss_ppm: 0,
+                download_bps_p50: 5_000_000,
+                stall_events: 0,
+            })
+            .collect();
+        let resp = client
+            .route_reports("tok-2", "team-42", &samples)
+            .await
+            .unwrap();
+        let req = server.await.unwrap();
+        assert!(req.starts_with("POST /api/v1/teams/team-42/route-reports HTTP/1.1"));
+        let (_, json_body) = req.split_once("\r\n\r\n").unwrap();
+        let sent: crate::route_dispatch::RouteReportsRequest =
+            serde_json::from_str(json_body).unwrap();
+        assert_eq!(
+            sent.samples.len(),
+            crate::route_dispatch::MAX_ROUTE_REPORT_SAMPLES
+        );
+        assert_eq!(resp.accepted, 16);
+        assert_eq!(resp.dropped, 0);
+    }
+
+    #[tokio::test]
+    async fn route_dispatch_maps_429_retry_after_and_subscription_errors() {
+        let (base, server) = serve_once(
+            "429 Too Many Requests",
+            "Retry-After: 45\r\n",
+            r#"{"code":"RATE_LIMITED","detail":"slow down"}"#,
+        )
+        .await;
+        let err = api(&base, true)
+            .route_dispatch("tok", "team-1", None, None)
+            .await
+            .unwrap_err();
+        let _ = server.await.unwrap();
+        assert!(err.is_rate_limited());
+        assert!(err.is_transient());
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(45)));
+
+        for (status_line, body, expected) in [
+            (
+                "404 Not Found",
+                r#"{"code":"SUBSCRIPTION_REQUIRED"}"#,
+                SubscriptionProblem::NoSubscription,
+            ),
+            (
+                "400 Bad Request",
+                r#"{"code":"SUBSCRIPTION_EXPIRED","expired_at":"2026-12-01T00:00:00Z"}"#,
+                SubscriptionProblem::Expired,
+            ),
+            (
+                "404 Not Found",
+                r#"{"code":"PROXY_NODES_NOT_READY"}"#,
+                SubscriptionProblem::NodesNotReady,
+            ),
+        ] {
+            let (base, server) = serve_once(status_line, "", body).await;
+            let err = api(&base, true)
+                .route_dispatch("tok", "team-1", None, None)
+                .await
+                .unwrap_err();
+            let _ = server.await.unwrap();
+            assert_eq!(err.subscription_problem(), Some(expected), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn route_dispatch_and_reports_reject_malformed_team_id_before_network() {
+        let client = api("https://api.example.com", false);
+        assert!(matches!(
+            client.route_dispatch("tok", "../other", None, None).await,
+            Err(ApiError::Config(_))
+        ));
+        assert!(matches!(
+            client.route_reports("tok", "team/1", &[]).await,
             Err(ApiError::Config(_))
         ));
     }

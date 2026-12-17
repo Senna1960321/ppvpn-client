@@ -197,12 +197,37 @@ async fn apply_dedupes_on_the_live_values() {
     assert!(!engine.apply(second).await.unwrap().applied);
     assert_eq!(engine.status().selected_node_id.as_deref(), Some(NODE_2));
 
-    let pinned = global.with_pins(vec![Pin::new(NODE_1, "9002")]);
+    let pinned = global.clone().with_pins(vec![Pin::new(NODE_1, "9002")]);
     assert!(engine.apply(pinned.clone()).await.unwrap().applied);
     assert!(!engine.apply(pinned).await.unwrap().applied);
     let status = engine.status();
     assert_eq!(status.selected_node_id.as_deref(), Some(NODE_1));
     assert_eq!(status.nodes[0].pinned_endpoint_key.as_deref(), Some("9002"));
+
+    // Empty or natural-order ingress_order dedupes with the default order.
+    let natural_order = global
+        .clone()
+        .with_pins(vec![Pin::new(NODE_1, "9002")])
+        .with_ingress_order(std::collections::HashMap::from([(
+            NODE_1.to_owned(),
+            vec![],
+        )]));
+    assert!(!engine.apply(natural_order).await.unwrap().applied);
+
+    // A non-default ingress_order is part of the apply dedupe key.
+    let reordered = global
+        .clone()
+        .with_pins(vec![Pin::new(NODE_1, "9002")])
+        .with_ingress_order(std::collections::HashMap::from([(
+            NODE_1.to_owned(),
+            vec!["9002".into(), "9001".into()],
+        )]));
+    assert!(engine.apply(reordered.clone()).await.unwrap().applied);
+    assert!(!engine.apply(reordered).await.unwrap().applied);
+
+    // Reverting to default (empty) ingress_order triggers apply again.
+    let reverted = global.with_pins(vec![Pin::new(NODE_1, "9002")]);
+    assert!(engine.apply(reverted).await.unwrap().applied);
 
     let r2 = ApplyRequest::new(profile(R2))
         .with_routing_mode(RoutingMode::Global)

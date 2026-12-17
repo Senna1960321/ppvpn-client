@@ -25,6 +25,8 @@ pub(crate) struct Applied {
     pub selected: String,
     /// node id → endpoint_key, each an ingress of `profile`.
     pub pins: BTreeMap<String, String>,
+    /// node id → effective ingress order when it differs from `profile` order.
+    pub ingress_order: BTreeMap<String, Vec<String>>,
     /// The tag maps of the last translation (they do not depend on the
     /// selection or the pins).
     pub translation: Translation,

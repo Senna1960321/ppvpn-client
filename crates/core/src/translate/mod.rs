@@ -157,6 +157,10 @@ pub(crate) struct Options {
     pub selected_node_id: Option<String>,
     /// node id → pinned endpoint_key (validated by the request).
     pub pins: HashMap<String, String>,
+    /// node id → preferred ingress `endpoint_key` order for multi-ingress
+    /// fallback groups. Unlisted ingresses stay in profile order behind listed
+    /// ones; manual `pins` take precedence over this order.
+    pub ingress_order: HashMap<String, Vec<String>>,
     pub local_proxy: Option<LocalProxy>,
     /// The local proxy's listener is left out of this run (it could not be
     /// opened): its routing rules stay, its inbound goes. Opening it again
@@ -260,8 +264,9 @@ pub(crate) fn translate(profile: &Profile, options: &Options) -> Result<Translat
     let mut node_outbounds = Vec::new();
     for node in &profile.nodes {
         let pin = options.pins.get(&node.id).map(String::as_str);
+        let order = options.ingress_order.get(&node.id).map(Vec::as_slice);
         node_outbounds.extend(
-            b.node(node, pin, &options.health_check)
+            b.node(node, pin, order, &options.health_check)
                 .map_err(|e| failed(format!("node {:?}: {e}", node.id)))?,
         );
     }
@@ -500,6 +505,7 @@ impl Builder {
         &mut self,
         node: &Node,
         pin: Option<&str>,
+        ingress_order: Option<&[String]>,
         check: &HealthCheck,
     ) -> Result<Vec<Value>, String> {
         let tag = node_tag(&node.id);
@@ -511,11 +517,12 @@ impl Builder {
                 .insert(tag.clone(), ingress.endpoint_key.clone());
             return Ok(vec![outbound(ingress, &tag)?]);
         }
+        let ordered = ordered_ingresses(&node.ingresses, ingress_order);
         let auto = format!("{tag}{AUTO_SUFFIX}");
-        let mut members = Vec::with_capacity(node.ingresses.len());
-        let mut outbounds = Vec::with_capacity(node.ingresses.len() + 2);
+        let mut members = Vec::with_capacity(ordered.len());
+        let mut outbounds = Vec::with_capacity(ordered.len() + 2);
         let mut default = auto.clone();
-        for (i, ingress) in node.ingresses.iter().enumerate() {
+        for (i, ingress) in ordered.into_iter().enumerate() {
             let member = ingress_tag(&node.id, &ingress.endpoint_key);
             if t.outbound_nodes.contains_key(&member) {
                 return Err(format!("ingress {i}: outbound tag collision"));
@@ -967,6 +974,29 @@ fn hex_prefix(value: &str, bytes: usize) -> String {
     let mut out = String::with_capacity(bytes * 2);
     for b in &sum[..bytes] {
         let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Orders `ingresses` by placing known `endpoint_key` values listed in `order`
+/// first (deduplicated), followed by any remaining ingresses in profile order.
+fn ordered_ingresses<'a>(ingresses: &'a [Ingress], order: Option<&[String]>) -> Vec<&'a Ingress> {
+    let Some(order) = order.filter(|keys| !keys.is_empty()) else {
+        return ingresses.iter().collect();
+    };
+    let mut seen = HashSet::with_capacity(ingresses.len());
+    let mut out = Vec::with_capacity(ingresses.len());
+    for key in order {
+        if let Some(ingress) = ingresses.iter().find(|i| i.endpoint_key == *key) {
+            if seen.insert(ingress.endpoint_key.as_str()) {
+                out.push(ingress);
+            }
+        }
+    }
+    for ingress in ingresses {
+        if seen.insert(ingress.endpoint_key.as_str()) {
+            out.push(ingress);
+        }
     }
     out
 }

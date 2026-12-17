@@ -390,7 +390,7 @@ async fn a_restart_checks_the_listener_ports_again() {
     running(&engine).await;
     let before = engine.status().local_proxy.unwrap().port;
     let _squatter = std::net::TcpListener::bind(("127.0.0.1", before)).unwrap();
-    let (profile, mode, selected, pins, running) = {
+    let (profile, mode, selected, pins, ingress_order, running) = {
         let live = engine.inner.live();
         let a = live.applied.as_ref().unwrap();
         (
@@ -398,6 +398,7 @@ async fn a_restart_checks_the_listener_ports_again() {
             a.mode,
             a.selected.clone(),
             a.pins.clone(),
+            a.ingress_order.clone(),
             a.translation.clone(),
         )
     };
@@ -407,8 +408,10 @@ async fn a_restart_checks_the_listener_ports_again() {
         RuntimeError::new("needs_restart", "only a start sets that up"),
     );
     let build = || -> Result<Translation, Error> {
-        let mut t =
-            crate::translate::translate(&profile, &engine.inner.options(mode, &selected, &pins))?;
+        let mut t = crate::translate::translate(
+            &profile,
+            &engine.inner.options(mode, &selected, &pins, &ingress_order),
+        )?;
         let mut config: Value = serde_json::from_str(&t.json).unwrap();
         config["route"]["final"] = "direct".into();
         t.json = config.to_string();
