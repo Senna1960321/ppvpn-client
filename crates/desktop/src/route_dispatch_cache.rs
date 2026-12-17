@@ -214,7 +214,12 @@ mod tests {
             exit_country_code: None,
             udp: true,
             #[cfg(feature = "controlled-auto")]
-            auto_selection: Default::default(),
+            auto_selection: ppvpn_account::profile::auto_selection::NodeFacts {
+                instance_id: None,
+                exit_mode: None,
+                primary_exit_ip: None,
+                unavailable_reason: None,
+            },
             replicas: keys
                 .iter()
                 .enumerate()
@@ -224,7 +229,11 @@ mod tests {
                     protocol: "shadowsocks".to_string(),
                     label: None,
                     #[cfg(feature = "controlled-auto")]
-                    auto_selection: Default::default(),
+                    auto_selection: ppvpn_account::profile::auto_selection::IngressFacts {
+                        metadata: None,
+                        exit_ip: None,
+                        unavailable_reason: None,
+                    },
                 })
                 .collect(),
         }
