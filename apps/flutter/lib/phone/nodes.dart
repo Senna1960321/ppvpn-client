@@ -600,6 +600,13 @@ Future<void> openNodeLines(
   rust.UiNode node,
 ) async {
   final s = S.current;
+  final session = app.teamSession.value;
+  final team = app.snapshot.value.teamId;
+  bool stillCurrent() =>
+      context.mounted &&
+      session == app.teamSession.value &&
+      team == app.snapshot.value.teamId;
+
   final labels = [s('autoLine'), ...lineNames(node)];
   final pinned = app.pinnedLine(node.id);
   final selected = pinned == null
@@ -619,7 +626,7 @@ Future<void> openNodeLines(
           'cancel': s('cancel'),
         });
   } on MissingPluginException {
-    if (!context.mounted) return;
+    if (!stillCurrent()) return;
     // Widget tests and older runners still use a popup, never a pushed page.
     final t = Tokens.of(context);
     choice = await showGeneralDialog<int>(
@@ -674,9 +681,19 @@ Future<void> openNodeLines(
       ),
     );
   } on PlatformException catch (error) {
-    app.actionError.value = error.message ?? error.code;
+    if (stillCurrent()) app.actionError.value = error.message ?? error.code;
     return;
   }
-  if (choice == null || choice < 0 || choice >= labels.length) return;
-  await app.pinLine(node.id, choice == 0 ? null : node.lines[choice - 1].key);
+  if (!stillCurrent() ||
+      choice == null ||
+      choice < 0 ||
+      choice >= labels.length)
+    return;
+  // The chooser returns an index into the original options. A refreshed
+  // profile can reorder those keys or remove the node or line entirely.
+  final current = app.nodeById(node.id);
+  if (current == null) return;
+  final key = choice == 0 ? null : node.lines[choice - 1].key;
+  if (key != null && !current.lines.any((line) => line.key == key)) return;
+  await app.pinLine(node.id, key);
 }
