@@ -60,12 +60,15 @@ pub(crate) fn records(pins: &Pins) -> Vec<IngressPin> {
 
 /// The persisted pins; none when unset or unreadable.
 pub(crate) fn load(data_dir: &str) -> Pins {
-    std::fs::read(Path::new(data_dir).join(CLIENT_SETTINGS_FILE))
+    let settings = std::fs::read(Path::new(data_dir).join(CLIENT_SETTINGS_FILE))
         .ok()
-        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-        .and_then(|settings| settings.get(SETTINGS_KEY).cloned())
-        .and_then(|pins| serde_json::from_value::<Pins>(pins).ok())
-        .unwrap_or_default()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+    let Some(Value::Object(pins)) = settings.as_ref().and_then(|s| s.get(SETTINGS_KEY)) else {
+        return Pins::new();
+    };
+    pins.iter()
+        .filter_map(|(node, key)| Some((node.clone(), key.as_str()?.to_owned())))
+        .collect()
 }
 
 pub(crate) fn save(data_dir: &str, pins: &Pins) -> Result<(), String> {

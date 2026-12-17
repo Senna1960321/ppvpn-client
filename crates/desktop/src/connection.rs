@@ -7,8 +7,6 @@
 
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-
 use crate::compat::CompatState;
 use crate::cores::is_enhanced_error;
 use crate::errors::{ClientError, ClientErrorInfo, ErrorCode};
@@ -18,14 +16,6 @@ use crate::{
 
 use crate::storage::CLIENT_SETTINGS_FILE;
 
-#[derive(Serialize, Deserialize, Default)]
-struct Settings {
-    #[serde(default)]
-    connection_mode: Option<String>,
-    #[serde(default)]
-    routing_mode: Option<String>,
-}
-
 fn mode_name(mode: ConnectionMode) -> &'static str {
     match mode {
         ConnectionMode::Enhanced => "enhanced",
@@ -33,10 +23,11 @@ fn mode_name(mode: ConnectionMode) -> &'static str {
     }
 }
 
-fn read_settings(path: &Path) -> Option<Settings> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<Settings>(&raw).ok())
+/// Read each choice independently. A mistyped sibling must not reset it.
+fn read_setting(data_dir: &str, key: &str) -> Option<String> {
+    let raw = std::fs::read(Path::new(data_dir).join(CLIENT_SETTINGS_FILE)).ok()?;
+    let settings: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    settings.get(key)?.as_str().map(str::to_owned)
 }
 
 fn parse_mode(name: Option<&str>) -> ConnectionMode {
@@ -48,8 +39,7 @@ fn parse_mode(name: Option<&str>) -> ConnectionMode {
 
 /// The persisted mode; Enhanced when unset or unreadable.
 pub(crate) fn load_mode(data_dir: &str) -> ConnectionMode {
-    let settings = read_settings(&Path::new(data_dir).join(CLIENT_SETTINGS_FILE));
-    parse_mode(settings.and_then(|s| s.connection_mode).as_deref())
+    parse_mode(read_setting(data_dir, "connection_mode").as_deref())
 }
 
 fn save_mode(data_dir: &str, mode: ConnectionMode) -> Result<(), String> {
@@ -58,8 +48,7 @@ fn save_mode(data_dir: &str, mode: ConnectionMode) -> Result<(), String> {
 
 /// The persisted routing mode; Rules when unset or unreadable.
 pub(crate) fn load_routing_mode(data_dir: &str) -> crate::RoutingMode {
-    let settings = read_settings(&Path::new(data_dir).join(CLIENT_SETTINGS_FILE));
-    crate::routing::parse(settings.and_then(|s| s.routing_mode).as_deref())
+    crate::routing::parse(read_setting(data_dir, "routing_mode").as_deref())
 }
 
 pub(crate) fn save_routing_mode(data_dir: &str, mode: crate::RoutingMode) -> Result<(), String> {
@@ -728,6 +717,32 @@ mod tests {
         save_mode(&dir, ConnectionMode::Enhanced).unwrap();
         assert_eq!(load_mode(&dir), ConnectionMode::Enhanced);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_invalid_setting_does_not_reset_the_other_choices() {
+        let root = std::env::temp_dir().join(format!("ppvpn-choice-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.to_str().unwrap();
+        let path = root.join(CLIENT_SETTINGS_FILE);
+        std::fs::write(&path, br#"{"connection_mode":"compatible","routing_mode":1,"ingress_pins":{"other":false,"east":"9001"}}"#).unwrap();
+        let mode = load_mode(dir);
+        let bad_route = load_routing_mode(dir);
+        let pins = crate::ingress::load(dir);
+        std::fs::write(
+            &path,
+            br#"{"connection_mode":false,"routing_mode":"global"}"#,
+        )
+        .unwrap();
+        let bad_mode = load_mode(dir);
+        let route = load_routing_mode(dir);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(mode, ConnectionMode::Compatible);
+        assert_eq!(bad_route, crate::RoutingMode::Rules);
+        assert_eq!(pins.get("east").map(String::as_str), Some("9001"));
+        assert!(!pins.contains_key("other"));
+        assert_eq!(bad_mode, ConnectionMode::Enhanced);
+        assert_eq!(route, crate::RoutingMode::Global);
     }
 
     #[test]
