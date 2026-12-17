@@ -1,7 +1,7 @@
 //! Log files, rotated daily (UTC): `<log_dir>/ppvpn-client.YYYY-MM-DD.log`
 //! from the app, `ppvpn-push-agent.YYYY-MM-DD.log` from the push agent, next
 //! to the core's `ppvpn-core.YYYY-MM-DD.log`. Files of any of these kinds
-//! older than [`KEEP_DAYS`] are deleted at startup.
+//! older than [`KEEP_DAYS`] are deleted at startup and on the next UTC day.
 //!
 //! Level `info` by default; `PPVPN_LOG` accepts a `tracing` filter such as
 //! `debug` or `ppvpn_client=trace`. sail's and the engine's events go to the
@@ -10,11 +10,13 @@
 //! drop the engine's debug lines. Never log tokens, credentials, local-proxy
 //! passwords or profile bodies: the log pages of the apps show these files.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tracing_appender::rolling::{Builder, Rotation};
+use tracing_appender::rolling::{Builder, RollingFileAppender, Rotation};
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer;
@@ -70,8 +72,23 @@ fn log_file_day(name: &str) -> Option<i64> {
     if parts.next().is_some() || year.len() != 4 || month.len() != 2 || day.len() != 2 {
         return None;
     }
-    let (year, month, day) = (year.parse().ok()?, month.parse().ok()?, day.parse().ok()?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if ![year, month, day]
+        .iter()
+        .all(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let (year, month, day): (i64, i64, i64) =
+        (year.parse().ok()?, month.parse().ok()?, day.parse().ok()?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=last).contains(&day) {
         return None;
     }
     Some(days_from_civil(year, month, day))
@@ -89,12 +106,15 @@ pub(crate) fn expired_logs<'a>(
         .collect()
 }
 
-fn prune(log_dir: &Path) {
-    let today = (SystemTime::now()
+fn today_utc() -> i64 {
+    (SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-        / 86_400) as i64;
+        / 86_400) as i64
+}
+
+fn prune(log_dir: &Path, today: i64) {
     let Ok(entries) = std::fs::read_dir(log_dir) else {
         return;
     };
@@ -103,6 +123,49 @@ fn prune(log_dir: &Path) {
         .collect();
     for name in expired_logs(names.iter().map(String::as_str), today) {
         let _ = std::fs::remove_file(log_dir.join(name));
+    }
+}
+
+/// The appender's count limit matches unrelated files by prefix and
+/// suffix and reserves a slot even when reopening today's file. Keep
+/// rotation in the appender, but apply our date-based retention only.
+struct DailyLogs {
+    writer: RollingFileAppender,
+    dir: PathBuf,
+    pruned: AtomicI64,
+}
+
+impl DailyLogs {
+    fn open(dir: &Path, prefix: &'static str, today: i64) -> Option<Self> {
+        prune(dir, today);
+        let writer = Builder::new()
+            .rotation(Rotation::DAILY)
+            .filename_prefix(prefix)
+            .filename_suffix("log")
+            .build(dir)
+            .ok()?;
+        Some(Self {
+            writer,
+            dir: dir.to_owned(),
+            pruned: AtomicI64::new(today),
+        })
+    }
+
+    fn prune_if_new_day(&self, today: i64) {
+        if today > self.pruned.load(Ordering::Relaxed)
+            && today > self.pruned.fetch_max(today, Ordering::Relaxed)
+        {
+            prune(&self.dir, today);
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for DailyLogs {
+    type Writer = <RollingFileAppender as MakeWriter<'a>>::Writer;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.prune_if_new_day(today_utc());
+        self.writer.make_writer()
     }
 }
 
@@ -119,14 +182,7 @@ pub(crate) fn install_with_prefix(log_dir: &str, prefix: &'static str, app_versi
         if std::fs::create_dir_all(dir).is_err() {
             return;
         }
-        prune(dir);
-        let Ok(appender) = Builder::new()
-            .rotation(Rotation::DAILY)
-            .filename_prefix(prefix)
-            .filename_suffix("log")
-            .max_log_files(KEEP_DAYS as usize)
-            .build(dir)
-        else {
+        let Some(appender) = DailyLogs::open(dir, prefix, today_utc()) else {
             return;
         };
         let directive = filter_directive(std::env::var(LOG_ENV).ok().as_deref());
@@ -198,6 +254,42 @@ mod tests {
             expired_logs(names, today),
             vec!["ppvpn-client.2026-09-22.log", "ppvpn-core.2026-08-01.log"]
         );
+    }
+
+    #[test]
+    fn restarting_today_preserves_the_existing_week() {
+        let root = std::env::temp_dir().join(format!("ppvpn-retain-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let now = SystemTime::now();
+        let today = (now.duration_since(UNIX_EPOCH).unwrap().as_secs() / 86_400) as i64;
+        let mut paths = Vec::new();
+        let unrelated = root.join("ppvpn-client.export.log");
+        std::fs::write(&unrelated, "export").unwrap();
+        for age in (0..KEEP_DAYS).rev() {
+            let day = crate::standard::utc_date(now - std::time::Duration::from_secs(age * 86_400));
+            let path = root.join(format!("ppvpn-client.{day}.log"));
+            std::fs::write(&path, "keep").unwrap();
+            paths.push(path);
+        }
+        let impossible = root.join("ppvpn-client.2025-02-29.log");
+        std::fs::write(&impossible, "not a daily log").unwrap();
+        let expired = root.join("ppvpn-client.2024-02-29.log");
+        std::fs::write(&expired, "old").unwrap();
+        let writer = DailyLogs::open(&root, CLIENT_PREFIX, today).unwrap();
+        assert!(!expired.exists());
+        assert!(paths
+            .iter()
+            .all(|path| std::fs::read_to_string(path).unwrap() == "keep"));
+        assert!(unrelated.exists());
+        assert!(impossible.exists());
+
+        // Simulate the first write on a later UTC day in a running process.
+        writer.prune_if_new_day(today + 1);
+        assert!(!paths[0].exists());
+        assert!(paths[1..].iter().all(|path| path.exists()));
+        assert!(unrelated.exists());
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
