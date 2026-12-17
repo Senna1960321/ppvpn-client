@@ -159,12 +159,14 @@ class AppState with WidgetsBindingObserver {
       final before = previous;
       final next = snapshot.value;
       previous = next;
-      if (_accountChanged(before, next)) {
-        _clearTraffic();
-        _clearTeams();
-        if (before.auth == rust.UiAuth.signedIn) _clearInbox();
-      }
+      if (_accountChanged(before, next)) _clearAccountData(before);
     });
+  }
+
+  void _clearAccountData(rust.UiSnapshot before) {
+    _clearTraffic();
+    _clearTeams();
+    if (before.auth == rust.UiAuth.signedIn) _clearInbox();
   }
 
   void _clearInbox() {
@@ -303,7 +305,13 @@ class AppState with WidgetsBindingObserver {
       final changed = next != null && _accountChanged(snapshot.value, next);
       // A logout and login can coalesce into a single, even identical,
       // snapshot. In that case the account listener will not see the logout.
-      if (events.resetTraffic && !changed) _clearTraffic();
+      if (events.resetTraffic && !changed) {
+        if (snapshot.value.auth == rust.UiAuth.signedIn) {
+          _clearAccountData(snapshot.value);
+        } else {
+          _clearTraffic();
+        }
+      }
       if (next != null) {
         _followVpn(snapshot.value.phase, next.phase);
         _followSignIn(snapshot.value, next);

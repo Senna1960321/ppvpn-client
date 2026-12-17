@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ppvpn_flutter/app_state.dart';
+import 'package:ppvpn_flutter/messages_state.dart';
 import 'package:ppvpn_flutter/src/rust/api.dart';
 import 'package:ppvpn_flutter/src/rust/frb_generated.dart';
 
@@ -24,6 +25,9 @@ UiSnapshot _snapshot(String? account) => UiSnapshot(
 class _Api implements RustLibApi {
   var events = Completer<UiEvents>();
   final logout = Completer<void>();
+  final teams = Completer<List<UiTeam>>();
+  @override
+  Future<List<UiTeam>> crateApiTeams() => teams.future;
   @override
   Future<UiEvents> crateApiNextEvents() =>
       (events = Completer<UiEvents>()).future;
@@ -126,4 +130,50 @@ void main() {
       expectEmpty();
     },
   );
+
+  test('a team response cannot cross a coalesced logout', () async {
+    final load = app.refreshTeams();
+    expect(app.teamRefresh.value, TeamRefresh.loading);
+    await api.publish(state: _snapshot('First'), reset: true);
+    api.teams.complete(const [
+      UiTeam(id: 'old', name: 'old', personal: false, active: true),
+    ]);
+    await load;
+    expect(app.teams.value, isEmpty);
+    expect(app.teamRefresh.value, TeamRefresh.idle);
+  });
+
+  for (final reset in [false, true]) {
+    test(
+      'identical snapshots retire account data only after logout (reset=$reset)',
+      () async {
+        const item = UiMessage(
+          id: 1,
+          title: 'old',
+          content: 'previous',
+          category: UiMessageCategory.other,
+          severity: UiMessageSeverity.normal,
+          read: false,
+          createdAt: '2026-12-16T01:00:00Z',
+        );
+        app.messages.view.value = const MessagesView(
+          items: [item],
+          total: 1,
+          loaded: true,
+        );
+        app.teams.value = const [
+          UiTeam(id: 'old', name: 'old', personal: false, active: true),
+        ];
+        app.messages.requestOpen((messageId: 1, push: item));
+        app.showPage(WindowPage.messages);
+        final session = app.messages.session.value;
+        await api.publish(state: _snapshot('First'), reset: reset);
+        expect(app.messages.session.value, reset ? session + 1 : session);
+        expect(app.messages.view.value.items.isEmpty, reset);
+        expect(app.teams.value.isNotEmpty, !reset);
+        expect(app.messages.takeOpen() == null, reset);
+        expect(app.pageRequests.value == null, reset);
+      },
+    );
+  }
 }
