@@ -27,13 +27,15 @@ UiMessage _item(int id) => UiMessage(
   category: UiMessageCategory.other,
   severity: UiMessageSeverity.normal,
   read: false,
-  deepLink: 'https://example.invalid/news/$id',
+  deepLink: id == 104 ? null : 'https://example.invalid/news/$id',
   createdAt: '2026-12-10T00:00:00Z',
 );
 
 class _Inbox implements RustLibApi {
   final page = Completer<UiMessagePage>();
   final events = Completer<UiEvents>();
+  bool opens = true;
+  void Function()? onOpen;
   final marked = <int>[];
   final links = <String>[];
   @override
@@ -43,7 +45,8 @@ class _Inbox implements RustLibApi {
   @override
   bool crateApiOpenUrl({required String url}) {
     links.add(url);
-    return true;
+    onOpen?.call();
+    return opens;
   }
 
   @override
@@ -138,4 +141,54 @@ void main() {
     expect(api.unread, [1]);
     expect(app.messages.view.value.items.first.read, isFalse);
   });
+
+  for (final id in [0, 2]) {
+    test(
+      'failed link falls back to the push without marking it (id=$id)',
+      () async {
+        api.opens = false;
+        api.write.complete();
+        expect(await app.openPush(id), isTrue);
+        expect(api.marked, isEmpty);
+        expect(app.messages.view.value.items.last.read, isFalse);
+        expect(app.pageRequests.value?.page, WindowPage.messages);
+        final request = app.messages.takeOpen()!;
+        expect(request.push.id, 100 + id);
+        expect(request.messageId, id == 0 ? null : id);
+      },
+    );
+  }
+
+  test('a launcher exception still shows the notification', () async {
+    api.write.complete();
+    api.onOpen = () => throw Exception('no handler');
+    expect(await app.openPush(2), isTrue);
+    expect(api.marked, isEmpty);
+    expect(app.messages.takeOpen()?.push.id, 102);
+  });
+
+  test('a failed launch cannot displace a more recent in-app click', () async {
+    api.opens = false;
+    api.write.complete();
+    final first = app.openPush(2);
+    final second = app.openPush(4);
+    await Future.wait([first, second]);
+    expect(api.marked, isEmpty);
+    expect(app.messages.takeOpen()?.messageId, 4);
+  });
+
+  for (final opens in [false, true]) {
+    test(
+      'an account change during launch retires the click (opens=$opens)',
+      () async {
+        api.opens = opens;
+        api.onOpen = app.messages.reset;
+        api.write.complete();
+        await app.openPush(2);
+        expect(api.marked, isEmpty);
+        expect(app.messages.takeOpen(), isNull);
+        expect(app.pageRequests.value, isNull);
+      },
+    );
+  }
 }

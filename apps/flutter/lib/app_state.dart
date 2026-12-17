@@ -192,6 +192,8 @@ class AppState with WidgetsBindingObserver {
     request: (pageRequests.value?.request ?? 0) + 1,
   );
 
+  int _pushRequest = 0;
+
   /// A notification click (activation.dart), handled as the native apps
   /// do. The push behind it opens its http(s) link in the browser (and
   /// marks its message read); else the message center opens on its inbox
@@ -200,6 +202,7 @@ class AppState with WidgetsBindingObserver {
   /// False when the window need not show (the link opened).
   Future<bool> openPush(int pushId) async {
     if (fixed) return true;
+    final request = ++_pushRequest;
     final session = messages.session.value;
     await _restored();
     if (session != messages.session.value) return true;
@@ -213,15 +216,25 @@ class AppState with WidgetsBindingObserver {
     final messageId = push?.messageId;
     final link = push?.message.deepLink;
     if (link != null && canOpenUrl(link)) {
-      unawaited(openUrl(link));
-      if (messageId != null && signedIn) {
-        try {
-          await messages.markLinkedPushRead(messageId);
-        } catch (error) {
-          debugPrint('mark_notification_read: $error');
-        }
+      var opened = false;
+      try {
+        opened = await openUrl(link);
+      } catch (_) {
+        debugPrint('Could not open notification link');
       }
-      return false;
+      if (_stopped || session != messages.session.value) return true;
+      if (opened) {
+        if (messageId != null && signedIn) {
+          try {
+            await messages.markLinkedPushRead(messageId);
+          } catch (error) {
+            debugPrint('mark_notification_read: $error');
+          }
+        }
+        return false;
+      }
+      // A delayed fallback must not displace a more recent click.
+      if (request != _pushRequest) return false;
     }
     if (signedIn) {
       if (push != null)
