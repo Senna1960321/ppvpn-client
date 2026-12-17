@@ -545,7 +545,10 @@ sys.stdout.write(paths[0].parent.as_posix())
   )
 fi
 if [ "$os" = android ]; then
-  # versionCode must be positive.
+  # versionCode must be positive. The validated input is decimal,
+  # including a local PPVPN_BUILD_NUMBER with leading zeros.
+  version_code=$((10#$build))
+  if [ "$version_code" -eq 0 ]; then version_code=1; fi
   distribution=${ANDROID_DISTRIBUTION:-$([ "${ANDROID_FORMAT:-apk}" = aab ] && echo play || echo apk)}
   case $distribution in play | apk) ;; *) echo "ANDROID_DISTRIBUTION must be play or apk" >&2; exit 1 ;; esac
   if [ "${ANDROID_FORMAT:-apk}" = aab ] && [ "$distribution" != play ]; then
@@ -554,9 +557,9 @@ if [ "$os" = android ]; then
   android_args=(--flavor "$distribution" --dart-define="PPVPN_ANDROID_CHANNEL=$distribution")
   case ${ANDROID_FORMAT:-apk} in
     apk) flutter build apk --release --target-platform android-arm64,android-x64 \
-      "${android_args[@]}" --build-name "$version" --build-number "$((build > 0 ? build : 1))" ;;
+      "${android_args[@]}" --build-name "$version" --build-number "$version_code" ;;
     aab) flutter build appbundle --release --target-platform android-arm64,android-x64 \
-      "${android_args[@]}" --build-name "$version" --build-number "$((build > 0 ? build : 1))" ;;
+      "${android_args[@]}" --build-name "$version" --build-number "$version_code" ;;
     *) echo "ANDROID_FORMAT must be apk or aab, got '$ANDROID_FORMAT'" >&2; exit 1 ;;
   esac
 elif [ "$os" = ios ]; then

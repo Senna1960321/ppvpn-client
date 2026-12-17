@@ -13,6 +13,30 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class AndroidDistribution(unittest.TestCase):
+    def test_version_code_uses_the_decimal_build_number(self):
+        source = (ROOT / "apps/flutter/scripts/ci-build.sh").read_text()
+        validation = source[source.index("build=${PPVPN_BUILD_NUMBER"):source.index("# A build for a channel")]
+        start = source.index('if [ "$os" = android ]; then\n  # versionCode')
+        end = source.index('elif [ "$os" = ios ]; then', start)
+        command = validation + """
+flutter() {
+  while [ "$1" != --build-number ]; do shift; done
+  echo "$2"
+}
+""" + source[start:end] + "fi\n"
+        for fmt in ("apk", "aab"):
+            for build, expected in (("0", "1"), ("8", "8"), ("008", "8"), ("0100", "100"),
+                                    ("00065535", "65535"), ("65536", None)):
+                with self.subTest(build=build, fmt=fmt):
+                    result = subprocess.run(["bash", "-euc", command], text=True, capture_output=True,
+                                            env=dict(os.environ, os="android", version="0.7.8", ANDROID_FORMAT=fmt,
+                                                     ANDROID_DISTRIBUTION="", PPVPN_BUILD_NUMBER=build))
+                    if expected is None:
+                        self.assertNotEqual(result.returncode, 0)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout.strip(), expected)
+
     def test_build_and_smoke_select_matching_native_and_dart_distributions(self):
         build = (ROOT / "apps/flutter/scripts/ci-build.sh").read_text()
         start = build.index('if [ "$os" = android ]; then\n  # versionCode')
