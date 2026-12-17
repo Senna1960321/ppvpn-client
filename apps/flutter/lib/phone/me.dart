@@ -532,6 +532,8 @@ class _TeamChoicesState extends State<_TeamChoices> {
 
   Future<void> _select(String id) async {
     if (_session != widget.app.teamSession.value || _pending != null || _current == id) return;
+    // Cached rows can still receive a release before the refresh paints.
+    if (!widget.app.teams.value.any((team) => team.id == id && team.active)) return;
     setState(() {
       _pending = id;
       _failedTeam = null;
