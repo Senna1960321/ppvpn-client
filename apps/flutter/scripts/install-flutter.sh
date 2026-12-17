@@ -22,23 +22,30 @@ case "$(uname -s)/$(uname -m)" in
 esac
 
 if [ ! -x "$dir/flutter/bin/flutter" ]; then
-  tmp=$(mktemp -d)
+  # Extract next to the final SDK so the move stays on one filesystem.
+  # A failed extractor may already have written a working launcher.
+  mkdir -p "$dir"
+  tmp=$(mktemp -d "$dir/.flutter-install.XXXXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
   curl -fsSL --retry 3 -o "$tmp/sdk" "$base/$archive"
   echo "$sha  $tmp/sdk" | sha256sum -c - 2>/dev/null || echo "$sha  $tmp/sdk" | shasum -a 256 -c -
-  mkdir -p "$dir"
   case $archive in
-    *.tar.xz) tar -xJf "$tmp/sdk" -C "$dir" ;;
+    *.tar.xz) tar -xJf "$tmp/sdk" -C "$tmp" ;;
     *)
       if command -v unzip >/dev/null 2>&1; then
-        unzip -q "$tmp/sdk" -d "$dir"
+        unzip -q "$tmp/sdk" -d "$tmp"
       elif [ -x /c/Windows/System32/tar.exe ]; then
-        /c/Windows/System32/tar.exe -xf "$(cygpath -w "$tmp/sdk")" -C "$(cygpath -w "$dir")"
+        /c/Windows/System32/tar.exe -xf "$(cygpath -w "$tmp/sdk")" -C "$(cygpath -w "$tmp")"
       else
-        tar -xf "$tmp/sdk" -C "$dir"
+        tar -xf "$tmp/sdk" -C "$tmp"
       fi
       ;;
   esac
-  rm -rf "$tmp"
+  [ -x "$tmp/flutter/bin/flutter" ] || { echo "extracted SDK has no Flutter launcher" >&2; exit 1; }
+  if [ -e "$dir/flutter" ]; then
+    rmdir "$dir/flutter" || { echo "use a fresh SDK directory instead of $dir/flutter" >&2; exit 1; }
+  fi
+  mv "$tmp/flutter" "$dir/flutter"
 fi
 # The SDK is a git checkout owned by another user on some runners.
 git config --global --add safe.directory '*'
