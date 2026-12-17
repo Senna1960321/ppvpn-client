@@ -58,14 +58,14 @@
 
 ## L3 系统
 
-**位置：** `runtime/netns_tests.rs`、`tunrules/linux_tests.rs`、`runtime/windows_tests.rs`，桌面端的 `crates/desktop/src/e2e_linux.rs`；脚本在 `test/netns/` 和 `test/lab/localdns/`。代码用 `#[cfg(feature = "system")]` 圈起来，测试本身 `#[ignore]`，所以普通的 `cargo test` 永远不碰宿主的路由。
+**位置：** `runtime/netns_tests.rs`、`tunrules/linux_tests.rs`、`runtime/windows_tests.rs`；脚本在 `test/netns/` 和 `test/lab/localdns/`。代码用 `#[cfg(feature = "system")]` 圈起来，测试本身 `#[ignore]`，所以普通的 `cargo test` 永远不碰宿主的路由。
 
 **约束：**
 - Linux：每个测试在自己的网络命名空间里跑（`test/netns/run.sh`），前后核对宿主的路由、规则、网卡、nftables 和 DNS，任何差异都算失败；
 - Windows：管理员身份，TUN 只路由 `198.18.0.0/16`，runner 自己的流量不受影响，前后核对适配器、路由、DNS 和 WFP 过滤器；
 - 需要故障注入时用 feature `fault-injection`，只有测试构建打开它，发行构建拒绝它（`tools/release-features-check.sh`）。
 
-**写什么：** TUN 的策略路由守护、网络变化（dns-local 跟随默认网卡、断网期间不切内核，严格模式 `SWITCH_GRACE_MS=0`）、实例失败和被 kill -9 之后的清理与重建（G7）、桌面增强模式端到端。
+**写什么：** TUN 的策略路由守护、网络变化（dns-local 跟随默认网卡、断网期间不切内核，严格模式 `SWITCH_GRACE_MS=0`）、实例失败和被 kill -9 之后的清理与重建（G7）。
 
 **目标：** 少而精。L3 的一条用例抵得上几十条 L1，验证的是"串起来没串味"，不是覆盖每个分支。
 
@@ -88,7 +88,7 @@
 | `unit` | L1（`make test-unit`） |
 | `integration` | L2（`make test-integration`），与 L1 并行 |
 | `desktop` | 桌面各层：特权 service、客户端 crate、`ppvpn-flutter` 桥接与移动端隧道宿主（`crates/tunnel-host`，Linux 上）的测试与 clippy、桌面/Android 发布脚本、实际 release workflow 条件的 Node 测试 |
-| `linux` | Linux 自己的：网络命名空间里的 L3（`make test-system`：tun 及 G7、network-change），以及桌面增强模式端到端 |
+| `linux` | Linux 自己的：网络命名空间里的 L3（`make test-system`：tun 及 G7、network-change） |
 | `macos` | macOS 自己的：整个 workspace 在 aarch64 上的 clippy（x86_64 只检查 btls-sys 用的是预编译的 BoringSSL：我们没有按架构区分的代码，构建脚本要 Apple SDK，也搬不到 Linux 上）、macOS 平台测试（原生版 app 不再构建，#459） |
 | `windows` | Windows 自己的：桌面链接的 crate 在 MSVC 上的 clippy、Windows 平台测试、G7 Windows（原生版 app 已删除，#459、#522） |
 | `flutter` | Flutter 桌面 app（#401）在 Linux、macOS、Windows 上构建和冒烟测试，只在它或它构建所用的 crate（客户端、core、account、engine-host、service）变了的时候；`flutter analyze` 和 `flutter test checks/` 只在 Linux 上跑（#459） |
@@ -190,7 +190,7 @@ rust-cache 只缓存依赖，所以依赖不变时，旧缓存一直有效。Flu
 
 `test/go.mod` 是一个只给测试用的 Go module，不进入任何发行物：
 
-- `test/fakenode`：桌面增强模式端到端用的 Shadowsocks 2022 节点；
+- `test/fakenode`：桌面端到端测试（`apps/flutter/e2e`）用的 Shadowsocks 2022 节点；
 - `test/lab/localdns/ldnslab`：网络变化脚本用的 DNS 辅助程序；
 - `test/perf/*`：性能检查的假节点和负载；
 - `test/lab/engine/mksrs`：实验网的规则集生成。

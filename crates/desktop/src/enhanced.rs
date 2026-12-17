@@ -6234,7 +6234,7 @@ mod tests {
         assert_eq!(service_backoff(SERVICE_BACKOFF_ATTEMPTS), None);
         assert!(is_service_down(&ClientErrorInfo::new(
             ErrorCode::ServiceUnavailable,
-            "connect /run/ppvpn/service.sock: Connection refused"
+            "connect /Library/Application Support/PPVPN/run/service.sock: Connection refused"
         )));
         assert!(!is_service_down(&ClientErrorInfo::new(
             ErrorCode::ServiceUnavailable,

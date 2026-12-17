@@ -1898,9 +1898,6 @@ jobs:
           # tools/test-system-linux.sh
           cargo test -p ppvpn-core --lib --no-run --locked --features fault-injection
           cargo build -p ppvpn-core-lab --locked
-          (cd crates/service && cargo build --locked --bin ppvpn-service)
-          (cd crates/desktop && cargo clippy --locked --features linux-e2e --all-targets)
-          (cd crates/desktop && cargo test --locked --features linux-e2e --lib --no-run)
 
   # desktop: a key of its own, as its CARGO_BUILD_TARGET is part of the key.
   cache-desktop:

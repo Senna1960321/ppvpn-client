@@ -411,9 +411,9 @@ Builds without a feed have updates off and no
 
 ## Linux platform status (#677)
 
-Linux desktop GUI `.deb`/`.rpm` packages, APT/DNF repositories and Linux GUI
-release builds are retired; Linux distribution is converged onto the static
-`ppvpn-cli` (`ppvpn`) command-line archives built by
-`tools/cli/build-release.sh`. Privileged Linux TUN/routing integration coverage
-remains in `crates/desktop/src/e2e_linux.rs` and `make test-system` (`ci.yml`
-job `linux`).
+Linux desktop GUI `.deb`/`.rpm` packages, APT/DNF repositories, Linux GUI
+release builds and the Linux desktop privileged service (`ppvpn-service`) are
+retired; Linux distribution is converged onto the static `ppvpn-cli` (`ppvpn`)
+command-line archives built by `tools/cli/build-release.sh`. Linux engine TUN
+and routing integration coverage runs in `make test-system` (`ci.yml` job
+`linux`).

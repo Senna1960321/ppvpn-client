@@ -7,6 +7,8 @@
 //!   - IPC server listens on named pipe `\\.\pipe\ppvpn-service`
 //!   - Main app uses session-bound Connect / RenewLease / Disconnect commands
 
+#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+
 mod core;
 mod ipc;
 mod logfile;
@@ -17,8 +19,10 @@ mod protocol;
 mod update;
 mod watch;
 
+#[cfg(any(windows, target_os = "macos"))]
 use log::info;
 
+#[cfg(any(windows, target_os = "macos"))]
 fn setup_logger() {
     if let Err(error) = logfile::init_service_logger() {
         eprintln!("cannot open the service log: {error}");
@@ -27,6 +31,7 @@ fn setup_logger() {
 
 /// Stops an instance whose lease lapsed, and notices one that failed on its
 /// own (its watchers learn within a tick).
+#[cfg(any(windows, target_os = "macos"))]
 fn start_lease_watchdog() {
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -37,22 +42,14 @@ fn start_lease_watchdog() {
 }
 
 /// What a previous service process killed while connected (kill -9, crash,
-/// a stop timeout) left behind: its instance's policy rules (Linux) and the
-/// system DNS override of an older service version (macOS, see
-/// [`macdns`]), whose TUN went with that process.
-#[cfg(unix)]
+/// a stop timeout) left behind: the system DNS override of an older service
+/// version (macOS, see [`macdns`]), whose TUN went with that process.
+#[cfg(target_os = "macos")]
 fn clean_up_after_previous_instance() {
     let started = std::time::Instant::now();
-    #[cfg(target_os = "linux")]
-    {
-        // Under the lock: a Connect that came first owns what is there now.
-        core::CORE.lock().sweep_leftovers();
-    }
     // Not under the lock: nothing the service or Sail writes now uses this
     // key, so a Connect cannot race it, and `scutil` can be slow.
-    #[cfg(target_os = "macos")]
     macdns::remove_leftover("service start");
-    #[cfg(target_os = "macos")]
     update::settle_at_start();
     info!(
         "startup clean-up done in {} ms",
@@ -87,7 +84,7 @@ fn main() -> windows_service::Result<()> {
 /// closes them, then shuts the TUN instance down so it removes its device,
 /// routes and DNS settings, and exits. The core lock stays held until the
 /// process is gone.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn stop_data_plane_and_exit() -> ! {
     stop_data_plane();
     log::logger().flush();
@@ -95,6 +92,7 @@ fn stop_data_plane_and_exit() -> ! {
 }
 
 /// Stops taking work, tells the watchers and stops the core.
+#[cfg(any(windows, target_os = "macos"))]
 fn stop_data_plane() {
     ipc::begin_stopping();
     let started = std::time::Instant::now();
@@ -108,7 +106,7 @@ fn stop_data_plane() {
     );
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn main() {
     run_update_runner_if_asked();
     setup_logger();
@@ -166,6 +164,13 @@ fn main() {
         }
     });
     stop_data_plane_and_exit()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn main() {
+    run_update_runner_if_asked();
+    eprintln!("ppvpn-service supports only Windows and macOS");
+    std::process::exit(2);
 }
 
 #[cfg(windows)]

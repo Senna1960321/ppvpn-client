@@ -319,12 +319,6 @@ jobs:
   #                   killed instance
   #   network-change  dns-local and the host-IPv6 re-probe across network
   #                   changes on the Rust engine, strictly
-  #   enhanced mode   the privileged service with the engine in process, the
-  #                   client crate connecting and disconnecting through it
-  #                   (src/e2e_linux.rs, feature linux-e2e), a mock backend
-  #                   and a local Shadowsocks node (test/fakenode): the TUN,
-  #                   the policy rules and routing table, traffic through the
-  #                   node, the cleanup after a disconnect and after kill -9
   linux:
     name: linux
     runs-on: ubuntu-latest
@@ -348,7 +342,6 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         with:
           toolchain: 1.98.1
-          components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: steps.scope.outputs.code == 'true'
         # A restore that hangs ends as a cache miss (see env).
@@ -371,28 +364,6 @@ jobs:
       - name: L3 network-change (make test-system PART=network-change)
         if: steps.scope.outputs.code == 'true'
         run: make test-system PART=network-change
-      - name: Build the service, the test client and the fake node
-        if: steps.scope.outputs.code == 'true'
-        run: |
-          (cd crates/service && cargo build --locked --bin ppvpn-service)
-          (cd crates/desktop && cargo clippy --locked --features linux-e2e --all-targets -- -D warnings)
-          client=$(cd crates/desktop && cargo test --locked --features linux-e2e --lib --no-run --message-format=json \
-            | jq -r 'select(.profile.test == true and (.target.kind | index("lib"))) | .executable' | tail -n 1)
-          test -x "$client"
-          echo "CLIENT_TEST=$client" >> "$GITHUB_ENV"
-          make test-tools
-      - name: Install the packages' layout
-        if: steps.scope.outputs.code == 'true'
-        # Where the deb puts them: the service accepts only /usr/lib/ppvpn/ppvpn
-        # as a client.
-        run: |
-          sudo install -D -o root -g root -m 0755 "$CLIENT_TEST" /usr/lib/ppvpn/ppvpn
-          sudo install -D -o root -g root -m 0755 target/debug/ppvpn-service /usr/lib/ppvpn-service/ppvpn-service
-      - name: L3 desktop enhanced mode end to end
-        if: steps.scope.outputs.code == 'true'
-        run: |
-          sudo NETNS_TIMEOUT=600 NETNS_ENV="PPVPN_E2E_FAKENODE=$PWD/build/test-tools/fakenode" \
-            test/netns/run.sh --libtest /usr/lib/ppvpn/ppvpn e2e_linux::enhanced_mode_routes_and_cleanup
       # Memory in the iOS extension's shape (#388): ne-mem in release (lab:
       # the variants' sail settings), the perf fake node and load generator,
       # tools/perf/ne_mem.py as root (sail opens the TUN; only 203.0.113.0/24
@@ -456,9 +427,6 @@ jobs:
           name: ne-mem-dhat-linux
           path: build/dhat/
           if-no-files-found: ignore
-      - name: Service log
-        if: always() && steps.scope.outputs.code == 'true'
-        run: sudo tail -n 200 /var/log/ppvpn/ppvpn-service.log || true
 
   # The desktop on Linux, in one build of the client crate (CARGO_BUILD_TARGET
   # pins the target directory to the one triple the binding scripts use):

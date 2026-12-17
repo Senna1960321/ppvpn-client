@@ -10,9 +10,6 @@ description = "PPVPN client logic shared by the Flutter desktop and mobile apps"
 name = "ppvpn_client"
 
 [features]
-# Compiles the Linux enhanced-mode end-to-end test (src/e2e_linux.rs; CI job
-# linux). Test-only: no code outside #[cfg(test)].
-linux-e2e = []
 # Controlled automatic route selection policy; default-off and refused by release builds.
 controlled-auto = ["ppvpn-account/controlled-auto"]
 
