@@ -112,7 +112,8 @@ Azure Artifact Signing 给程序、安装包和卸载程序签 Authenticode（#4
 `--check` 演练时，都会重新读取各自桶内将被更新的指针和 appcast。桌面频道指针、stable 及旧 dev 地址的
 appcast 和各平台下载指针按版本号各段再按构建号比较，Android 按 `version_code` 比较。
 任一已有记录领先或无法解析，该脚本就会停止。同版重试和补齐缺失指针可以继续。
-只有显式选择 `allow_downgrade` 的 stable 运行才可回退。`channel=site` 重建时先读完所有 Release 分页，
+只有显式选择 `allow_downgrade` 的 stable 运行才可回退。此时更新站点与官网下载都采用本次发布的 tag。
+该 tag 若不在已发布的稳定版列表中，站点构建会停止。`channel=site` 重建时先读完所有 Release 分页，
 再按版本号选取已发布的最高稳定版。读取失败或站点已有更高版本时会停止。
 
 更新站点 `https://pkg.peakpassvpn.com`（仓库变量 `DESKTOP_SITE_BASE`）是 Cloudflare R2 的一个 bucket。内容：

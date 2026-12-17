@@ -1249,9 +1249,13 @@ jobs:
       # v0.6.0 on: v0.5.21 and before are the Go core's releases, which
       # carry no installer. "Newest" is the highest version, not the latest
       # published: a release published again later must not move the
-      # channel back.
+      # channel back. An approved stable rollback explicitly selects its
+      # own tag, just like the website download job.
       - name: The stable releases, newest first
         if: ${{ !inputs.rehearsal }}
+        env:
+          ROLLBACK: ${{ inputs.channel == 'stable' && inputs.allow_downgrade }}
+          PUBLISHED_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           if [ -z "$SITE_BASE" ]; then
@@ -1262,8 +1266,16 @@ jobs:
           # before selecting a tag, and fail if the listing was incomplete.
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq '.[] | select(.draft or .prerelease | not) | .tag_name' > release-tags
-          awk -F. '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && (substr($1, 2) + 0 > 0 || $2 + 0 >= 6)' release-tags \
-            | sort -V -r | sed -n '1p' > tags
+          awk -F. '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && (substr($1, 2) + 0 > 0 || $2 + 0 >= 6)' release-tags > stable-tags
+          if [ "$ROLLBACK" = true ]; then
+            grep -Fxq -- "$PUBLISHED_TAG" stable-tags || {
+              echo "rollback tag is not a published stable release: $PUBLISHED_TAG" >&2
+              exit 1
+            }
+            printf '%s\n' "$PUBLISHED_TAG" > tags
+          else
+            sort -V -r stable-tags | sed -n '1p' > tags
+          fi
           if [ ! -s tags ]; then
             echo "no stable release from v0.6.0 on: nothing to upload" >&2
             exit 1

@@ -331,7 +331,8 @@ test("only a deliberate stable rollback enables deployment downgrades", () => {
 test("site rebuild requires the highest stable version across a complete release listing", t => {
   const directory = mkdtempSync(join(tmpdir(), "site-releases-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const script = jobs.site.steps.find(step => step.name === "The stable releases, newest first").run;
+  const step = jobs.site.steps.find(step => step.name === "The stable releases, newest first");
+  const script = step.run;
   // Run the workflow's actual jq filter on the requested range of releases.
   writeFileSync(join(directory, "gh"), `#!/bin/bash
 set -eu
@@ -347,13 +348,21 @@ done
 jq -r --argjson limit "$limit" ".[:\\$limit] | ($query)" releases.json
 [ "$FAIL" = false ]
 `, { mode: 0o755 });
-  function select(releases, fail = false) {
+  function select(releases, fail = false, channel = "site", allow_downgrade = false, tag = "") {
+    const values = { inputs: { channel, allow_downgrade }, needs: { prepare: { outputs: { tag } } } };
+    const context = JSON.parse(JSON.stringify(values), data.reviver);
+    const env = {};
+    for (const [key, expr] of Object.entries(step.env || {})) {
+      const tokens = new Lexer(expr.slice(3, -2).trim()).lex().tokens;
+      const parsed = new Parser(tokens, ["inputs", "needs"], []).parse();
+      env[key] = String(new Evaluator(parsed, context).evaluate().value);
+    }
     rmSync(join(directory, "tags"), { force: true });
     writeFileSync(join(directory, "releases.json"), JSON.stringify(releases));
     const result = spawnSync("bash", ["-e", "-c", script], {
       cwd: directory, encoding: "utf8",
       env: {
-        PATH: directory + ":" + process.env.PATH, FAIL: String(fail),
+        ...env, PATH: directory + ":" + process.env.PATH, FAIL: String(fail),
         GITHUB_REPOSITORY: "test/test", SITE_BASE: "https://site.example.com",
       },
     });
@@ -377,4 +386,16 @@ jq -r --argjson limit "$limit" ".[:\\$limit] | ($query)" releases.json
   assert.equal(nextMajor.status, 0, nextMajor.stderr);
   assert.equal(readFileSync(join(directory, "tags"), "utf8"), "v1.0.0\n");
   assert.notEqual(select(releases.slice(0, 1), true).status, 0);
+  // A deliberate stable rollback and the matching website download job
+  // use the approved tag. A site-only rebuild still picks the highest one.
+  for (const [channel, allow, expected] of [
+    ["stable", true, "v0.9.2"], ["stable", false, "v0.10.1"], ["site", true, "v0.10.1"],
+  ]) {
+    const result = select(releases, false, channel, allow, "v0.9.2");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(join(directory, "tags"), "utf8"), expected + "\n");
+  }
+  for (const tag of ["", "v0.5.21", "v0.8.8", "v2.0.0-rc", "v3.0.0", "v4.0.0"]) {
+    assert.notEqual(select(releases, false, "stable", true, tag).status, 0, tag);
+  }
 });
