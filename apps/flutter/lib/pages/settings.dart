@@ -417,6 +417,29 @@ class VersionSettings extends StatelessWidget {
                   ),
                 ),
         ),
+        ValueListenableBuilder(
+          valueListenable: Updates.unsavedAutoUpdate,
+          builder: (context, pending, _) => pending == null
+              ? const SizedBox.shrink()
+              : _SubRow(
+                  children: [
+                    Expanded(
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Text(s('preferencesSaveFailed'), style: t.note.copyWith(color: t.bad)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Button(
+                      kind: ButtonKind.text,
+                      height: Tokens.smallButtonHeight,
+                      fontSize: 12,
+                      label: s('retry'),
+                      onPress: () => unawaited(Updates.setAutoUpdate(pending)),
+                    ),
+                  ],
+                ),
+        ),
       ],
     );
   }

@@ -63,6 +63,9 @@ class Updates {
   /// The 「自动更新」 switch; null where there is none (Linux, no updater).
   static final ValueNotifier<bool?> autoUpdate = ValueNotifier(null);
 
+  /// An explicit switch change that still needs saving (not initial migration).
+  static final unsavedAutoUpdate = ValueNotifier<bool?>(null);
+
   /// 「已更新到 PPVPN {v}」 on the overview, until closed (update_notices.dart).
   static final ValueNotifier<String?> updatedTo = ValueNotifier(null);
 
@@ -365,6 +368,7 @@ class Updates {
   static Future<void> setAutoUpdate(bool enabled) async {
     _saved = rust.setAutoUpdate(enabled: enabled);
     autoUpdate.value = enabled;
+    unsavedAutoUpdate.value = _saved ? null : enabled;
     if (!enabled) _prepared = null;
     // On: the channel within the minute.
     if (enabled) _due = DateTime.now();
