@@ -7,9 +7,11 @@
 
 pub mod health;
 
+use std::collections::HashMap;
+
 use ppvpn_core::{
     ApplyRequest, Engine, EngineState, Event, EventItem, EventReceiver, Pin,
-    ProbeAvailabilityRequest, ProbeEntrancesRequest, RoutingMode,
+    ProbeAvailabilityRequest, ProbeEntrancesRequest, RouteFailoverPolicy, RoutingMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -117,6 +119,7 @@ pub async fn dispatch(engine: &Engine, path: &str, body: Value) -> Result<Value,
         }
         "/v1/get-traffic" => data(engine.traffic()),
         "/v1/get-connections" => data(engine.connections()),
+        "/v1/drain-route-telemetry" => data(engine.drain_route_telemetry()),
         _ => Err(ApiError::new(
             "CORE_API_UNSUPPORTED",
             format!("{path} is not served by the in-process engine"),
@@ -211,10 +214,26 @@ fn apply_request(body: &Value) -> Result<ApplyRequest, ApiError> {
         Some(pins) => serde_json::from_value(pins.clone())
             .map_err(|error| ApiError::request_invalid(format!("pins: {error}")))?,
     };
-    let request = ApplyRequest::new(profile)
+    let ingress_order: HashMap<String, Vec<String>> = match body.get("ingress_order") {
+        None | Some(Value::Null) => HashMap::new(),
+        Some(order) => serde_json::from_value(order.clone())
+            .map_err(|error| ApiError::request_invalid(format!("ingress_order: {error}")))?,
+    };
+    let route_failover_policy: Option<RouteFailoverPolicy> = match body.get("route_failover_policy")
+    {
+        None | Some(Value::Null) => None,
+        Some(policy) => Some(serde_json::from_value(policy.clone()).map_err(|error| {
+            ApiError::request_invalid(format!("route_failover_policy: {error}"))
+        })?),
+    };
+    let mut request = ApplyRequest::new(profile)
         .with_routing_mode(mode)
         .with_pins(pins)
+        .with_ingress_order(ingress_order)
         .with_allowed_rule_set_hosts(hosts);
+    if let Some(policy) = route_failover_policy {
+        request = request.with_route_failover_policy(policy);
+    }
     Ok(match selected {
         Some(node_id) => request.with_selected_node_id(node_id),
         None => request,
@@ -269,6 +288,16 @@ mod tests {
                 { "node_id": "n1", "endpoint_key": "k2" },
                 { "node_id": "n2", "endpoint_key": "k3" }
             ],
+            "ingress_order": {
+                "n1": ["k2", "k1"]
+            },
+            "route_failover_policy": {
+                "min_dwell_seconds": 90,
+                "recovery_hysteresis_seconds": 180,
+                "handshake_timeout_ms": 2500,
+                "stall_window_seconds": 15,
+                "stall_min_bps": 65536
+            },
             "allowed_rule_set_hosts": ["api.example.com"]
         }))
         .unwrap();
@@ -278,6 +307,17 @@ mod tests {
         assert_eq!(
             request.pins,
             vec![Pin::new("n1", "k2"), Pin::new("n2", "k3")]
+        );
+        assert_eq!(
+            request.ingress_order.get("n1"),
+            Some(&vec!["k2".to_string(), "k1".to_string()])
+        );
+        assert_eq!(
+            request
+                .route_failover_policy
+                .as_ref()
+                .map(|p| p.stall_min_bps),
+            Some(65536)
         );
         assert_eq!(request.allowed_rule_set_hosts, ["api.example.com"]);
     }

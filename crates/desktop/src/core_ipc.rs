@@ -407,6 +407,10 @@ pub(crate) struct ApplyChoices {
     pub selected_node_id: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pins: Vec<crate::IngressPin>,
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub ingress_order: std::collections::HashMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_failover_policy: Option<ppvpn_core::RouteFailoverPolicy>,
 }
 
 impl ApplyChoices {
@@ -414,7 +418,19 @@ impl ApplyChoices {
         Self {
             selected_node_id,
             pins: crate::ingress::records(pins),
+            ingress_order: std::collections::HashMap::new(),
+            route_failover_policy: None,
         }
+    }
+
+    pub(crate) fn with_route_dispatch(
+        mut self,
+        ingress_order: std::collections::HashMap<String, Vec<String>>,
+        route_failover_policy: Option<ppvpn_core::RouteFailoverPolicy>,
+    ) -> Self {
+        self.ingress_order = ingress_order;
+        self.route_failover_policy = route_failover_policy;
+        self
     }
 }
 
@@ -440,6 +456,12 @@ pub(crate) fn profile_request(
     }
     if !choices.pins.is_empty() {
         body["pins"] = json!(choices.pins);
+    }
+    if !choices.ingress_order.is_empty() {
+        body["ingress_order"] = json!(choices.ingress_order);
+    }
+    if let Some(policy) = &choices.route_failover_policy {
+        body["route_failover_policy"] = json!(policy);
     }
     body
 }
@@ -512,6 +534,17 @@ pub(crate) async fn pin_ingress(
     )
     .await
     .map(|_| ())
+}
+
+/// Drains anonymized per-endpoint route telemetry from a core instance.
+pub(crate) async fn drain_route_telemetry(
+    core: &dyn CoreTransport,
+) -> Result<Vec<ppvpn_core::RouteTelemetrySample>, CoreCallError> {
+    let data = core
+        .call("/v1/drain-route-telemetry", json!({}), CALL_TIMEOUT)
+        .await?;
+    serde_json::from_value(data)
+        .map_err(|error| CoreCallError::Transport(format!("decode route telemetry: {error}")))
 }
 
 /// The running instance's cumulative counters, as the engine last read them

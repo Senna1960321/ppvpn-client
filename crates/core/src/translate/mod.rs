@@ -550,6 +550,7 @@ impl Builder {
                 "type": "fallback",
                 "tag": auto,
                 "outbounds": members,
+                "interrupt_exist_connections": false,
                 "url": check.urls,
                 "url_policy": "any",
                 "expected_status": check.expected_status,

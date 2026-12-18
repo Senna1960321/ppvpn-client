@@ -54,6 +54,103 @@ impl Pin {
     }
 }
 
+/// Soft degradation detection and failover hysteresis thresholds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteFailoverPolicy {
+    #[serde(default = "default_min_dwell_seconds")]
+    pub min_dwell_seconds: u64,
+    #[serde(default = "default_recovery_hysteresis_seconds")]
+    pub recovery_hysteresis_seconds: u64,
+    #[serde(default = "default_handshake_timeout_ms")]
+    pub handshake_timeout_ms: u64,
+    #[serde(default = "default_stall_window_seconds")]
+    pub stall_window_seconds: u64,
+    #[serde(default = "default_stall_min_bps")]
+    pub stall_min_bps: u64,
+    /// Per-endpoint RTT threshold in milliseconds (`endpoint_key -> threshold_ms`).
+    #[serde(default)]
+    pub entry_latency_thresholds_ms: HashMap<String, u32>,
+}
+
+const fn default_min_dwell_seconds() -> u64 {
+    90
+}
+
+const fn default_recovery_hysteresis_seconds() -> u64 {
+    180
+}
+
+const fn default_handshake_timeout_ms() -> u64 {
+    2500
+}
+
+const fn default_stall_window_seconds() -> u64 {
+    15
+}
+
+const fn default_stall_min_bps() -> u64 {
+    65_536
+}
+
+/// Default RTT threshold (ms) when a policy does not specify one for an endpoint.
+pub const DEFAULT_ENTRY_LATENCY_THRESHOLD_MS: u32 = 200;
+
+impl Default for RouteFailoverPolicy {
+    fn default() -> Self {
+        Self {
+            min_dwell_seconds: default_min_dwell_seconds(),
+            recovery_hysteresis_seconds: default_recovery_hysteresis_seconds(),
+            handshake_timeout_ms: default_handshake_timeout_ms(),
+            stall_window_seconds: default_stall_window_seconds(),
+            stall_min_bps: default_stall_min_bps(),
+            entry_latency_thresholds_ms: HashMap::new(),
+        }
+    }
+}
+
+impl RouteFailoverPolicy {
+    /// Returns a normalized policy replacing any zero thresholds with safe defaults.
+    pub fn normalized(&self) -> Self {
+        Self {
+            min_dwell_seconds: if self.min_dwell_seconds == 0 {
+                default_min_dwell_seconds()
+            } else {
+                self.min_dwell_seconds
+            },
+            recovery_hysteresis_seconds: if self.recovery_hysteresis_seconds == 0 {
+                default_recovery_hysteresis_seconds()
+            } else {
+                self.recovery_hysteresis_seconds
+            },
+            handshake_timeout_ms: if self.handshake_timeout_ms == 0 {
+                default_handshake_timeout_ms()
+            } else {
+                self.handshake_timeout_ms
+            },
+            stall_window_seconds: if self.stall_window_seconds == 0 {
+                default_stall_window_seconds()
+            } else {
+                self.stall_window_seconds
+            },
+            stall_min_bps: if self.stall_min_bps == 0 {
+                default_stall_min_bps()
+            } else {
+                self.stall_min_bps
+            },
+            entry_latency_thresholds_ms: self.entry_latency_thresholds_ms.clone(),
+        }
+    }
+
+    /// RTT threshold (ms) for `endpoint_key`, falling back to the safe default.
+    pub fn latency_threshold_ms(&self, endpoint_key: &str) -> u32 {
+        self.entry_latency_thresholds_ms
+            .get(endpoint_key)
+            .copied()
+            .filter(|ms| *ms > 0)
+            .unwrap_or(DEFAULT_ENTRY_LATENCY_THRESHOLD_MS)
+    }
+}
+
 /// What `apply` takes: the raw profile and the host-persisted state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -75,6 +172,10 @@ pub struct ApplyRequest {
     /// `pins` still take precedence. Default empty (profile order unchanged).
     #[serde(default)]
     pub ingress_order: HashMap<String, Vec<String>>,
+    /// Optional soft-degradation failover policy supplied by route dispatch.
+    /// When absent, the engine uses safe defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_failover_policy: Option<RouteFailoverPolicy>,
     /// The hosts rule sets may be downloaded from (the API the profile came
     /// from). Default none: nothing is downloaded, only verified cached
     /// copies are used (`RULE_SET_HOST_NOT_PINNED`); when given, every rule
@@ -104,6 +205,10 @@ impl ApplyRequest {
     }
     pub fn with_ingress_order(mut self, ingress_order: HashMap<String, Vec<String>>) -> Self {
         self.ingress_order = ingress_order;
+        self
+    }
+    pub fn with_route_failover_policy(mut self, policy: RouteFailoverPolicy) -> Self {
+        self.route_failover_policy = Some(policy);
         self
     }
     pub fn with_allowed_rule_set_hosts(mut self, hosts: Vec<String>) -> Self {

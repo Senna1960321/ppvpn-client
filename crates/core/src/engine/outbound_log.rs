@@ -136,6 +136,14 @@ impl Inner {
                 None => return,
             }
         };
+        let action = self
+            .route_failover
+            .lock()
+            .expect("route_failover")
+            .on_dial_failed(&failed, Instant::now());
+        if let Some(action) = action {
+            self.execute_failover_action(action).await;
+        }
         let outbound = failed.chain.rsplit('>').next().unwrap_or_default();
         match &through {
             Through::Direct => {

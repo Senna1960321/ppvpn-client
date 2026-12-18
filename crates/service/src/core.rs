@@ -781,6 +781,7 @@ const ALLOWED_PATHS: &[&str] = &[
     "/v1/get-local-proxy-credential",
     "/v1/get-traffic",
     "/v1/get-connections",
+    "/v1/drain-route-telemetry",
     // The system's sleep and wake, as the app hears them (4.7).
     "/v1/sleep",
     "/v1/wake",
@@ -795,6 +796,7 @@ fn call_timeout(path: &str, body: &Value) -> Duration {
         "/v1/get-version"
         | "/v1/get-status"
         | "/v1/get-traffic"
+        | "/v1/drain-route-telemetry"
         | "/v1/get-selected-node"
         | "/v1/sleep"
         | "/v1/wake" => Duration::from_secs(2),
@@ -950,6 +952,12 @@ fn apply_body(
     }
     if !choices.pins.is_empty() {
         body["pins"] = serde_json::json!(choices.pins);
+    }
+    if !choices.ingress_order.is_empty() {
+        body["ingress_order"] = serde_json::json!(choices.ingress_order);
+    }
+    if let Some(policy) = &choices.route_failover_policy {
+        body["route_failover_policy"] = policy.clone();
     }
     body
 }
@@ -1397,6 +1405,7 @@ pub(crate) mod tests {
                 node_id: "n1".into(),
                 endpoint_key: "k2".into(),
             }],
+            ..ApplyChoices::default()
         };
         assert_eq!(
             apply_body(&profile, &[], Some("rules"), &choices),

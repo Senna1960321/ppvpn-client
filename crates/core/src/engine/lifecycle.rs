@@ -18,7 +18,8 @@ use crate::profile::Profile;
 use crate::request::{
     validate_request, ApplyRequest, ApplyResult, ClearedPin, PinClearReason, SwitchKind,
 };
-use crate::runtime::{GroupSwitch, RuntimeState};
+use crate::route_failover::{FailoverAction, NodeFailoverTopology};
+use crate::runtime::{ConnectionRecordSample, GroupSwitch, RuntimeState};
 use crate::status::{FatalReason, TunRouting};
 use crate::translate::{self, Translation, SELECTED_TAG};
 
@@ -181,6 +182,11 @@ impl Inner {
         }
 
         let ingress_order = effective_ingress_order(&profile, &request.ingress_order);
+        let route_failover_policy = request
+            .route_failover_policy
+            .clone()
+            .unwrap_or_default()
+            .normalized();
 
         // The dedupe key against the live values, select, pin and ingress
         // order included, and the hosts rule sets may come from (a new list
@@ -195,6 +201,21 @@ impl Inner {
                     && a.ingress_order == ingress_order
             });
         if unchanged {
+            // Update soft-degradation failover policy in place without
+            // rebuilding Sail if only thresholds changed.
+            let mut live = self.live();
+            if let Some(applied) = live.applied.as_mut() {
+                if applied.route_failover_policy != route_failover_policy {
+                    applied.route_failover_policy = route_failover_policy.clone();
+                    let topologies = failover_topologies(&applied.translation);
+                    let pins_clone = applied.pins.clone();
+                    drop(live);
+                    self.route_failover
+                        .lock()
+                        .expect("route_failover")
+                        .configure(route_failover_policy, topologies, pins_clone);
+                }
+            }
             // Nothing done, nothing sent; the result still tells the host
             // what its persisted selection and pins should be.
             return Ok(ApplyResult {
@@ -277,6 +298,9 @@ impl Inner {
 
         let revision = profile.revision.clone();
         self.log.span().in_scope(|| log_ingress_tls(&profile));
+        let failover_topos = failover_topologies(&translation);
+        let failover_pins = pins.clone();
+        let failover_policy = route_failover_policy.clone();
         {
             let mut live = self.live();
             live.applied = Some(Applied {
@@ -285,6 +309,7 @@ impl Inner {
                 selected: selected.clone(),
                 pins,
                 ingress_order,
+                route_failover_policy,
                 translation,
             });
             self.settle(&mut live);
@@ -301,6 +326,16 @@ impl Inner {
                     reason: pin.reason,
                 });
             }
+        }
+        let has_multi_ingress = !failover_topos.is_empty();
+        self.route_failover
+            .lock()
+            .expect("route_failover")
+            .configure(failover_policy, failover_topos, failover_pins);
+        if running.is_some() {
+            self.runtime.set_record_interval(
+                has_multi_ingress.then_some(std::time::Duration::from_secs(5)),
+            );
         }
         self.activate_rule_sets(rule_sets, request.allowed_rule_set_hosts)
             .await;
@@ -398,19 +433,32 @@ impl Inner {
         }
         self.kernel_started();
         let replaced_routes = self.runtime.replaced_routes();
-        let run = {
+        let (run, has_multi_ingress) = {
             let mut live = self.live();
             live.running = true;
             live.run += 1;
             live.replaced_routes = replaced_routes;
             live.local_proxy_unavailable = self.local_proxy_left_out();
+            let mut has_multi = false;
             if let Some(applied) = live.applied.as_mut() {
                 applied.translation = translation;
+                let topos = failover_topologies(&applied.translation);
+                has_multi = !topos.is_empty();
+                self.route_failover
+                    .lock()
+                    .expect("route_failover")
+                    .configure(
+                        applied.route_failover_policy.clone(),
+                        topos,
+                        applied.pins.clone(),
+                    );
             }
             self.settle(&mut live);
             self.publish(Event::CoreStarted { at: now() });
-            live.local_proxy_unavailable.then_some(live.run)
+            (live.local_proxy_unavailable.then_some(live.run), has_multi)
         };
+        self.runtime
+            .set_record_interval(has_multi_ingress.then_some(std::time::Duration::from_secs(5)));
         if let Some(run) = run {
             self.retry_local_proxy(run);
         }
@@ -441,6 +489,11 @@ impl Inner {
             return Err(error);
         }
         self.cleanup_linux_tun_best_effort();
+        self.runtime.set_record_interval(None);
+        self.route_failover
+            .lock()
+            .expect("route_failover")
+            .reset_runtime_state();
         self.network_stopped();
         self.local_proxy_stopped();
         let mut live = self.live();
@@ -503,25 +556,112 @@ impl Inner {
         let groups = self.runtime.groups().await;
         let traffic = self.runtime.traffic().await;
         let connections = self.runtime.connections().await;
-        let mut live = self.live();
-        if !live.running || live.run != run {
+        let mut failover_actions = Vec::new();
+        {
+            let mut live = self.live();
+            if !live.running || live.run != run {
+                return;
+            }
+            if let Ok(groups) = groups {
+                failover_actions = self
+                    .route_failover
+                    .lock()
+                    .expect("route_failover")
+                    .on_groups_snapshot(&groups, Instant::now());
+                live.groups = groups.into_iter().map(|g| (g.tag.clone(), g)).collect();
+            }
+            if let Ok(traffic) = traffic {
+                live.traffic = traffic;
+                live.traffic_at = Some(now());
+            }
+            if let Ok(connections) = connections {
+                live.connections = connections;
+            }
+        }
+        for action in failover_actions {
+            self.execute_failover_action(action).await;
+        }
+    }
+
+    /// Executes a failover or recovery action decided by [`RouteFailoverTracker`].
+    pub(super) async fn execute_failover_action(&self, action: FailoverAction) {
+        match action {
+            FailoverAction::SelectBackup {
+                node_id,
+                group_tag,
+                member_tag,
+                endpoint_key,
+                previous_endpoint_key,
+            } => {
+                if let Err(e) = self.runtime.select(&group_tag, &member_tag).await {
+                    tracing::debug!(
+                        node_id = %node_id,
+                        group = %group_tag,
+                        member = %member_tag,
+                        error = %e,
+                        "soft failover select failed"
+                    );
+                    return;
+                }
+                let at = now();
+                let mut live = self.live();
+                if !live.running {
+                    return;
+                }
+                live.switched.insert(
+                    node_id.clone(),
+                    Switched {
+                        previous_endpoint_key: previous_endpoint_key.clone(),
+                        at,
+                    },
+                );
+                self.publish(Event::NodeIngressSwitched {
+                    at,
+                    node_id,
+                    endpoint_key,
+                    previous_endpoint_key,
+                });
+            }
+            FailoverAction::Unfix {
+                node_id,
+                group_tag,
+                recovered_primary,
+            } => {
+                if let Err(e) = self.runtime.unfix(&group_tag).await {
+                    tracing::debug!(
+                        node_id = %node_id,
+                        group = %group_tag,
+                        recovered_primary,
+                        error = %e,
+                        "soft failover unfix failed"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Handles one `Kinds::CONNECTION` interim or closed record.
+    async fn on_connection_record(&self, sample: ConnectionRecordSample) {
+        if !self.live().running {
             return;
         }
-        if let Ok(groups) = groups {
-            live.groups = groups.into_iter().map(|g| (g.tag.clone(), g)).collect();
-        }
-        if let Ok(traffic) = traffic {
-            live.traffic = traffic;
-            live.traffic_at = Some(now());
-        }
-        if let Ok(connections) = connections {
-            live.connections = connections;
+        let action = self
+            .route_failover
+            .lock()
+            .expect("route_failover")
+            .on_connection_record(&sample, Instant::now());
+        if let Some(action) = action {
+            self.execute_failover_action(action).await;
         }
     }
 
     /// A group moved: a node's fallback group failing over (not pinned) is
     /// `NodeIngressSwitched`.
     async fn on_switch(&self, switch: GroupSwitch) {
+        self.route_failover
+            .lock()
+            .expect("route_failover")
+            .on_group_switched(&switch.group, &switch.to);
         self.refresh().await;
         let mut live = self.live();
         if !live.running {
@@ -715,6 +855,7 @@ pub(super) fn spawn_watcher(inner: &Arc<Inner>) -> Option<JoinHandle<()>> {
     let mut states = inner.runtime.states();
     let mut networks = inner.runtime.network_changes();
     let mut failures = inner.runtime.dial_failures();
+    let mut conn_records = inner.runtime.connection_records();
     let mut systems = inner.runtime.system_changes();
     // Routed connections and DNS exchanges only at debug: sail builds them
     // only for a subscriber, and only the debug lines use them.
@@ -725,6 +866,7 @@ pub(super) fn spawn_watcher(inner: &Arc<Inner>) -> Option<JoinHandle<()>> {
     Some(handle.spawn(async move {
         let mut switches_open = true;
         let mut failures_open = true;
+        let mut conn_records_open = true;
         let mut systems_open = true;
         loop {
             tokio::select! {
@@ -741,6 +883,13 @@ pub(super) fn spawn_watcher(inner: &Arc<Inner>) -> Option<JoinHandle<()>> {
                         inner.on_dial_failed(failed).await;
                     }
                     None => failures_open = false,
+                },
+                record = conn_records.recv(), if conn_records_open => match record {
+                    Some(record) => {
+                        let Some(inner) = weak.upgrade() else { return };
+                        inner.on_connection_record(record).await;
+                    }
+                    None => conn_records_open = false,
                 },
                 changed = systems.recv(), if systems_open => match changed {
                     Some(changed) => {
@@ -794,6 +943,37 @@ pub(super) fn spawn_watcher(inner: &Arc<Inner>) -> Option<JoinHandle<()>> {
             }
         }
     }))
+}
+
+/// Builds per-node fallback group topologies from `translation` for
+/// [`RouteFailoverTracker`].
+fn failover_topologies(translation: &Translation) -> Vec<NodeFailoverTopology> {
+    let mut out = Vec::new();
+    for (node_tag, group_tag) in &translation.groups {
+        let Some(node_id) = translation.outbound_nodes.get(node_tag) else {
+            continue;
+        };
+        let Some(member_tags) = translation.members.get(node_tag) else {
+            continue;
+        };
+        let members: Vec<(String, String)> = member_tags
+            .iter()
+            .filter_map(|tag| {
+                translation
+                    .ingress_keys
+                    .get(tag)
+                    .map(|key| (tag.clone(), key.clone()))
+            })
+            .collect();
+        if members.len() >= 2 {
+            out.push(NodeFailoverTopology {
+                node_id: node_id.clone(),
+                group_tag: group_tag.clone(),
+                members,
+            });
+        }
+    }
+    out
 }
 
 /// Normalizes a requested per-node `ingress_order` against `profile` into a

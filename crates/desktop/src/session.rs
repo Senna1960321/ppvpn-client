@@ -751,6 +751,7 @@ impl Client {
             crate::saved_profile::remove(&self.config.data_dir);
         }
         self.spawn_refresh_loop(session, Duration::ZERO);
+        self.spawn_route_dispatch_tasks(session);
     }
 
     /// Puts the profile an earlier run saved in place at launch, until the
@@ -788,6 +789,7 @@ impl Client {
                 "saved profile: revision {} in use until the backend serves one",
                 saved.revision
             );
+            self.sync_route_dispatch_from_cache(session);
             self.on_profile_changed();
         }
     }
@@ -857,6 +859,7 @@ impl Client {
             self.deliver_snapshots();
         }
         self.set_connection_detail(crate::ConnectionDetail::default());
+        self.clear_route_dispatch(true);
         self.on_session_ended();
         true
     }
@@ -1136,7 +1139,13 @@ impl Client {
         }
         tracing::info!("team switch: switched to team {team_id}");
         self.restart_notification_loop(session);
-        self.fetch_profile(session, true).await
+        self.clear_route_dispatch(false);
+        self.spawn_route_dispatch_tasks(session);
+        let result = self.fetch_profile(session, true).await;
+        if result.is_ok() {
+            self.trigger_route_dispatch_refresh();
+        }
+        result
     }
 
     pub(crate) async fn refresh_profile_now(&self) -> Result<(), ClientError> {
@@ -1407,6 +1416,10 @@ impl Client {
         let nodes = self.profile_nodes();
         self.prune_ingress_pins(&nodes);
         drop(settings);
+        let cache_fresh = self.sync_route_dispatch_from_cache(session);
+        if !cache_fresh {
+            self.trigger_route_dispatch_refresh();
+        }
         // A failed standard core gets another attempt on every refresh (manual
         // or the 5-minute loop), even when the profile is unchanged.
         if changed || standard_failed {

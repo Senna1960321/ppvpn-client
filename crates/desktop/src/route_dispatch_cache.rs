@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use ppvpn_account::profile::NodeView;
 use ppvpn_account::route_dispatch::RouteDispatchResponse;
 use serde::{Deserialize, Serialize};
@@ -56,23 +57,49 @@ impl CachedRouteDispatch {
     /// Projects `[primary, ...backups]` onto `profile_nodes`, keeping only
     /// known `endpoint_key` values in deduplicated order and flagging any
     /// unknown node or endpoint so the caller can refresh `proxy-profile`.
+    #[cfg(test)]
     pub(crate) fn ordered_ingress_keys(&self, profile_nodes: &[NodeView]) -> OrderedIngressPlan {
-        let by_node_id: HashMap<&str, &NodeView> = profile_nodes
+        let known: HashMap<&str, HashSet<&str>> = profile_nodes
             .iter()
-            .map(|node| (node.id.as_str(), node))
+            .map(|node| {
+                let keys = node
+                    .replicas
+                    .iter()
+                    .map(|replica| replica.endpoint_key.as_str())
+                    .collect();
+                (node.id.as_str(), keys)
+            })
             .collect();
+        self.project_onto(&known)
+    }
+
+    /// Projects `[primary, ...backups]` onto desktop [`crate::Node`] entries.
+    pub(crate) fn ordered_ingress_keys_for_nodes(
+        &self,
+        nodes: &[crate::Node],
+    ) -> OrderedIngressPlan {
+        let known: HashMap<&str, HashSet<&str>> = nodes
+            .iter()
+            .map(|node| {
+                let keys = node
+                    .replicas
+                    .iter()
+                    .map(|replica| replica.endpoint_key.as_str())
+                    .collect();
+                (node.id.as_str(), keys)
+            })
+            .collect();
+        self.project_onto(&known)
+    }
+
+    fn project_onto(&self, known_by_node: &HashMap<&str, HashSet<&str>>) -> OrderedIngressPlan {
         let mut plan = OrderedIngressPlan::default();
 
         for instance in &self.dispatch.instances {
-            let Some(node) = by_node_id.get(instance.node_id.as_str()) else {
+            let Some(known_keys) = known_by_node.get(instance.node_id.as_str()) else {
                 plan.has_unknown_endpoint = true;
                 continue;
             };
-            let known_keys: HashSet<&str> = node
-                .replicas
-                .iter()
-                .map(|replica| replica.endpoint_key.as_str())
-                .collect();
             let mut seen = HashSet::new();
             let mut ordered = Vec::new();
             let candidates = std::iter::once(instance.primary.endpoint_key.as_str()).chain(
@@ -91,7 +118,7 @@ impl CachedRouteDispatch {
                 }
             }
             if !ordered.is_empty() {
-                plan.ingress_order.insert(node.id.clone(), ordered);
+                plan.ingress_order.insert(instance.node_id.clone(), ordered);
             }
         }
         plan

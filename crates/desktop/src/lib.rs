@@ -39,7 +39,7 @@ mod monitor;
 mod notifications;
 mod push_shown;
 mod reachability;
-#[allow(dead_code)]
+mod route_dispatch;
 mod route_dispatch_cache;
 mod routing;
 mod saved_profile;
@@ -616,6 +616,10 @@ pub struct Client {
     routing: routing::RoutingModeCell,
     /// Ingress pins, shared with both cores (`snapshot.ingress_pins`).
     ingress_pins: ingress::PinsCell,
+    /// Ordered ingress map and failover policy shared with all cores.
+    route_dispatch_cell: route_dispatch::RouteDispatchCell,
+    /// Route dispatch cache/refresh/reporting controller.
+    route_dispatch_ctrl: Mutex<route_dispatch::RouteDispatchController>,
     /// Both modes' states, folded into `snapshot.connection`.
     connection: Mutex<connection::ConnectionParts>,
     /// Serialises mode switches, including disconnect and reconnect.
@@ -884,6 +888,7 @@ impl Client {
     /// call before the app quits. Blocks for at most ~10 seconds. Enhanced
     /// mode is not resumed on the next launch.
     pub fn shutdown(&self) {
+        self.clear_route_dispatch(false);
         self.shutdown_cores();
     }
 }
@@ -947,6 +952,7 @@ impl Client {
         };
         let routing = routing::RoutingModeCell::new(snapshot.routing_mode);
         let ingress_pins = ingress::PinsCell::new(ingress::load(&config.data_dir));
+        let route_dispatch_cell = route_dispatch::RouteDispatchCell::default();
         let client = Arc::new_cyclic(|this| {
             let (standard, enhanced, compat) = cores::build_cores(
                 &config,
@@ -956,9 +962,16 @@ impl Client {
                 writer,
                 routing.clone(),
                 ingress_pins.clone(),
+                route_dispatch_cell.clone(),
                 this,
             );
-            let tunnel = cores::build_tunnel(&config, routing.clone(), ingress_pins.clone(), this);
+            let tunnel = cores::build_tunnel(
+                &config,
+                routing.clone(),
+                ingress_pins.clone(),
+                route_dispatch_cell.clone(),
+                this,
+            );
             Self {
                 config,
                 platform,
@@ -976,6 +989,8 @@ impl Client {
                 compat,
                 routing,
                 ingress_pins,
+                route_dispatch_cell,
+                route_dispatch_ctrl: Mutex::default(),
                 connection: Mutex::new(connection::ConnectionParts::default()),
                 mode_switch: tokio::sync::Mutex::new(()),
                 settings_change: tokio::sync::Mutex::new(()),

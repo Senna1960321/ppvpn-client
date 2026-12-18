@@ -230,6 +230,10 @@ pub struct ApplyChoices {
     pub selected_node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pins: Vec<IngressPin>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub ingress_order: std::collections::HashMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_failover_policy: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

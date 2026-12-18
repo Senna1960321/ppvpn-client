@@ -35,9 +35,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::{
-    AsyncReadWrite, Datagram, DialFailed, DnsExchange, GroupInfo, GroupSwitch, MemberInfo,
-    NetworkChange, NetworkSnapshot, ReloadReport, Routed, Runtime, RuntimeConnection, RuntimeError,
-    RuntimeState, RuntimeTraffic, SystemChange, Target,
+    AsyncReadWrite, ConnectionRecordSample, Datagram, DialFailed, DnsExchange, GroupInfo,
+    GroupSwitch, MemberInfo, NetworkChange, NetworkSnapshot, ReloadReport, Routed, Runtime,
+    RuntimeConnection, RuntimeError, RuntimeState, RuntimeTraffic, SystemChange, Target,
 };
 use crate::logfmt;
 use crate::types::{Leftover, LeftoverKind};
@@ -49,6 +49,8 @@ const SWITCH_BUFFER: usize = 256;
 /// Dial failures that wait for the Engine before new ones are dropped
 /// (sail already folds a chain's failures into one with a count).
 const DIAL_BUFFER: usize = 256;
+/// Connection records that wait for the Engine before new ones are dropped.
+const CONNECTION_RECORD_BUFFER: usize = 512;
 /// Routed connections that wait for the Engine before new ones are dropped.
 const ROUTE_BUFFER: usize = 1024;
 /// DNS exchanges that wait for the Engine before new ones are dropped
@@ -70,6 +72,7 @@ pub(crate) struct SailRuntime {
     switch_tx: mpsc::Sender<GroupSwitch>,
     members: Members,
     failures: Mutex<Option<mpsc::Receiver<DialFailed>>>,
+    connection_records: Mutex<Option<mpsc::Receiver<ConnectionRecordSample>>>,
     systems: Mutex<Option<mpsc::Receiver<SystemChange>>>,
     /// The routes' follower, started by the first `routes()`.
     route_task: Mutex<Option<JoinHandle<()>>>,
@@ -139,6 +142,12 @@ impl SailRuntime {
         let (dial_tx, dial_rx) = mpsc::channel(DIAL_BUFFER);
         tasks.push(tokio::spawn(follow_dials(instance.clone(), dial_tx)));
 
+        let (conn_tx, conn_rx) = mpsc::channel(CONNECTION_RECORD_BUFFER);
+        tasks.push(tokio::spawn(follow_connection_records(
+            instance.clone(),
+            conn_tx,
+        )));
+
         let (system_tx, system_rx) = mpsc::channel(SYSTEM_BUFFER);
         tasks.push(tokio::spawn(follow_system(instance.clone(), system_tx)));
 
@@ -173,6 +182,7 @@ impl SailRuntime {
             switch_tx,
             members,
             failures: Mutex::new(Some(dial_rx)),
+            connection_records: Mutex::new(Some(conn_rx)),
             systems: Mutex::new(Some(system_rx)),
             route_task: Mutex::new(None),
             dns_task: Mutex::new(None),
@@ -487,6 +497,39 @@ async fn follow_dials(instance: Instance, tx: mpsc::Sender<DialFailed>) {
     }
 }
 
+/// sail's per-connection interim and closed records (`Kinds::CONNECTION`).
+async fn follow_connection_records(instance: Instance, tx: mpsc::Sender<ConnectionRecordSample>) {
+    let mut events = Box::pin(instance.events(embed::Kinds::CONNECTION));
+    while let Some(event) = events.next().await {
+        if let embed::Event::ConnectionRecord(record) = event {
+            let run_ms = record
+                .run
+                .duration_since(UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let is_closed = matches!(record.kind, embed::RecordKind::Closed(_));
+            let is_write_stall = matches!(
+                record.kind,
+                embed::RecordKind::Closed(embed::End::WriteStall)
+            );
+            let outcome_ok = matches!(record.outcome, Some(embed::Outcome::Ok));
+            let outcome_dial_failed = matches!(record.outcome, Some(embed::Outcome::DialFailed));
+            let _ = tx.try_send(ConnectionRecordSample {
+                id: record.id,
+                run_ms,
+                chain: record.chain.clone(),
+                up_total: record.up_total,
+                down_total: record.down_total,
+                at: record.at,
+                is_closed,
+                is_write_stall,
+                outcome_ok,
+                outcome_dial_failed,
+            });
+        }
+    }
+}
+
 /// sail's kind of what someone else changed, by its name in lower case
 /// (sail's `LeftKind` has none of its own).
 fn system_kind(kind: embed::LeftKind) -> &'static str {
@@ -536,6 +579,9 @@ fn member(tag: &str, outbounds: &HashMap<String, embed::OutboundInfo>) -> Member
     MemberInfo {
         tag: tag.into(),
         alive: last.map(|d| d.delay.is_some()),
+        delay_ms: last
+            .and_then(|d| d.delay)
+            .map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)),
         last_check: last.map(|d| d.time),
         consecutive_failures: history
             .iter()
@@ -756,6 +802,18 @@ impl Runtime for SailRuntime {
             .expect("failures")
             .take()
             .expect("dial_failures is taken once")
+    }
+
+    fn connection_records(&self) -> mpsc::Receiver<ConnectionRecordSample> {
+        self.connection_records
+            .lock()
+            .expect("connection_records")
+            .take()
+            .expect("connection_records is taken once")
+    }
+
+    fn set_record_interval(&self, every: Option<Duration>) {
+        self.instance.set_record_interval(every);
     }
 
     async fn traffic(&self) -> Result<RuntimeTraffic, RuntimeError> {

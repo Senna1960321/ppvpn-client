@@ -50,6 +50,7 @@ pub(crate) struct TunnelConfig {
     pub rule_set_hosts: Vec<String>,
     pub routing: crate::routing::RoutingModeCell,
     pub ingress_pins: crate::ingress::PinsCell,
+    pub route_dispatch: crate::route_dispatch::RouteDispatchCell,
     pub selection: crate::session::SelectionSource,
 }
 
@@ -239,6 +240,17 @@ impl TunnelMode {
         core_ipc::get_traffic(&self.inner.transport).await.ok()
     }
 
+    /// Drains anonymized per-endpoint route telemetry from the running tunnel
+    /// engine.
+    pub(crate) async fn drain_route_telemetry(&self) -> Vec<ppvpn_core::RouteTelemetrySample> {
+        if !self.inner.is_on() {
+            return Vec::new();
+        }
+        core_ipc::drain_route_telemetry(&self.inner.transport)
+            .await
+            .unwrap_or_default()
+    }
+
     /// App exit: the tunnel outlives the app, so only the watch ends.
     pub(crate) fn shutdown(&self) {
         self.inner.with_data(|data| {
@@ -294,7 +306,9 @@ impl Inner {
     }
 
     fn choices(&self) -> ApplyChoices {
+        let rd = self.config.route_dispatch.get();
         ApplyChoices::new(self.config.selection.get(), &self.config.ingress_pins.get())
+            .with_route_dispatch(rd.ingress_order, rd.policy)
     }
 
     async fn apply_profile(&self, profile: &Profile) -> Result<(), CoreCallError> {
@@ -574,6 +588,7 @@ mod tests {
                 rule_set_hosts: vec!["www.example.com".into()],
                 routing: Default::default(),
                 ingress_pins: Default::default(),
+                route_dispatch: Default::default(),
                 selection: crate::session::SelectionSource::new(|| Some("hk".into())),
             },
             Arc::new(move |state: EnhancedState| seen.lock().unwrap().push(state.phase)),

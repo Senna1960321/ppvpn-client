@@ -18,6 +18,7 @@ pub mod mobile;
 mod probe;
 pub(crate) mod profile;
 pub mod request;
+pub mod route_failover;
 mod rulesets;
 mod runtime;
 mod state_dir;
@@ -36,8 +37,10 @@ pub use error::{codes, Error};
 pub use event::{Event, EventItem, EventKind, EventReceiver, LogReceiver};
 pub use mobile::{tun_settings, NetworkKind, NetworkState, TunSettings};
 pub use request::{
-    ApplyRequest, ApplyResult, ClearedPin, Pin, PinClearReason, RoutingMode, SwitchKind,
+    ApplyRequest, ApplyResult, ClearedPin, Pin, PinClearReason, RouteFailoverPolicy, RoutingMode,
+    SwitchKind,
 };
+pub use route_failover::RouteTelemetrySample;
 pub use status::{
     CredentialsResetReason, DegradedReason, EngineState, FatalReason, IngressHealth, IngressStatus,
     LocalProxyStatus, NodeStatus, RuleSetStatus, Status, SystemProxyStatus, TunRouting,

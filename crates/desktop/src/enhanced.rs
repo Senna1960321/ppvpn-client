@@ -260,6 +260,8 @@ pub(crate) struct EnhancedConfig {
     /// Ingress pins, sent with every Connect / UpdateProfile (shared with
     /// the client).
     pub ingress_pins: crate::ingress::PinsCell,
+    /// Ordered ingress map and failover policy (shared with the client).
+    pub route_dispatch: crate::route_dispatch::RouteDispatchCell,
     /// The selected node, sent with every Connect / UpdateProfile (the
     /// client's).
     pub selection: crate::session::SelectionSource,
@@ -274,6 +276,7 @@ impl EnhancedConfig {
             reinstall_rejecting_service: cfg!(target_os = "macos"),
             routing: Default::default(),
             ingress_pins: Default::default(),
+            route_dispatch: Default::default(),
             selection: Default::default(),
         }
     }
@@ -1242,6 +1245,25 @@ impl Enhanced {
         core_ipc::get_traffic(&core).await.ok()
     }
 
+    /// Drains anonymized per-endpoint route telemetry from the enhanced core
+    /// while it is on.
+    pub(crate) async fn drain_route_telemetry(&self) -> Vec<ppvpn_core::RouteTelemetrySample> {
+        let machine = self.inner.with_data(|data| data.machine.clone());
+        if machine.phase != ConnectionPhase::On {
+            return Vec::new();
+        }
+        let Some(session) = machine.session() else {
+            return Vec::new();
+        };
+        let core = ServiceCoreTransport {
+            service: self.inner.service.clone(),
+            session,
+        };
+        core_ipc::drain_route_telemetry(&core)
+            .await
+            .unwrap_or_default()
+    }
+
     /// Releases the service session and stops background loops; call before
     /// the app quits. Enhanced mode is not resumed on the next launch.
     pub(crate) async fn shutdown(&self) {
@@ -1340,7 +1362,9 @@ impl Inner {
 
     /// The selection and the pins every Connect / UpdateProfile carries.
     fn choices(&self) -> core_ipc::ApplyChoices {
+        let rd = self.config.route_dispatch.get();
         core_ipc::ApplyChoices::new(self.config.selection.get(), &self.config.ingress_pins.get())
+            .with_route_dispatch(rd.ingress_order, rd.policy)
     }
 
     /// Takes one automatic reconnect for broken TUN routing from the budget
@@ -4673,6 +4697,7 @@ mod tests {
             reinstall_rejecting_service,
             routing: Default::default(),
             ingress_pins: Default::default(),
+            route_dispatch: Default::default(),
             selection: crate::session::SelectionSource::new({
                 let selection = selection.clone();
                 move || selection.lock().unwrap().clone()

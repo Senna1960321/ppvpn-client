@@ -115,6 +115,8 @@ struct Inner {
     /// Set when `shutdown` begins: rule set downloads under way give up.
     closing: rule_sets::Closing,
     rule_set_inputs: Mutex<rule_sets::RuleSetInputs>,
+    /// Soft-degradation ingress failover state machine and 60s telemetry window.
+    route_failover: Mutex<crate::route_failover::RouteFailoverTracker>,
 }
 
 impl Drop for Inner {
@@ -234,6 +236,7 @@ impl Engine {
             fatal: fatal::FatalCleanup::default(),
             rule_sets: rule_sets::manager(&config, weak.clone(), rule_set_options),
             rule_set_inputs: Mutex::default(),
+            route_failover: Mutex::default(),
             closing: rule_sets::Closing::default(),
             tun: tun::TunState::new(&config),
             network: network::NetworkState::default(),
@@ -478,6 +481,16 @@ impl Engine {
                 started_at: DateTime::<Utc>::from(c.started),
             })
             .collect()
+    }
+
+    /// Drains anonymized per-endpoint route telemetry aggregated since the
+    /// previous drain (strictly zero IP/PII).
+    pub fn drain_route_telemetry(&self) -> Vec<crate::route_failover::RouteTelemetrySample> {
+        self.inner
+            .route_failover
+            .lock()
+            .expect("route_failover")
+            .drain_telemetry(now())
     }
 
     /// Versions; hosts show them in diagnostics.

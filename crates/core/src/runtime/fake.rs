@@ -69,6 +69,11 @@ pub(crate) struct FakeRuntime {
         mpsc::Sender<DialFailed>,
         Mutex<Option<mpsc::Receiver<DialFailed>>>,
     ),
+    connection_records_seen: (
+        mpsc::Sender<ConnectionRecordSample>,
+        Mutex<Option<mpsc::Receiver<ConnectionRecordSample>>>,
+    ),
+    record_interval: Mutex<Option<Duration>>,
     routes_seen: (mpsc::Sender<Routed>, Mutex<Option<mpsc::Receiver<Routed>>>),
     dns_seen: (
         mpsc::Sender<DnsExchange>,
@@ -115,6 +120,7 @@ impl Default for FakeRuntime {
         let (switch_tx, switch_rx) = mpsc::channel(64);
         let (log_tx, log_rx) = mpsc::channel(LOG_CAPACITY);
         let (dial_tx, dial_rx) = mpsc::channel(64);
+        let (conn_tx, conn_rx) = mpsc::channel(128);
         let (route_tx, route_rx) = mpsc::channel(64);
         let (dns_tx, dns_rx) = mpsc::channel(64);
         let (system_tx, system_rx) = mpsc::channel(64);
@@ -134,6 +140,8 @@ impl Default for FakeRuntime {
             switches: (switch_tx, Mutex::new(Some(switch_rx))),
             logs: (log_tx, Mutex::new(Some(log_rx))),
             failures_seen: (dial_tx, Mutex::new(Some(dial_rx))),
+            connection_records_seen: (conn_tx, Mutex::new(Some(conn_rx))),
+            record_interval: Mutex::new(None),
             routes_seen: (route_tx, Mutex::new(Some(route_rx))),
             dns_seen: (dns_tx, Mutex::new(Some(dns_rx))),
             systems_seen: (system_tx, Mutex::new(Some(system_rx))),
@@ -266,6 +274,7 @@ impl FakeRuntime {
                     .map(|tag| MemberInfo {
                         tag,
                         alive: None,
+                        delay_ms: None,
                         last_check: None,
                         consecutive_failures: 0,
                     })
@@ -604,6 +613,19 @@ impl Runtime for FakeRuntime {
             .expect("taken once")
     }
 
+    fn connection_records(&self) -> mpsc::Receiver<ConnectionRecordSample> {
+        self.connection_records_seen
+            .1
+            .lock()
+            .unwrap()
+            .take()
+            .expect("taken once")
+    }
+
+    fn set_record_interval(&self, every: Option<Duration>) {
+        *self.record_interval.lock().unwrap() = every;
+    }
+
     async fn traffic(&self) -> Result<RuntimeTraffic, RuntimeError> {
         self.traffic_reads.fetch_add(1, Ordering::Relaxed);
         self.running()?;
@@ -805,6 +827,7 @@ mod tests {
                 .map(|m| MemberInfo {
                     tag: (*m).into(),
                     alive: None,
+                    delay_ms: None,
                     last_check: None,
                     consecutive_failures: 0,
                 })

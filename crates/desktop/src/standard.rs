@@ -114,6 +114,8 @@ pub(crate) struct StandardSettings {
     /// Sent with every `apply-profile`.
     pub ingress_pins: PinsCell,
     /// Sent with every `apply-profile`.
+    pub route_dispatch: crate::route_dispatch::RouteDispatchCell,
+    /// Sent with every `apply-profile`.
     pub selection: SelectionSource,
     /// Told when a new engine reports [`Launched::credentials_reset`].
     pub on_credentials_reset: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -132,6 +134,8 @@ struct Running {
     applied_revision: Option<String>,
     /// `routing_mode` `applied_revision` was applied with.
     applied_mode: Option<RoutingMode>,
+    /// Route dispatch order/policy `applied_revision` was applied with.
+    applied_route_dispatch: crate::route_dispatch::AppliedRouteDispatch,
     started: bool,
     stop: Option<oneshot::Sender<()>>,
     supervisor: Option<JoinHandle<()>>,
@@ -365,7 +369,8 @@ impl Inner {
                 slot.running = Some(running);
             }
         }
-        let Some((transport, hosts, applied, applied_mode, mode, started)) =
+        let route_dispatch = self.settings.route_dispatch.get();
+        let Some((transport, hosts, applied, applied_mode, applied_route_dispatch, mode, started)) =
             self.slot.lock().ok().and_then(|slot| {
                 slot.running.as_ref().map(|r| {
                     (
@@ -373,6 +378,7 @@ impl Inner {
                         r.rule_set_hosts.clone(),
                         r.applied_revision.clone(),
                         r.applied_mode,
+                        r.applied_route_dispatch.clone(),
                         Some(self.settings.routing.get()),
                         r.started,
                     )
@@ -384,7 +390,10 @@ impl Inner {
                 "STANDARD_CORE_EXITED",
             )));
         };
-        if started && applied.as_deref() == Some(desired.revision.as_str()) && applied_mode == mode
+        if started
+            && applied.as_deref() == Some(desired.revision.as_str())
+            && applied_mode == mode
+            && applied_route_dispatch == route_dispatch
         {
             self.publish(StandardState::Ready {
                 revision: desired.revision,
@@ -399,6 +408,10 @@ impl Inner {
         let choices = ApplyChoices::new(
             self.settings.selection.get(),
             &self.settings.ingress_pins.get(),
+        )
+        .with_route_dispatch(
+            route_dispatch.ingress_order.clone(),
+            route_dispatch.policy.clone(),
         );
         if let Err(error) = core_ipc::apply_profile(
             transport.as_ref(),
@@ -439,6 +452,7 @@ impl Inner {
                 running.started = true;
                 running.applied_revision = Some(desired.revision.clone());
                 running.applied_mode = mode;
+                running.applied_route_dispatch = route_dispatch;
             }
         }
         self.publish(StandardState::Ready {
@@ -476,6 +490,7 @@ impl Inner {
             rule_set_hosts: launched.rule_set_hosts,
             applied_revision: None,
             applied_mode: None,
+            applied_route_dispatch: crate::route_dispatch::AppliedRouteDispatch::default(),
             started: false,
             stop: Some(launched.stop),
             supervisor: Some(supervisor),

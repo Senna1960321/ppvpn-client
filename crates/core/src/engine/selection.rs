@@ -86,11 +86,16 @@ impl Inner {
                 Some(key) => applied.pins.insert(node_id.to_owned(), key.to_owned()),
                 None => applied.pins.remove(node_id),
             };
+            let updated_pins = applied.pins.clone();
             self.publish(Event::NodeIngressPinned {
                 at: now(),
                 node_id: node_id.to_owned(),
                 endpoint_key: endpoint_key.unwrap_or_default().to_owned(),
             });
+            self.route_failover
+                .lock()
+                .expect("route_failover")
+                .set_pins(updated_pins);
         }
         self.sync_pinned_checks();
         self.refresh().await;

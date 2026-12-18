@@ -1283,6 +1283,14 @@ fn ingress_order_reorders_fallback_group_appends_unlisted_and_keeps_manual_pin_p
         outbound(&base_cfg, &tag_auto)["outbounds"],
         json!([tag_9001, tag_9002])
     );
+    assert_eq!(
+        outbound(&base_cfg, &tag_auto)["interrupt_exist_connections"],
+        json!(false)
+    );
+    assert_eq!(
+        outbound(&base_cfg, &tag_node1)["interrupt_exist_connections"],
+        json!(false)
+    );
     assert_eq!(outbound(&base_cfg, &tag_node1)["default"], json!(tag_auto));
     assert_eq!(
         baseline.members.get(&tag_node1),

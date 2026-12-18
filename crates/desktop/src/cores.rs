@@ -81,6 +81,7 @@ pub(crate) fn build_cores(
     writer: Arc<dyn crate::sysproxy::SystemProxyWriter>,
     routing: crate::routing::RoutingModeCell,
     ingress_pins: crate::ingress::PinsCell,
+    route_dispatch: crate::route_dispatch::RouteDispatchCell,
     this: &Weak<Client>,
 ) -> (StandardCore, Enhanced, crate::compat::Compat) {
     // Both cores apply every profile with the current selection.
@@ -100,6 +101,7 @@ pub(crate) fn build_cores(
         StandardSettings {
             routing: routing.clone(),
             ingress_pins: ingress_pins.clone(),
+            route_dispatch: route_dispatch.clone(),
             selection: selection.clone(),
             on_credentials_reset: Some(Arc::new(move || {
                 if let Some(client) = ClientRef::upgrade(&weak_reset) {
@@ -114,6 +116,7 @@ pub(crate) fn build_cores(
         EnhancedConfig {
             routing,
             ingress_pins,
+            route_dispatch,
             selection,
             ..EnhancedConfig::from_client(config)
         },
@@ -151,6 +154,7 @@ pub(crate) fn build_tunnel(
     config: &ClientConfig,
     routing: crate::routing::RoutingModeCell,
     ingress_pins: crate::ingress::PinsCell,
+    route_dispatch: crate::route_dispatch::RouteDispatchCell,
     this: &Weak<Client>,
 ) -> Option<TunnelMode> {
     if !PHONE {
@@ -164,6 +168,7 @@ pub(crate) fn build_tunnel(
             rule_set_hosts: crate::core_ipc::rule_set_hosts(&config.api_base),
             routing,
             ingress_pins,
+            route_dispatch,
             selection: SelectionSource::new(move || {
                 ClientRef::upgrade(&weak_selection).and_then(|client| client.selected_node())
             }),
@@ -281,7 +286,10 @@ impl Client {
                 format!("MOBILE_NETWORK_INVALID: {error}"),
             )
         })?;
-        self.standard.network_changed(state).map_err(Into::into)
+        let net_type = crate::route_dispatch::map_network_kind(state.kind);
+        let result = self.standard.network_changed(state).map_err(Into::into);
+        self.on_route_dispatch_network_change(net_type);
+        result
     }
 
     /// iOS suspends its UI process while the packet-tunnel extension keeps

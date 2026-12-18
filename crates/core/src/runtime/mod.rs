@@ -134,6 +134,7 @@ pub(crate) struct MemberInfo {
     pub tag: String,
     /// None: never checked.
     pub alive: Option<bool>,
+    pub delay_ms: Option<u32>,
     pub last_check: Option<SystemTime>,
     pub consecutive_failures: u32,
 }
@@ -286,6 +287,21 @@ pub(crate) struct RuntimeTraffic {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConnectionRecordSample {
+    pub id: u64,
+    pub run_ms: u64,
+    /// Outbound tags, outermost first.
+    pub chain: Vec<String>,
+    pub up_total: u64,
+    pub down_total: u64,
+    pub at: SystemTime,
+    pub is_closed: bool,
+    pub is_write_stall: bool,
+    pub outcome_ok: bool,
+    pub outcome_dial_failed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RuntimeConnection {
     pub id: u64,
     pub inbound: String,
@@ -375,7 +391,6 @@ pub(crate) trait Runtime: Send + Sync + 'static {
     /// Selects `member` (selector) or fixes it (fallback).
     async fn select(&self, group: &str, member: &str) -> Result<(), RuntimeError>;
     /// Back to automatic.
-    #[cfg_attr(not(test), allow(dead_code))]
     async fn unfix(&self, group: &str) -> Result<(), RuntimeError>;
     /// Has the group test its members now, with its own URLs and timeouts,
     /// within `within`; the group chooses from the results as from its
@@ -386,6 +401,11 @@ pub(crate) trait Runtime: Send + Sync + 'static {
     /// Failed connections as they happen, through starts and stops; those
     /// that do not fit while the reader is behind are dropped. Taken once.
     fn dial_failures(&self) -> mpsc::Receiver<DialFailed>;
+    /// Interim and closed per-connection traffic records (`Kinds::CONNECTION`).
+    /// Taken once.
+    fn connection_records(&self) -> mpsc::Receiver<ConnectionRecordSample>;
+    /// Sets the periodic interim connection record interval (`None` disables).
+    fn set_record_interval(&self, every: Option<Duration>);
     /// Each connection routed, through starts and stops; those that do not
     /// fit while the reader is behind are dropped. Taken once, and only when
     /// wanted (the Engine's log at debug): sail builds them only for a

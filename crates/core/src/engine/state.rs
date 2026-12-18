@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{DateTime, Utc};
 
 use crate::profile::{Node, Profile};
-use crate::request::RoutingMode;
+use crate::request::{RouteFailoverPolicy, RoutingMode};
 use crate::runtime::{GroupInfo, RuntimeConnection, RuntimeTraffic};
 use crate::status::{
     DegradedReason, EngineState, FatalReason, IngressHealth, IngressStatus, NodeStatus, TunRouting,
@@ -27,6 +27,8 @@ pub(crate) struct Applied {
     pub pins: BTreeMap<String, String>,
     /// node id → effective ingress order when it differs from `profile` order.
     pub ingress_order: BTreeMap<String, Vec<String>>,
+    /// Normalized soft-degradation failover policy.
+    pub route_failover_policy: RouteFailoverPolicy,
     /// The tag maps of the last translation (they do not depend on the
     /// selection or the pins).
     pub translation: Translation,
