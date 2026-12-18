@@ -1135,6 +1135,7 @@ impl Client {
             return Err(ClientError::NotSignedIn);
         }
         tracing::info!("team switch: switched to team {team_id}");
+        self.restart_notification_loop(session);
         self.fetch_profile(session, true).await
     }
 

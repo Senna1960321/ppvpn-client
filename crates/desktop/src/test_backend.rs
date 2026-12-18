@@ -7,7 +7,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,22 @@ pub(crate) struct MockAppleInstallation {
     pub(crate) token: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) enum UnreadStreamAction {
+    SendRaw(String),
+    Sleep(Duration),
+    Wait(std::sync::mpsc::Receiver<()>),
+    Close,
+}
+
+#[derive(Debug)]
+pub(crate) enum UnreadStreamScript {
+    /// Return a non-200 status (or custom response) for `GET /api/v1/messages/unread-stream`.
+    Status(&'static str, String),
+    /// Return `200 text/event-stream` and execute scripted actions in order.
+    Frames(Vec<UnreadStreamAction>),
+}
+
 #[derive(Default)]
 pub(crate) struct Backend {
     pub(crate) messages: Mutex<Vec<Value>>,
@@ -41,6 +58,10 @@ pub(crate) struct Backend {
     pub(crate) unread: Mutex<u64>,
     /// Hold the next unread reply after capturing its count.
     pub(crate) unread_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// Optional scripted responses for `GET /api/v1/messages/unread-stream`.
+    pub(crate) unread_stream_scripts: Mutex<VecDeque<UnreadStreamScript>>,
+    /// Number of currently open `GET /api/v1/messages/unread-stream` sockets.
+    pub(crate) unread_stream_open: Arc<AtomicUsize>,
     /// Optional team list.
     pub(crate) teams: Mutex<Option<Value>>,
     /// Hold the next scripted reply after copying its contents.
@@ -624,6 +645,10 @@ pub(crate) fn serve(backend: Arc<Backend>) -> String {
                     .unwrap()
                     .push(format!("{method} {target}"));
                 let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                if method == "GET" && path == "/api/v1/messages/unread-stream" {
+                    serve_unread_stream(&backend, &mut socket);
+                    return;
+                }
                 let (status, response_body) =
                     backend.route(&method, path, query, &head.to_ascii_lowercase(), &body);
                 if path == "/api/v1/me/proxy-profile" {
@@ -641,6 +666,95 @@ pub(crate) fn serve(backend: Arc<Backend>) -> String {
         }
     });
     base
+}
+
+struct OpenStreamGuard(Arc<AtomicUsize>);
+
+impl Drop for OpenStreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn serve_unread_stream(backend: &Arc<Backend>, socket: &mut TcpStream) {
+    if *backend.forbidden.lock().unwrap() {
+        let body = r#"{"code":"403001"}"#;
+        let response = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(response.as_bytes());
+        return;
+    }
+
+    let script = backend.unread_stream_scripts.lock().unwrap().pop_front();
+    if let Some(UnreadStreamScript::Status(status, body)) = script {
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(response.as_bytes());
+        return;
+    }
+
+    backend.unread_stream_open.fetch_add(1, Ordering::SeqCst);
+    let _guard = OpenStreamGuard(backend.unread_stream_open.clone());
+
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    if socket.write_all(header.as_bytes()).is_err() {
+        return;
+    }
+    let _ = socket.flush();
+
+    if let Some(UnreadStreamScript::Frames(actions)) = script {
+        for action in actions {
+            match action {
+                UnreadStreamAction::SendRaw(raw) => {
+                    if socket.write_all(raw.as_bytes()).is_err() || socket.flush().is_err() {
+                        return;
+                    }
+                }
+                UnreadStreamAction::Sleep(duration) => {
+                    std::thread::sleep(duration);
+                }
+                UnreadStreamAction::Wait(gate) => {
+                    let _ = gate.recv_timeout(Duration::from_secs(10));
+                }
+                UnreadStreamAction::Close => return,
+            }
+        }
+        return;
+    }
+
+    // Default live mode: send current unread count immediately and stream changes
+    // until the client closes the socket.
+    let mut last = *backend.unread.lock().unwrap();
+    let initial = format!("event: unread\ndata: {{\"total\":{last},\"ticket\":0}}\n\n");
+    if socket.write_all(initial.as_bytes()).is_err() || socket.flush().is_err() {
+        return;
+    }
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(15)));
+    let mut probe = [0u8; 1];
+    loop {
+        match socket.read(&mut probe) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return,
+        }
+        let current = *backend.unread.lock().unwrap();
+        if current != last {
+            last = current;
+            let frame = format!("event: unread\ndata: {{\"total\":{last},\"ticket\":0}}\n\n");
+            if socket.write_all(frame.as_bytes()).is_err() || socket.flush().is_err() {
+                return;
+            }
+        }
+    }
 }
 
 pub(crate) fn temp_dir(prefix: &str) -> String {

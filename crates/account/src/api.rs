@@ -27,6 +27,7 @@ pub const PATH_SWITCH_TEAM: &str = "/api/v1/me/switch-team";
 pub const PATH_MESSAGES: &str = "/api/v1/messages";
 pub const PATH_MESSAGES_DELIVERIES: &str = "/api/v1/messages/deliveries";
 pub const PATH_MESSAGES_UNREAD: &str = "/api/v1/messages/unread-count";
+pub const PATH_MESSAGES_UNREAD_STREAM: &str = "/api/v1/messages/unread-stream";
 pub const PATH_MESSAGES_READ_ALL: &str = "/api/v1/messages/read-all";
 pub const PATH_DEVICES: &str = "/api/v1/devices";
 pub const PATH_DEVICES_REGISTER: &str = "/api/v1/devices/register";
@@ -307,6 +308,9 @@ pub struct Api {
     http: reqwest::Client,
     /// No proxy: when the OS proxy cannot be reached.
     direct: reqwest::Client,
+    /// Streaming HTTP clients without a global request timeout (for SSE).
+    stream_http: reqwest::Client,
+    stream_direct: reqwest::Client,
     dns_recovery: Option<Arc<crate::service_dns::RecoveryDns>>,
     base: String,
     header_audience: Option<String>,
@@ -353,31 +357,44 @@ impl Api {
         // Building only fails when the TLS backend cannot initialise; fall
         // back to the default client instead of panicking (hosts may call
         // this across an FFI boundary).
-        let builder = || {
-            let builder = reqwest::Client::builder()
+        let builder = |request_timeout: Option<Duration>| {
+            let mut builder = reqwest::Client::builder()
                 .default_headers(headers.clone())
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(20))
+                .connect_timeout(Duration::from_secs(15))
                 // Shorter than the 60 s polls (#537): a connection idle that
                 // long is not reused, a path may have dropped it silently.
                 .pool_idle_timeout(Duration::from_secs(30))
                 // A local mock backend may use a self-signed certificate;
                 // only ever for a loopback base under the test switch.
                 .danger_accept_invalid_certs(trust_local);
+            if let Some(timeout) = request_timeout {
+                builder = builder.timeout(timeout);
+            }
             match &dns_recovery {
                 Some(resolver) => builder.dns_resolver(resolver.clone()),
                 None => builder,
             }
         };
         // The OS proxy, as the native apps' HTTP stacks used it (#476).
-        let http = builder()
+        let http = builder(Some(Duration::from_secs(20)))
             .proxy(reqwest::Proxy::custom(crate::sysproxy::for_url))
             .build()
             .unwrap_or_default();
-        let direct = builder().no_proxy().build().unwrap_or_default();
+        let direct = builder(Some(Duration::from_secs(20)))
+            .no_proxy()
+            .build()
+            .unwrap_or_default();
+        let stream_http = builder(None)
+            .proxy(reqwest::Proxy::custom(crate::sysproxy::for_url))
+            .build()
+            .unwrap_or_default();
+        let stream_direct = builder(None).no_proxy().build().unwrap_or_default();
         Self {
             http,
             direct,
+            stream_http,
+            stream_direct,
             dns_recovery,
             base: config.base.trim().to_string(),
             header_audience: config.header_audience,
@@ -432,10 +449,19 @@ impl Api {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, reqwest::Error> {
+        self.send_with(&self.http, &self.direct, request).await
+    }
+
+    async fn send_with(
+        &self,
+        http: &reqwest::Client,
+        direct: &reqwest::Client,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
         let request = request.build()?;
         let fallback = crate::sysproxy::for_url(request.url())
             .and_then(|proxy| Some((proxy, request.try_clone()?)));
-        match self.http.execute(request).await {
+        match http.execute(request).await {
             Err(error) if error.is_connect() => match fallback {
                 Some((proxy, request)) => {
                     tracing::warn!(
@@ -444,7 +470,7 @@ impl Api {
                         error = %error_chain(&error),
                         "API: the system proxy is unreachable, going direct"
                     );
-                    self.direct.execute(request).await
+                    direct.execute(request).await
                 }
                 None => Err(error),
             },
@@ -551,6 +577,42 @@ impl Api {
     pub async fn unread_count(&self, token: &str) -> Result<u64, ApiError> {
         let count: UnreadCount = self.get_bearer(PATH_MESSAGES_UNREAD, token).await?;
         Ok(count.count)
+    }
+
+    /// `GET /messages/unread-stream`: opens an SSE stream for real-time unread
+    /// badge updates using the streaming HTTP client (no global 20 s timeout).
+    pub async fn open_unread_stream(
+        &self,
+        token: &str,
+        header_timeout: Duration,
+    ) -> Result<crate::sse::UnreadStream, ApiError> {
+        let request = self
+            .stream_http
+            .get(self.endpoint(PATH_MESSAGES_UNREAD_STREAM)?)
+            .bearer_auth(token)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .header(reqwest::header::CACHE_CONTROL, "no-store");
+        let response = tokio::time::timeout(
+            header_timeout,
+            self.send_with(&self.stream_http, &self.stream_direct, request),
+        )
+        .await
+        .map_err(|_| ApiError::Decode("unread stream header timeout"))?
+        .map_err(ApiError::Transport)?;
+        let response = check_status("GET", response).await?;
+        if response.status() != StatusCode::OK {
+            return Err(ApiError::Decode("unread stream unexpected status"));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
+        if !crate::sse::is_event_stream(content_type) {
+            return Err(ApiError::Decode(
+                "unread stream did not return text/event-stream",
+            ));
+        }
+        Ok(crate::sse::UnreadStream::new(response))
     }
 
     /// `PUT /messages/{id}/read` (idempotent).

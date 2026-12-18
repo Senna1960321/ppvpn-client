@@ -1,14 +1,15 @@
 //! The inbox: backend messages listed on demand, marked read/unread, and the
-//! unread badge in [`crate::ClientSnapshot::unread_notifications`], polled
-//! while signed in.
+//! unread badge in [`crate::ClientSnapshot::unread_notifications`], streamed
+//! over `GET /api/v1/messages/unread-stream` (SSE) while signed in and in the
+//! foreground.
 //!
-//! OS pop-ups are not shown from here: the backend pushes them to the
-//! separate push agent ([`crate::PushAgent`]). Failures of the badge poll
-//! (network, a token that still lacks the message scopes) are logged, never
-//! shown.
+//! Failures of the unread stream or fallback refresh (network, a token that
+//! still lacks the message scopes) are logged, never shown.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+use ppvpn_account::sse::UnreadStreamItem;
 
 use crate::api::ApiErrorExt;
 use crate::api::{ApiError, Message};
@@ -16,25 +17,129 @@ use crate::errors::{ClientError, ErrorCode};
 use crate::session::ClientRef;
 use crate::{Client, InboxMessage, InboxPage, MessageCategory, MessageSeverity};
 
-const POLL_INTERVAL: Duration = if cfg!(test) {
-    Duration::from_millis(50)
+/// Connect and response-header deadline when opening `unread-stream`.
+const CONNECT_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(15)
+};
+/// Deadline for receiving the initial unread event after `200 text/event-stream`
+/// headers arrive, so buffering proxies fail fast instead of stalling.
+const FIRST_FRAME_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(180)
+} else {
+    Duration::from_secs(15)
+};
+/// Idle read deadline on an open SSE stream: comfortably above the server's
+/// 45 s `: ping` heartbeat so a single delayed heartbeat does not drop it.
+const STREAM_IDLE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(100)
+};
+/// Minimum healthy uptime after the first unread frame that resets reconnect
+/// backoff (covers 60–120 s edge gateway rotations).
+const STREAM_STABLE_AFTER: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(30)
+};
+/// Consecutive unestablished SSE attempts before entering the low-frequency
+/// `unread-count` fallback window.
+const SSE_FALLBACK_THRESHOLD: u32 = 3;
+/// Low-frequency fallback window between `unread-count` refreshes before
+/// re-probing SSE (never degrades to 60 s polling).
+const FALLBACK_POLL_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(120)
+} else {
+    Duration::from_secs(5 * 60)
+};
+/// Quiet backoff when the token lacks message scopes (`403`).
+const FORBIDDEN_BACKOFF: Duration = if cfg!(test) {
+    Duration::from_millis(40)
 } else {
     Duration::from_secs(60)
 };
+const BACKOFF_STEPS: [Duration; 5] = if cfg!(test) {
+    [
+        Duration::from_millis(20),
+        Duration::from_millis(30),
+        Duration::from_millis(40),
+        Duration::from_millis(60),
+        Duration::from_millis(80),
+    ]
+} else {
+    [
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+        Duration::from_secs(60),
+    ]
+};
 
-/// Badge poll of the signed-in session (reset with it).
+/// Scales `base` by `permille / 1000` (e.g. `800..=1200` for ±20% jitter),
+/// clamped to `max`.
+fn apply_jitter(base: Duration, max: Duration, permille: u64) -> Duration {
+    let millis = (base.as_millis() as u64)
+        .saturating_mul(permille)
+        .saturating_div(1_000)
+        .max(1);
+    Duration::from_millis(millis).min(max.max(base))
+}
+
+fn next_backoff(step: &mut usize) -> Duration {
+    let last = BACKOFF_STEPS.len().saturating_sub(1);
+    let base = BACKOFF_STEPS[(*step).min(last)];
+    let max = BACKOFF_STEPS[last];
+    *step = (*step + 1).min(last);
+    let bits = uuid::Uuid::new_v4().as_u128() as u64;
+    let permille = 800 + (bits % 401);
+    apply_jitter(base, max, permille)
+}
+
+/// Unread badge stream state of the signed-in session (reset with it).
 #[derive(Default)]
 pub(crate) struct NotificationState {
     pub(crate) task: Option<tokio::task::JoinHandle<()>>,
-    // Polls, inbox loads and read actions can all refresh the same badge.
+    // SSE frames, inbox loads and read actions can all refresh the same badge.
     started: u64,
     applied: u64,
+    // Active local read/unread/read-all mutations; in-flight SSE frames are
+    // ignored while a local mutation is running so stale frames cannot undo it.
+    in_flight_mutations: usize,
 }
 
 impl NotificationState {
     pub(crate) fn reset(&mut self) {
         if let Some(task) = std::mem::take(self).task {
             task.abort();
+        }
+    }
+}
+
+struct MutationGuard<'a> {
+    client: &'a Client,
+    session: u64,
+}
+
+impl<'a> MutationGuard<'a> {
+    fn enter(client: &'a Client, session: u64) -> Self {
+        let mut state = client.session_state();
+        if state.is_session(session) {
+            state.notifications.in_flight_mutations =
+                state.notifications.in_flight_mutations.saturating_add(1);
+        }
+        Self { client, session }
+    }
+}
+
+impl Drop for MutationGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.client.session_state();
+        if state.is_session(self.session) {
+            state.notifications.in_flight_mutations =
+                state.notifications.in_flight_mutations.saturating_sub(1);
         }
     }
 }
@@ -140,41 +245,198 @@ impl Client {
 }
 
 impl Client {
-    /// Starts the unread-count poll of `session` (replacing any previous one).
+    /// Resets any active unread stream and restarts it when still in the foreground.
+    pub(crate) fn restart_notification_loop(&self, session: u64) {
+        {
+            let mut state = self.session_state();
+            if !state.is_session(session) {
+                return;
+            }
+            state.notifications.reset();
+        }
+        if self.notification_foreground.load(Ordering::SeqCst) {
+            self.spawn_notification_loop(session);
+        }
+    }
+
+    /// Starts the foreground unread SSE stream loop of `session` (replacing any previous one).
     pub(crate) fn spawn_notification_loop(&self, session: u64) {
+        let team_epoch = {
+            let state = self.session_state();
+            if !state.is_session(session) || !self.notification_foreground.load(Ordering::SeqCst) {
+                return;
+            }
+            state.team_epoch
+        };
         let weak = self.this.clone();
         let task = self.runtime.spawn(async move {
-            let mut delay = Duration::ZERO;
+            let mut backoff_step = 0usize;
+            let mut unestablished_sse = 0u32;
+            let mut fallback_mode = false;
             loop {
-                tokio::time::sleep(delay).await;
-                delay = POLL_INTERVAL;
                 let Some(client) = ClientRef::upgrade(&weak) else {
                     return;
                 };
-                if !client.session_is(session)
-                    || client.is_shut_down()
-                    || !client.notification_foreground.load(Ordering::SeqCst)
-                {
+                if !client.notification_loop_active(session, team_epoch) {
                     return;
                 }
-                match client.refresh_unread(session).await {
-                    Ok(()) => {}
+
+                if fallback_mode {
+                    match client.refresh_unread(session).await {
+                        Ok(()) => {}
+                        Err(ClientError::NotSignedIn) => return,
+                        Err(error) if is_forbidden(&error) => {
+                            tracing::info!(
+                                "unread fallback not permitted yet (token scope): {error}"
+                            );
+                        }
+                        Err(error) => tracing::info!("unread fallback refresh failed: {error}"),
+                    }
+                    tokio::time::sleep(FALLBACK_POLL_INTERVAL).await;
+                    fallback_mode = false;
+                    unestablished_sse = 0;
+                    backoff_step = 0;
+                    continue;
+                }
+
+                let opened = client.open_unread_stream(session).await;
+
+                let mut stream = match opened {
+                    Ok(stream) => stream,
                     Err(ClientError::NotSignedIn) => return,
                     Err(error) if is_forbidden(&error) => {
-                        tracing::info!("unread count not permitted yet (token scope): {error}");
+                        tracing::info!("unread stream not permitted yet (token scope): {error}");
+                        tokio::time::sleep(FORBIDDEN_BACKOFF).await;
+                        continue;
                     }
-                    Err(error) => tracing::info!("unread count poll failed: {error}"),
+                    Err(error) => {
+                        tracing::info!("unread stream open failed: {error}");
+                        unestablished_sse = unestablished_sse.saturating_add(1);
+                        if unestablished_sse >= SSE_FALLBACK_THRESHOLD {
+                            tracing::info!(
+                                "unread stream unavailable after {unestablished_sse} attempts; entering low-frequency fallback"
+                            );
+                            fallback_mode = true;
+                            continue;
+                        }
+                        tokio::time::sleep(next_backoff(&mut backoff_step)).await;
+                        continue;
+                    }
+                };
+
+                let mut established = false;
+                let mut established_at: Option<tokio::time::Instant> = None;
+                loop {
+                    if !client.notification_loop_active(session, team_epoch) {
+                        return;
+                    }
+                    let timeout = if established {
+                        STREAM_IDLE_TIMEOUT
+                    } else {
+                        FIRST_FRAME_TIMEOUT
+                    };
+                    match stream.next_item(timeout).await {
+                        Ok(Some(UnreadStreamItem::Unread(event))) => {
+                            if !established {
+                                established = true;
+                                established_at = Some(tokio::time::Instant::now());
+                                unestablished_sse = 0;
+                            }
+                            backoff_step = 0;
+                            client.apply_stream_unread(session, team_epoch, event.total);
+                        }
+                        Ok(Some(UnreadStreamItem::Heartbeat)) => {
+                            if established {
+                                backoff_step = 0;
+                            }
+                        }
+                        Ok(None) => {
+                            if !established {
+                                unestablished_sse = unestablished_sse.saturating_add(1);
+                            } else if established_at
+                                .is_some_and(|since| since.elapsed() >= STREAM_STABLE_AFTER)
+                            {
+                                backoff_step = 0;
+                            }
+                            tracing::info!("unread stream closed by server; reconnecting");
+                            break;
+                        }
+                        Err(error) => {
+                            if !established {
+                                unestablished_sse = unestablished_sse.saturating_add(1);
+                            } else if established_at
+                                .is_some_and(|since| since.elapsed() >= STREAM_STABLE_AFTER)
+                            {
+                                backoff_step = 0;
+                            }
+                            tracing::info!("unread stream ended: {error}");
+                            break;
+                        }
+                    }
                 }
+
+                if !established && unestablished_sse >= SSE_FALLBACK_THRESHOLD {
+                    tracing::info!(
+                        "unread stream failed to establish after {unestablished_sse} attempts; entering low-frequency fallback"
+                    );
+                    fallback_mode = true;
+                    continue;
+                }
+                tokio::time::sleep(next_backoff(&mut backoff_step)).await;
             }
         });
         let mut state = self.session_state();
-        if state.is_session(session) && self.notification_foreground.load(Ordering::SeqCst) {
+        if state.is_session(session)
+            && state.team_epoch == team_epoch
+            && self.notification_foreground.load(Ordering::SeqCst)
+        {
             if let Some(previous) = state.notifications.task.replace(task) {
                 previous.abort();
             }
         } else {
             task.abort();
         }
+    }
+
+    async fn open_unread_stream(
+        &self,
+        session: u64,
+    ) -> Result<ppvpn_account::sse::UnreadStream, ClientError> {
+        self.bearer(
+            session,
+            |token| async move {
+                self.auth
+                    .api()
+                    .open_unread_stream(&token, CONNECT_TIMEOUT)
+                    .await
+            },
+            ApiError::into_client_error,
+        )
+        .await
+    }
+
+    fn notification_loop_active(&self, session: u64, team_epoch: u64) -> bool {
+        if self.is_shut_down() || !self.notification_foreground.load(Ordering::SeqCst) {
+            return false;
+        }
+        let state = self.session_state();
+        state.is_session(session) && state.team_epoch == team_epoch
+    }
+
+    fn apply_stream_unread(&self, session: u64, team_epoch: u64, count: u64) {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        self.update_session(session, |state, snapshot| {
+            if state.team_epoch != team_epoch
+                || state.notifications.in_flight_mutations > 0
+                || !self.notification_foreground.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            state.notifications.started += 1;
+            state.notifications.applied = state.notifications.started;
+            snapshot.unread_notifications = count;
+            true
+        });
     }
 
     async fn refresh_unread(&self, session: u64) -> Result<(), ClientError> {
@@ -236,6 +498,7 @@ impl Client {
 
     pub(crate) async fn read_notification(&self, id: u64) -> Result<(), ClientError> {
         let session = self.current_session()?;
+        let _guard = MutationGuard::enter(self, session);
         self.bearer(
             session,
             |token| async move { self.auth.api().mark_message_read(&token, id).await },
@@ -249,6 +512,7 @@ impl Client {
 
     pub(crate) async fn unread_notification(&self, id: u64) -> Result<(), ClientError> {
         let session = self.current_session()?;
+        let _guard = MutationGuard::enter(self, session);
         self.bearer(
             session,
             |token| async move { self.auth.api().mark_message_unread(&token, id).await },
@@ -263,6 +527,7 @@ impl Client {
     /// Marks every message up to the newest one as read.
     pub(crate) async fn read_all_notifications(&self) -> Result<(), ClientError> {
         let session = self.current_session()?;
+        let _guard = MutationGuard::enter(self, session);
         let newest = self
             .bearer(
                 session,
@@ -324,7 +589,9 @@ mod tests {
     use super::*;
     use crate::auth::test_support::MemoryPlatform;
     use crate::cores::test_support::{FakeLauncher, NoService};
-    use crate::test_backend::{serve, temp_dir, wait_until, Backend};
+    use crate::test_backend::{
+        serve, temp_dir, wait_until, Backend, UnreadStreamAction, UnreadStreamScript,
+    };
     use crate::{
         AuthState, ClientConfig, ClientListener, ClientSnapshot, ProbeResult, TrafficSample,
     };
@@ -376,24 +643,32 @@ mod tests {
             let dir = temp_dir("ppvpn-phone-badge-test");
             let client = client_for_platform(&base, &dir, platform);
             wait_until(|| client.snapshot().unread_notifications == 3);
+            wait_until(|| backend.unread_stream_open.load(Ordering::SeqCst) == 1);
 
             client.set_notification_foreground(false);
             assert!(client.session_state().notifications.task.is_none());
-            std::thread::sleep(POLL_INTERVAL * 2);
-            let polls = backend.requests_matching("/messages/unread-count").len();
+            wait_until(|| backend.unread_stream_open.load(Ordering::SeqCst) == 0);
+            let stream_reqs = backend.requests_matching("/messages/unread-stream").len();
+            let count_reqs = backend.requests_matching("/messages/unread-count").len();
             *backend.unread.lock().unwrap() = 7;
-            std::thread::sleep(POLL_INTERVAL * 3);
+            std::thread::sleep(Duration::from_millis(120));
+            assert_eq!(
+                backend.requests_matching("/messages/unread-stream").len(),
+                stream_reqs
+            );
             assert_eq!(
                 backend.requests_matching("/messages/unread-count").len(),
-                polls
+                count_reqs
             );
             assert_eq!(client.snapshot().unread_notifications, 3);
-            // Sign-in cannot restart a background app's poll either.
+            // Sign-in cannot restart a background app's stream either.
             client.spawn_notification_loop(client.current_session().unwrap());
             assert!(client.session_state().notifications.task.is_none());
+
             client.set_notification_foreground(true);
             wait_until(|| client.snapshot().unread_notifications == 7);
             block_on(client.logout()).unwrap();
+            wait_until(|| backend.unread_stream_open.load(Ordering::SeqCst) == 0);
             client.set_notification_foreground(false);
             client.set_notification_foreground(true);
             assert!(client.session_state().notifications.task.is_none());
@@ -574,11 +849,206 @@ mod tests {
         let base = serve(backend.clone());
         let dir = temp_dir("ppvpn-inbox-test");
         let client = client(&base, &dir);
-        wait_until(|| backend.requests_matching("/unread-count").len() >= 3);
+        wait_until(|| backend.requests_matching("/unread-stream").len() >= 3);
         let snapshot = client.snapshot();
         assert!(matches!(snapshot.auth, AuthState::SignedIn));
         assert!(snapshot.last_error.is_none(), "{:?}", snapshot.last_error);
         std::thread::sleep(Duration::from_millis(10));
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sse_ping_keeps_stream_alive_and_idle_timeout_reconnects() {
+        let backend = Backend::new();
+        let (release_keepalive, wait_keepalive) = std::sync::mpsc::channel();
+        {
+            let mut scripts = backend.unread_stream_scripts.lock().unwrap();
+            // First stream: initial frame, three pings spaced under STREAM_IDLE_TIMEOUT
+            // totaling > STREAM_IDLE_TIMEOUT (proves : ping refreshes idle deadline),
+            // then goes silent longer than STREAM_IDLE_TIMEOUT to trigger reconnect.
+            scripts.push_back(UnreadStreamScript::Frames(vec![
+                UnreadStreamAction::SendRaw(
+                    "event: unread\ndata: {\"total\":2,\"ticket\":1,\"unknown\":9}\n\n".into(),
+                ),
+                UnreadStreamAction::Sleep(Duration::from_millis(140)),
+                UnreadStreamAction::SendRaw(": ping\n\n".into()),
+                UnreadStreamAction::Sleep(Duration::from_millis(140)),
+                UnreadStreamAction::SendRaw(": ping\n\n".into()),
+                UnreadStreamAction::Sleep(Duration::from_millis(140)),
+                UnreadStreamAction::SendRaw(
+                    "event: unread\ndata: {\"total\":5,\"ticket\":2}\n\n".into(),
+                ),
+                // Stay silent until test releases, exceeding STREAM_IDLE_TIMEOUT (300 ms).
+                UnreadStreamAction::Wait(wait_keepalive),
+            ]));
+            // Second stream after idle-timeout reconnect.
+            scripts.push_back(UnreadStreamScript::Frames(vec![
+                UnreadStreamAction::SendRaw(
+                    "event: unread\ndata: {\"total\":9,\"ticket\":0}\n\n".into(),
+                ),
+                UnreadStreamAction::Close,
+            ]));
+        }
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-sse-ping-test");
+        let client = client(&base, &dir);
+
+        wait_until(|| client.snapshot().unread_notifications == 5);
+        // Still on the very first SSE connection across >420 ms of pings.
+        assert_eq!(
+            backend.requests_matching("/messages/unread-stream").len(),
+            1
+        );
+
+        // Now silent past STREAM_IDLE_TIMEOUT -> client must reconnect and see total=9.
+        wait_until(|| client.snapshot().unread_notifications == 9);
+        assert!(backend.requests_matching("/messages/unread-stream").len() >= 2);
+
+        let _ = release_keepalive.send(());
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sse_401_refreshes_access_token_and_retries_once() {
+        let backend = Backend::new();
+        backend
+            .unread_stream_scripts
+            .lock()
+            .unwrap()
+            .push_back(UnreadStreamScript::Status(
+                "401 Unauthorized",
+                r#"{"code":"UNAUTHORIZED"}"#.into(),
+            ));
+        *backend.unread.lock().unwrap() = 6;
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-sse-401-test");
+        let client = client(&base, &dir);
+
+        wait_until(|| client.snapshot().unread_notifications == 6);
+        // Initial restore refresh + 401 retry refresh.
+        assert!(
+            backend
+                .requests_matching("/auth/device/refresh/commit")
+                .len()
+                >= 2
+        );
+        assert!(backend.requests_matching("/messages/unread-stream").len() >= 2);
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sse_503_backs_off_and_falls_back_to_low_frequency_unread_count() {
+        let backend = Backend::new();
+        {
+            let mut scripts = backend.unread_stream_scripts.lock().unwrap();
+            for _ in 0..SSE_FALLBACK_THRESHOLD {
+                scripts.push_back(UnreadStreamScript::Status(
+                    "503 Service Unavailable",
+                    r#"{"code":"SERVICE_UNAVAILABLE"}"#.into(),
+                ));
+            }
+        }
+        *backend.unread.lock().unwrap() = 4;
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-sse-503-test");
+        let client = client(&base, &dir);
+
+        // After 3 unestablished SSE attempts, client enters fallback and fetches unread-count.
+        wait_until(|| client.snapshot().unread_notifications == 4);
+        assert!(
+            backend.requests_matching("/messages/unread-stream").len()
+                >= SSE_FALLBACK_THRESHOLD as usize
+        );
+        assert_eq!(backend.requests_matching("/messages/unread-count").len(), 1);
+        // After the fallback window elapses, it re-probes SSE and receives live updates.
+        *backend.unread.lock().unwrap() = 8;
+        wait_until(|| client.snapshot().unread_notifications == 8);
+        assert!(
+            backend.requests_matching("/messages/unread-stream").len()
+                > SSE_FALLBACK_THRESHOLD as usize
+        );
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn team_switch_restarts_unread_stream() {
+        let backend = Backend::new();
+        *backend.unread.lock().unwrap() = 2;
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-sse-team-test");
+        let client = client(&base, &dir);
+
+        wait_until(|| client.snapshot().unread_notifications == 2);
+        let streams_before = backend.requests_matching("/messages/unread-stream").len();
+
+        *backend.unread.lock().unwrap() = 11;
+        *backend.switch_team.lock().unwrap() = Some(serde_json::json!({
+            "id": "t2",
+            "name": "Team 2",
+            "is_personal": false,
+            "token": crate::auth::test_support::jwt(r#"{"aud":["ppvpn"]}"#),
+        }));
+        let _ = block_on(client.switch_team("t2".into()));
+
+        wait_until(|| backend.requests_matching("/messages/unread-stream").len() > streams_before);
+        wait_until(|| client.snapshot().unread_notifications == 11);
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn in_flight_local_read_mutation_ignores_stale_sse_frame() {
+        let backend = Backend::new();
+        backend.add_message(6);
+        let (send_stale, wait_stale) = std::sync::mpsc::channel();
+        let (hold_done, wait_done) = std::sync::mpsc::channel();
+        backend
+            .unread_stream_scripts
+            .lock()
+            .unwrap()
+            .push_back(UnreadStreamScript::Frames(vec![
+                UnreadStreamAction::SendRaw(
+                    "event: unread\ndata: {\"total\":3,\"ticket\":0}\n\n".into(),
+                ),
+                UnreadStreamAction::Wait(wait_stale),
+                UnreadStreamAction::SendRaw(
+                    "event: unread\ndata: {\"total\":3,\"ticket\":0}\n\n".into(),
+                ),
+                UnreadStreamAction::Wait(wait_done),
+            ]));
+        let base = serve(backend.clone());
+        let dir = temp_dir("ppvpn-sse-mutation-race-test");
+        let client = client(&base, &dir);
+        wait_until(|| client.snapshot().unread_notifications == 3);
+
+        // Hold the post-mutation unread-count refresh so MutationGuard stays active
+        // while a stale SSE frame arrives.
+        let (release_unread, gate_unread) = std::sync::mpsc::channel();
+        *backend.unread_gate.lock().unwrap() = Some(gate_unread);
+        *backend.unread.lock().unwrap() = 2;
+
+        let mutating = client.clone();
+        let handle =
+            std::thread::spawn(move || block_on(mutating.mark_notification_read(6)).unwrap());
+        wait_until(|| backend.unread_gate.lock().unwrap().is_none());
+
+        // Deliver a stale SSE frame (total=3) while local read is still in flight.
+        send_stale.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Complete the local read refresh (total=2); stale frame must not overwrite it.
+        release_unread.send(()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(client.snapshot().unread_notifications, 2);
+
+        let _ = hold_done.send(());
         client.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

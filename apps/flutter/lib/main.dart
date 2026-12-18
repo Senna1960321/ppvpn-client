@@ -19,6 +19,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'activation.dart';
 import 'app_state.dart';
+import 'desktop_visibility.dart';
 import 'mobile.dart';
 import 'mobile_push.dart';
 import 'phone/phone.dart';
@@ -83,6 +84,8 @@ Future<void> main() async {
     // client starts (#548); the app quits once it is accepted.
     if (!mobile && rust.launchInstallPending() && await _installAtLaunch(background)) exit(0);
     app = AppState(rust.start());
+    // Sync hidden tray startup before session restore opens an unread SSE stream.
+    if (!mobile && background) rust.setNotificationForeground(foreground: false);
   }
 
   // A phone or tablet: no window manager or tray. Website Android builds
@@ -118,8 +121,16 @@ Future<void> main() async {
   final installing = samplePage == null && await Updates.installingNow();
   final updateRelaunch = samplePage == null && await Updates.takeUpdateRelaunch();
   final deferUpdateWindow = _updateWindowWasDeferred || ((installing || updateRelaunch) && await Updates.promptDeferred());
-  await _readyWindow(background || deferUpdateWindow, updateNotice: installing || updateRelaunch || _updateWindowWasDeferred);
+  final startHidden = background || deferUpdateWindow;
+  final visibility = DesktopVisibility(
+    initialVisible: !startHidden,
+    onForeground: samplePage == null
+        ? (foreground) => rust.setNotificationForeground(foreground: foreground)
+        : (_) {},
+  );
+  await _readyWindow(startHidden, updateNotice: installing || updateRelaunch || _updateWindowWasDeferred);
   await windowManager.setPreventClose(true);
+  windowManager.addListener(visibility);
 
   // An update is being installed (#548): the app says so, connects
   // nothing and quits.
@@ -159,6 +170,7 @@ Future<void> main() async {
   // when an installer asks the app to quit.
   Future<void> quit({bool update = true}) async {
     // Out of sight at once: what follows may take a minute.
+    visibility.setWindowHidden();
     tray?.dispose();
     await windowManager.hide();
     // An idle install the service accepted meanwhile stands: nothing to send.
@@ -173,6 +185,7 @@ Future<void> main() async {
   Future<void> open() async {
     await windowManager.show();
     await windowManager.focus();
+    visibility.setWindowShown();
   }
 
   // Before the tray, whose menu offers a check where the app installs updates.
@@ -192,9 +205,11 @@ Future<void> main() async {
     onCheckForUpdates: Updates.installs ? () => unawaited(Updates.check()) : null,
   );
   tray = shown;
-  windowManager.addListener(_HideOnClose());
+  windowManager.addListener(_HideOnClose(onHide: visibility.setWindowHidden));
   runApp(PrototypeApp(app: app, tray: shown));
-  if ((deferUpdateWindow || _updateWindowWasDeferred) && !background) unawaited(_showDeferredUpdateWindow());
+  if ((deferUpdateWindow || _updateWindowWasDeferred) && !background) {
+    unawaited(_showDeferredUpdateWindow(onShown: visibility.setWindowShown));
+  }
   if (samplePage == null) {
     if (Platform.isMacOS) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -208,7 +223,7 @@ Future<void> main() async {
             await app.openMobileMessage(messageId, deliveryId: deliveryId);
             if (!Updates.ignoreShows) await open();
           },
-          onForeground: (foreground) => rust.setNotificationForeground(foreground: foreground),
+          onForeground: visibility.setAppActive,
         );
         unawaited(push.start());
         void signedIn() {
@@ -235,6 +250,7 @@ Future<void> main() async {
       onUserQuit: () => unawaited(quit()),
       // The update's installer runs: out of sight until it asks the app to quit.
       onUpdate: () => unawaited(() async {
+        visibility.setWindowHidden();
         shown.dispose();
         await windowManager.hide();
       }()),
@@ -297,7 +313,7 @@ Future<bool> _installAtLaunch(bool background) async {
 
 /// Only for an update-origin relaunch whose initial window was deferred.
 /// Ordinary user opens continue through the existing activation handlers.
-Future<void> _showDeferredUpdateWindow() async {
+Future<void> _showDeferredUpdateWindow({void Function()? onShown}) async {
   while (await Updates.promptDeferred()) {
     await Future<void>.delayed(const Duration(seconds: 1));
     if (await windowManager.isVisible()) return;
@@ -305,12 +321,20 @@ Future<void> _showDeferredUpdateWindow() async {
   if (!await windowManager.isVisible() && !await Updates.promptDeferred()) {
     await windowManager.show(inactive: true);
     if (!await Updates.promptDeferred()) await windowManager.focus();
+    onShown?.call();
   }
 }
 
 class _HideOnClose with WindowListener {
+  _HideOnClose({this.onHide});
+
+  final void Function()? onHide;
+
   @override
-  void onWindowClose() => unawaited(windowManager.hide());
+  void onWindowClose() {
+    onHide?.call();
+    unawaited(windowManager.hide());
+  }
 }
 
 class _QuitOnClose with WindowListener {

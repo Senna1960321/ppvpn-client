@@ -25,4 +25,5 @@ pub mod reachability;
 pub mod route_dispatch;
 mod service_dns;
 pub mod session;
+pub mod sse;
 mod sysproxy;
