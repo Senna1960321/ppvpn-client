@@ -1,4 +1,4 @@
-//! Class B rows of docs/rust-parity.md that need more than one routing
+//! Multi-step routing parity cases (#214) that need more than one routing
 //! decision, on a real sail with the translated configuration (the
 //! contract's base profile): what a reload or a select leaves to the
 //! connections already open, the system proxy's traffic and listener, a

@@ -10,7 +10,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CliError, Result};
-use crate::paths::{ensure_private_dir, write_private_file};
+use crate::paths::{ensure_private_dir, stage_private_file};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,10 +63,20 @@ fn lenient_mode<'de, D: serde::Deserializer<'de>>(
 
 const MAX_SIZE: u64 = 64 << 10;
 
+pub(crate) struct SettingsLock(fs::File);
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        // A concurrent fork can inherit the descriptor until exec. Closing
+        // our copy alone would keep the flock held until the last close.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Settings {
     /// Serializes a live change and its saved choices across CLI processes.
     /// The lock file stays in place while settings.json is atomically replaced.
-    pub(crate) fn lock(dir: &Path) -> Result<fs::File> {
+    pub(crate) fn lock(dir: &Path) -> Result<SettingsLock> {
         use std::os::unix::fs::OpenOptionsExt;
         let acquire = || -> io::Result<fs::File> {
             ensure_private_dir(dir, true)?;
@@ -81,7 +91,7 @@ impl Settings {
             file.lock()?;
             Ok(file)
         };
-        acquire().map_err(|err| {
+        acquire().map(SettingsLock).map_err(|err| {
             CliError::environment(
                 "SETTINGS_UNAVAILABLE",
                 format!("could not lock settings: {err}"),
@@ -108,6 +118,16 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_after(path, || Ok(()))
+    }
+
+    /// Stage the exact bytes before changing the daemon. Only replace the
+    /// saved choices if the live change succeeds.
+    pub(crate) fn save_after<T>(
+        &self,
+        path: &Path,
+        apply: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let unwritable = |err: io::Error| {
             CliError::environment(
                 "SETTINGS_UNAVAILABLE",
@@ -132,13 +152,36 @@ impl Settings {
                 data.push(b'\n');
             }
         }
-        write_private_file(path, &data).map_err(unwritable)
+        let pending = stage_private_file(path, &data).map_err(unwritable)?;
+        let result = apply()?;
+        pending.commit().map_err(unwritable)?;
+        Ok(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releasing_settings_does_not_wait_for_an_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let lock = Settings::lock(&config).unwrap();
+        // Share the open file description without racing a real fork.
+        let _inherited = lock.0.try_clone().unwrap();
+        let other = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(config.join("settings.lock"))
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(lock);
+        other.try_lock().expect("another command can edit settings");
+    }
 
     #[test]
     fn missing_file_means_rules_and_no_choices() {
@@ -197,6 +240,27 @@ mod tests {
         assert_eq!(error.exit_code(), 8);
         assert_eq!(fs::read(&path).unwrap(), previous);
         assert_eq!(Settings::load(&path).unwrap(), settings);
+    }
+
+    #[test]
+    fn a_rejected_live_edit_discards_only_the_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let old = Settings::default();
+        old.save(&path).unwrap();
+
+        let mut next = old.clone();
+        next.routing_mode = RoutingMode::Global;
+        let error = next
+            .save_after(&path, || {
+                assert_eq!(Settings::load(&path).unwrap(), old);
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+                Err::<(), _>(CliError::argument("rejected edit"))
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        assert_eq!(Settings::load(&path).unwrap(), old);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
 
@@ -42,12 +43,14 @@ class LatencyFailed extends Latency {
 /// The window's pages the tray opens.
 enum WindowPage { messages, settings }
 
+enum TeamRefresh { idle, loading, failed }
+
 class AppState with WidgetsBindingObserver {
   AppState(rust.UiSnapshot initial, {bool? useSystemVpn})
     : fixed = false,
       _useSystemVpn = useSystemVpn ?? mobile,
       snapshot = ValueNotifier(initial) {
-    _listenForTeamChanges();
+    _listenForAccountChanges();
     _refreshNodes(initial);
     if (Platform.isIOS) {
       WidgetsBinding.instance.addObserver(this);
@@ -79,7 +82,7 @@ class AppState with WidgetsBindingObserver {
       _useSystemVpn = useSystemVpn ?? mobile,
       snapshot = ValueNotifier(initial) {
     _stopped = true;
-    _listenForTeamChanges();
+    _listenForAccountChanges();
   }
 
   /// Made by [AppState.fixed]: sample data, no client.
@@ -90,16 +93,16 @@ class AppState with WidgetsBindingObserver {
 
   final ValueNotifier<rust.UiSnapshot> snapshot;
   final ValueNotifier<List<rust.UiNode>> nodes = ValueNotifier(const []);
-  final ValueNotifier<rust.UiTraffic> traffic = ValueNotifier(
-    const rust.UiTraffic(up: 0, down: 0),
-  );
+  static const _idleTraffic = rust.UiTraffic(up: 0, down: 0);
+  final ValueNotifier<rust.UiTraffic> traffic = ValueNotifier(_idleTraffic);
 
   /// Visible traffic plus offscreen neighbours for stable curve tangents.
   final ValueNotifier<List<rust.UiTraffic>> history = ValueNotifier(
-    List.filled(historyLength, const rust.UiTraffic(up: 0, down: 0)),
+    List.filled(historyLength, _idleTraffic),
   );
   final _historyClock = Stopwatch()..start();
   final _historySampler = TrafficHistory();
+  int _pendingSignOuts = 0;
   static const historyVisibleLength = 4;
   // Two older samples feed the causal filter; an offscreen segment keeps
   // the left edge covered while a new point slides into view.
@@ -120,26 +123,53 @@ class AppState with WidgetsBindingObserver {
   /// opens ([refreshTeams]).
   final ValueNotifier<List<rust.UiTeam>> teams = ValueNotifier(const []);
 
+  /// An empty list alone cannot distinguish a pending read from an empty
+  /// response or a failed first load.
+  final teamRefresh = ValueNotifier(TeamRefresh.idle);
+
   // Team choices belong to the signed-in account. Invalidate both the cached
   // list and pending reads before listeners can open another account's picker.
   int _teamsRequest = 0;
 
+  // A refresh supersedes the previous read, but the picker and any pending
+  // switch still belong to this account until its choices are invalidated.
+  final _teamSession = ValueNotifier(0);
+  ValueListenable<int> get teamSession => _teamSession;
+
   void _clearTeams() {
     _teamsRequest++;
+    _teamSession.value++;
     teams.value = const [];
+    teamRefresh.value = TeamRefresh.idle;
   }
 
-  void _listenForTeamChanges() {
+  void _clearTraffic() {
+    _historySampler.reset();
+    traffic.value = _idleTraffic;
+    history.value = List.filled(historyLength, _idleTraffic);
+  }
+
+  // Initial account metadata and switching teams keep the same session.
+  bool _accountChanged(rust.UiSnapshot before, rust.UiSnapshot next) =>
+      before.auth != next.auth || (before.accountName != null && before.accountName != next.accountName);
+
+  void _listenForAccountChanges() {
     var previous = snapshot.value;
     snapshot.addListener(() {
       final before = previous;
       final next = snapshot.value;
       previous = next;
-      // Initial account metadata and switching teams keep the same choices.
-      if (before.auth != next.auth || (before.accountName != null && before.accountName != next.accountName)) {
+      if (_accountChanged(before, next)) {
+        _clearTraffic();
         _clearTeams();
+        if (before.auth == rust.UiAuth.signedIn) _clearInbox();
       }
     });
+  }
+
+  void _clearInbox() {
+    if (pageRequests.value?.page == WindowPage.messages) pageRequests.value = null;
+    messages.reset();
   }
 
   /// The message center's list.
@@ -147,7 +177,6 @@ class AppState with WidgetsBindingObserver {
     fixed: fixed,
     onError: (error) => actionError.value = error,
   );
-
   /// Bumped when the tray turns enhanced mode on before the service is
   /// installed: the window shows the install explanation first (shell.dart).
   final ValueNotifier<int> enhancedRequests = ValueNotifier(0);
@@ -170,7 +199,9 @@ class AppState with WidgetsBindingObserver {
   /// False when the window need not show (the link opened).
   Future<bool> openPush(int pushId) async {
     if (fixed) return true;
+    final session = messages.session.value;
     await _restored();
+    if (session != messages.session.value) return true;
     rust.UiPush? push;
     try {
       push = rust.shownPush(pushId: pushId);
@@ -184,7 +215,7 @@ class AppState with WidgetsBindingObserver {
       unawaited(openUrl(link));
       if (messageId != null && signedIn) {
         try {
-          await rust.markNotificationRead(id: messageId);
+          await messages.markLinkedPushRead(messageId);
         } catch (error) {
           debugPrint('mark_notification_read: $error');
         }
@@ -192,11 +223,58 @@ class AppState with WidgetsBindingObserver {
       return false;
     }
     if (signedIn) {
-      if (push != null)
+      if (push != null) {
         messages.requestOpen((messageId: messageId, push: push.message));
+      } else {
+        unawaited(messages.reload());
+      }
       showPage(WindowPage.messages);
     }
     return true;
+  }
+
+  /// A notification click that carries a validated non-numeric reference
+  /// (`ppvpn://push/<ref>`): open the message center and refresh the
+  /// authenticated inbox without trusting any payload fields.
+  Future<bool> openPushInbox() async {
+    if (fixed) return true;
+    final session = messages.session.value;
+    await _restored();
+    if (session != messages.session.value) return true;
+    if (snapshot.value.auth == rust.UiAuth.signedIn) {
+      unawaited(messages.reload());
+      showPage(WindowPage.messages);
+    }
+    return true;
+  }
+
+  /// APNs / FCM taps resolve through the current signed-in account's inbox:
+  /// Apple taps exchange `deliveryId` via `GET /messages/deliveries/{id}`
+  /// (never falling back to untrusted payload fields on 404), while Android
+  /// taps locate `messageId` in the current account's inbox (#539).
+  Future<void> openMobileMessage(int? messageId, {String? deliveryId}) async {
+    if (fixed) return;
+    if (snapshot.value.auth == rust.UiAuth.restoring) {
+      await _restored();
+    }
+    if (snapshot.value.auth != rust.UiAuth.signedIn) return;
+    final session = messages.session.value;
+    if (deliveryId != null) {
+      rust.UiMessage? resolved;
+      try {
+        resolved = await rust.notificationByDelivery(deliveryId: deliveryId);
+      } catch (error) {
+        debugPrint('notification_by_delivery: $error');
+      }
+      if (snapshot.value.auth != rust.UiAuth.signedIn || messages.session.value != session) {
+        return;
+      }
+      messages.requestOpen((messageId: resolved?.id, push: resolved));
+      showPage(WindowPage.messages);
+      return;
+    }
+    messages.requestOpen((messageId: messageId, push: null));
+    showPage(WindowPage.messages);
   }
 
   /// Until the saved sign-in has been read: a click can start the app.
@@ -249,6 +327,12 @@ class AppState with WidgetsBindingObserver {
   bool _stopped = false;
   String? _revision;
   int? _proxyGeneration;
+  int? _probeBatch;
+
+  void _discardProbes() {
+    _probeBatch = null;
+    latency.value = const {};
+  }
 
   Future<void> _pump() async {
     while (!_stopped) {
@@ -262,6 +346,10 @@ class AppState with WidgetsBindingObserver {
       }
       if (_stopped) return;
       final next = events.snapshot;
+      final changed = next != null && _accountChanged(snapshot.value, next);
+      // A logout and login can coalesce into a single, even identical,
+      // snapshot. In that case the account listener will not see the logout.
+      if (events.resetTraffic && !changed) _clearTraffic();
       if (next != null) {
         _followVpn(snapshot.value.phase, next.phase);
         _followSignIn(snapshot.value, next);
@@ -276,7 +364,12 @@ class AppState with WidgetsBindingObserver {
         _refreshNodes(next);
       }
       final sample = events.traffic;
-      if (sample != null) {
+      // A rate in a transition batch can belong to the previous session.
+      if (sample != null &&
+          !events.resetTraffic &&
+          !changed &&
+          _pendingSignOuts == 0 &&
+          snapshot.value.auth == rust.UiAuth.signedIn) {
         traffic.value = sample;
         final buckets = _historySampler.add(sample, _historyClock.elapsed);
         if (buckets.isNotEmpty) {
@@ -287,8 +380,12 @@ class AppState with WidgetsBindingObserver {
         }
       }
       if (events.probes.isNotEmpty) {
-        final map = Map.of(latency.value);
+        // Results may already have left the bridge when another test starts
+        // or a coalesced snapshot replaces the profile in this very event.
+        Map<String, Latency>? map;
         for (final probe in events.probes) {
+          if (probe.batch != _probeBatch || !latency.value.containsKey(probe.nodeId)) continue;
+          map ??= Map.of(latency.value);
           final ms = probe.latencyMs;
           map[probe.nodeId] = probe.success && ms != null
               ? LatencyMs(ms)
@@ -296,7 +393,7 @@ class AppState with WidgetsBindingObserver {
               ? const LatencyTimeout()
               : const LatencyFailed();
         }
-        latency.value = map;
+        if (map != null) latency.value = map;
       }
     }
   }
@@ -337,6 +434,9 @@ class AppState with WidgetsBindingObserver {
   }
 
   void _refreshNodes(rust.UiSnapshot next) {
+    if (next.profileRevision != _revision || next.localProxyGeneration != _proxyGeneration) {
+      _discardProbes();
+    }
     if (next.profileRevision != _revision) {
       _revision = next.profileRevision;
       try {
@@ -382,11 +482,19 @@ class AppState with WidgetsBindingObserver {
 
   Future<void> signIn() => _run(rust.signIn);
   void cancelSignIn() => rust.cancelSignIn();
-  Future<void> signOut() {
+  Future<void> signOut() async {
     // The event pump can coalesce logout and a same-name login. Discard the old
     // account's choices synchronously, before waiting for Rust or the network.
-    _clearTeams();
-    return _run(rust.signOut);
+    _pendingSignOuts++;
+    try {
+      _discardProbes();
+      _clearTeams();
+      _clearInbox();
+      _clearTraffic();
+      await _run(rust.signOut);
+    } finally {
+      _pendingSignOuts--;
+    }
   }
 
   Future<void> connect() => _run(() => _withVpn(rust.connect));
@@ -424,15 +532,33 @@ class AppState with WidgetsBindingObserver {
     if (fixed || _stopped || snapshot.value.auth != rust.UiAuth.signedIn)
       return;
     final request = ++_teamsRequest;
+    teamRefresh.value = TeamRefresh.loading;
     try {
       final list = await rust.teams();
-      if (!_stopped && request == _teamsRequest) teams.value = list;
+      if (_stopped || request != _teamsRequest) return;
+      teams.value = list;
+      teamRefresh.value = TeamRefresh.idle;
     } catch (error) {
-      if (!_stopped && request == _teamsRequest) actionError.value = '$error';
+      if (_stopped || request != _teamsRequest) return;
+      teamRefresh.value = TeamRefresh.failed;
+      actionError.value = '$error';
     }
   }
 
-  Future<void> switchTeam(String id) => _run(() => rust.switchTeam(teamId: id));
+  /// The phone picker stays open on rejection. A profile refresh can
+  /// fail after the switch itself has already been published.
+  Future<bool> switchTeam(String id) async {
+    final session = teamSession.value;
+    try {
+      await rust.switchTeam(teamId: id);
+      return session == teamSession.value;
+    } catch (error) {
+      if (session != teamSession.value) return false;
+      actionError.value = '$error';
+      return snapshot.value.teamId == id;
+    }
+  }
+
   Future<void> setRoutingMode(rust.UiRoutingMode mode) =>
       _run(() => rust.setRoutingMode(mode: mode));
 
@@ -452,14 +578,16 @@ class AppState with WidgetsBindingObserver {
   }
 
   Future<void> testAll(rust.UiProbeMethod method) async {
-    // Each batch owns only its pending markers; results and later batches
-    // must survive a late failure of this request.
-    final pending = LatencyTesting();
-    latency.value = {for (final node in nodes.value) node.id: pending};
+    // The final results may arrive in nextEvents after probeAll returns.
     await _run(() async {
+      final batch = rust.beginProbe();
+      _probeBatch = batch;
+      final pending = LatencyTesting();
+      latency.value = {for (final node in nodes.value) node.id: pending};
       try {
-        await rust.probeAll(method: method);
+        await rust.probeAll(method: method, batch: batch);
       } catch (_) {
+        if (batch != _probeBatch) return;
         latency.value = {
           for (final entry in latency.value.entries)
             entry.key: identical(entry.value, pending)
@@ -475,6 +603,7 @@ class AppState with WidgetsBindingObserver {
   void stop() {
     if (_stopped) return;
     _stopped = true;
+    _probeBatch = null;
     _proxyGeneration = null;
     proxies.value = const {};
     if (_observingLifecycle) {

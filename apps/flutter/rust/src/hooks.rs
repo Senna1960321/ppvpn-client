@@ -3,11 +3,12 @@
 //! isolate. The saved sign-in is the native apps' own (credentials.rs).
 //!
 //! The privileged service (enhanced mode) is the native apps' own: the same
-//! paths, helpers and admin prompts as apps/linux LinuxPlatformHooks,
-//! apps/macos MacPlatformHooks and apps/windows PrivilegedService, so that
-//! the service (crates/service) accepts this app as it does those. The
-//! helpers sit next to the app's executable, as in the native packages.
+//! paths, helpers and admin prompts as apps/macos MacPlatformHooks and
+//! apps/windows PrivilegedService, so that the service (crates/service)
+//! accepts this app as it does those. The helpers sit next to the app's
+//! executable, as in the native packages.
 
+#[cfg(any(target_os = "macos", windows))]
 use std::path::{Path, PathBuf};
 
 use ppvpn_client::{PlatformError, PlatformHooks};
@@ -34,6 +35,7 @@ fn failure(message: impl Into<String>) -> PlatformError {
 
 /// The directory of the running executable, where the packages put the
 /// service helpers (macOS: the bundle's Contents/MacOS).
+#[cfg(any(target_os = "macos", windows))]
 fn exe_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     exe.parent().map(Path::to_path_buf)
@@ -77,16 +79,14 @@ pub(crate) fn open_url(_url: &str) -> bool {
     true
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android", windows)))]
+#[cfg(target_os = "macos")]
 pub(crate) fn open_url(url: &str) -> bool {
-    use std::process::Command;
+    std::process::Command::new("open").arg(url).spawn().is_ok()
+}
 
-    let program = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    Command::new(program).arg(url).spawn().is_ok()
+#[cfg(not(any(target_os = "ios", target_os = "android", target_os = "macos", windows)))]
+pub(crate) fn open_url(_url: &str) -> bool {
+    false
 }
 
 /// Windows: the shell's own "open", which reports whether the default
@@ -136,71 +136,6 @@ pub(crate) fn open_url(url: &str) -> bool {
     }
     // Greater than 32 on success; an error code otherwise.
     result as isize > 32
-}
-
-/// Linux: a systemd unit, installed by a helper run as root through pkexec
-/// (the polkit password prompt). Paths are owned by service/src/install.rs.
-#[cfg(target_os = "linux")]
-mod service {
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-
-    use ppvpn_client::PlatformError;
-
-    use super::failure;
-
-    const UNIT_PATH: &str = "/etc/systemd/system/ppvpn-service.service";
-    const SERVICE_BINARY: &str = "/usr/lib/ppvpn-service/ppvpn-service";
-
-    // pkexec exit codes: 126 = the authentication dialog was dismissed,
-    // 127 = not authorized or no polkit agent is running.
-    const PKEXEC_DISMISSED: i32 = 126;
-    const PKEXEC_NOT_AUTHORIZED: i32 = 127;
-
-    pub(super) fn installed() -> bool {
-        Path::new(UNIT_PATH).is_file() && Path::new(SERVICE_BINARY).is_file()
-    }
-
-    pub(super) fn install() -> Result<(), PlatformError> {
-        run_helper_as_admin("ppvpn-service-install")
-    }
-
-    pub(super) fn uninstall() -> Result<(), PlatformError> {
-        run_helper_as_admin("ppvpn-service-uninstall")
-    }
-
-    /// Runs a helper installed next to the app as root behind the polkit
-    /// password prompt.
-    fn run_helper_as_admin(name: &str) -> Result<(), PlatformError> {
-        let helper = super::exe_dir()
-            .map(|dir| dir.join(name))
-            .filter(|path| path.is_file())
-            .ok_or_else(|| failure(format!("LINUX_PRIVILEGED_HELPER_MISSING:{name}")))?;
-        // `output` drains stdout too, so a chatty helper cannot block on a
-        // full pipe.
-        let output = Command::new("pkexec")
-            .arg(&helper)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|_| failure("LINUX_PKEXEC_MISSING"))?;
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        match output.status.code() {
-            Some(0) => Ok(()),
-            Some(PKEXEC_DISMISSED) => Err(PlatformError::Cancelled),
-            Some(PKEXEC_NOT_AUTHORIZED)
-                if stderr.to_lowercase().contains("authentication agent") =>
-            {
-                Err(failure(format!("LINUX_POLKIT_AGENT_MISSING:{stderr}")))
-            }
-            Some(PKEXEC_NOT_AUTHORIZED) => Err(failure(format!(
-                "LINUX_ADMIN_AUTHORIZATION_FAILED:{stderr}"
-            ))),
-            // The helper reports LINUX_SYSTEMD_UNAVAILABLE itself.
-            _ => Err(failure(format!(
-                "LINUX_SERVICE_HELPER_FAILED:{name}:{stderr}"
-            ))),
-        }
-    }
 }
 
 /// macOS: a launch daemon, installed by a helper from the bundle's
@@ -512,7 +447,7 @@ mod service {
 }
 
 /// Other systems have no privileged service.
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 mod service {
     use ppvpn_client::PlatformError;
 

@@ -6,27 +6,19 @@
 //!   runs, the app hides and waits for the installer's quit event
 //!   (instance.rs), so that the installer sees it running and starts it
 //!   again after the upgrade; after 30 s it quits on its own.
-//! - Linux: a notice only, as apps/linux/Update/UpdateNotifier.cs: Dart
-//!   compares the repository's latest.json with this build, and the
-//!   system's package manager does the upgrade.
 //! - macOS: Sparkle, in the runner (runner/macos/Runner/MainFlutterWindow.swift).
 //!
-//! The feeds and the key are baked in when the library is built (the
-//! environment of ci-build.sh's cargo build), with the native builds'
-//! variables:
+//! The feed and the key are baked in when the library is built (the
+//! environment of ci-build.sh's cargo build):
 //! - `PPVPN_VERSION`, `PPVPN_BUILD_NUMBER`: this build, `<version>.<build>`
-//!   (sparkle:version, latest.json's `build`);
+//!   (sparkle:version);
 //! - `PPVPN_UPDATE_SITE` and `PPVPN_RELEASE_CHANNEL`: the channel's feed,
-//!   `<site>/desktop/<channel>/appcast-windows-x64.xml` (Windows; as
-//!   apps/windows/scripts/ci-build.ps1) or `<site>/linux/<channel>/latest.json`
-//!   (Linux, stable's without a channel, as apps/linux/scripts/build-package.sh);
-//!   `PPVPN_UPDATE_FEED_URL` (Windows) or `PPVPN_UPDATE_FEED` (Linux) instead;
+//!   `<site>/desktop/<channel>/appcast-windows-x64.xml` (Windows), or
+//!   `PPVPN_UPDATE_FEED_URL` instead;
 //! - `PPVPN_SPARKLE_PUBLIC_KEY` (or `PPVPN_UPDATE_PUBLIC_KEY`): the feed's
 //!   EdDSA key (Windows).
 //!
-//! Without a feed or a key, a Windows build has updates off; a Linux build
-//! without a build number or a package format (a development build) never
-//! shows the notice.
+//! Without a feed or a key, a Windows build has updates off.
 
 use crate::api::UiUpdater;
 
@@ -121,7 +113,7 @@ pub(crate) fn build_version() -> String {
 
 /// The channel's feed on the update site, `<site>/<path>` with `{channel}`
 /// filled in.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, test))]
 fn site_feed(site: Option<&str>, channel: Option<&str>, path: &str) -> Option<String> {
     Some(format!(
         "{}/{}",
@@ -311,6 +303,7 @@ mod platform {
         tracing::info!("update: installer launched; hiding until it asks the app to quit");
         crate::instance::deliver(UiActivation {
             push_id: None,
+            open_messages: false,
             quit: false,
             update: true,
         });
@@ -321,6 +314,7 @@ mod platform {
                 tracing::warn!("update: the installer did not ask the app to quit; quitting");
                 crate::instance::deliver(UiActivation {
                     push_id: None,
+                    open_messages: false,
                     quit: true,
                     update: false,
                 });
@@ -339,9 +333,6 @@ mod platform {
         let off = UiUpdater {
             installs: false,
             auto_check,
-            notice_feed: None,
-            build: super::build_version(),
-            upgrade_command: String::new(),
         };
         if STARTED.get().is_some() {
             return UiUpdater {
@@ -441,50 +432,9 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod platform {
-    use crate::api::UiUpdater;
-
-    /// "deb" or "rpm", beside the app in a package (scripts/package-linux.sh).
-    fn package_format() -> Option<String> {
-        let exe = std::env::current_exe().ok()?;
-        let text = std::fs::read_to_string(exe.parent()?.join("package-format")).ok()?;
-        Some(text.trim().to_string()).filter(|format| format == "deb" || format == "rpm")
-    }
-
-    pub(super) fn start() -> UiUpdater {
-        let format = package_format();
-        let feed = super::baked(option_env!("PPVPN_UPDATE_FEED"))
-            .map(String::from)
-            .or_else(|| {
-                super::site_feed(
-                    Some(
-                        super::baked(option_env!("PPVPN_UPDATE_SITE"))
-                            .unwrap_or("https://pkg.peakpassvpn.com"),
-                    ),
-                    Some(super::baked(option_env!("PPVPN_RELEASE_CHANNEL")).unwrap_or("stable")),
-                    "linux/{channel}/latest.json",
-                )
-            })
-            .filter(|feed| feed.starts_with("https://"));
-        let released =
-            super::baked(option_env!("PPVPN_BUILD_NUMBER")).is_some_and(|build| build != "0");
-        UiUpdater {
-            installs: false,
-            auto_check: false,
-            notice_feed: feed.filter(|_| released && format.is_some()),
-            build: super::build_version(),
-            upgrade_command: match format.as_deref() {
-                Some("rpm") => "sudo dnf upgrade ppvpn",
-                _ => "sudo apt update && sudo apt install --only-upgrade ppvpn",
-            }
-            .into(),
-        }
-    }
-}
-
-/// macOS: the runner's Sparkle.
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Non-Windows targets (macOS uses the runner's Sparkle; mobile and headless
+/// targets have no bridge updater).
+#[cfg(not(windows))]
 mod platform {
     use crate::api::UiUpdater;
 
@@ -492,9 +442,6 @@ mod platform {
         UiUpdater {
             installs: false,
             auto_check: false,
-            notice_feed: None,
-            build: super::build_version(),
-            upgrade_command: String::new(),
         }
     }
 }
@@ -508,17 +455,16 @@ mod tests {
         assert_eq!(super::baked(None), None);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn site_feed_needs_a_site_and_a_channel() {
         assert_eq!(
             super::site_feed(
                 Some("https://pkg.example/"),
                 Some("stable"),
-                "linux/{channel}/latest.json"
+                "desktop/{channel}/appcast-windows-x64.xml"
             )
             .as_deref(),
-            Some("https://pkg.example/linux/stable/latest.json")
+            Some("https://pkg.example/desktop/stable/appcast-windows-x64.xml")
         );
         assert_eq!(super::site_feed(None, Some("stable"), "{channel}"), None);
         assert_eq!(

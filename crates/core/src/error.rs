@@ -39,6 +39,9 @@ pub mod codes {
     pub const REALITY_SHORT_ID_INVALID: &str = "REALITY_SHORT_ID_INVALID";
     pub const TLS_REQUIRED: &str = "TLS_REQUIRED";
     pub const TLS_SERVER_NAME_MISMATCH: &str = "TLS_SERVER_NAME_MISMATCH";
+    pub const TLS_INSECURE_REQUIRES_PIN: &str = "TLS_INSECURE_REQUIRES_PIN";
+    pub const TLS_CERT_PIN_INVALID: &str = "TLS_CERT_PIN_INVALID";
+    pub const SAIL_TOKEN_INVALID: &str = "SAIL_TOKEN_INVALID";
     pub const PROTOCOL_UNSUPPORTED: &str = "PROTOCOL_UNSUPPORTED";
     pub const RULE_ID_INVALID: &str = "RULE_ID_INVALID";
     pub const RULE_ID_DUPLICATE: &str = "RULE_ID_DUPLICATE";
@@ -109,6 +112,9 @@ pub mod codes {
         REALITY_SHORT_ID_INVALID,
         TLS_REQUIRED,
         TLS_SERVER_NAME_MISMATCH,
+        TLS_INSECURE_REQUIRES_PIN,
+        TLS_CERT_PIN_INVALID,
+        SAIL_TOKEN_INVALID,
         PROTOCOL_UNSUPPORTED,
         RULE_ID_INVALID,
         RULE_ID_DUPLICATE,
@@ -195,16 +201,6 @@ impl Error {
         }
     }
 
-    /// What the skeleton's unimplemented calls return.
-    #[allow(dead_code)] // every public call is wired at the moment
-    pub(crate) fn not_implemented(call: &str) -> Self {
-        Self::new(
-            codes::CORE_OPERATION_FAILED,
-            false,
-            format!("{call}: not implemented"),
-        )
-    }
-
     /// A validation error: never retryable (the same input fails again).
     pub(crate) fn invalid(
         code: &'static str,
@@ -247,6 +243,9 @@ mod tests {
             codes::PROFILE_MALFORMED,
             codes::PROFILE_EXPIRED,
             codes::INGRESS_LABEL_INVALID,
+            codes::SAIL_TOKEN_INVALID,
+            codes::TLS_INSECURE_REQUIRES_PIN,
+            codes::TLS_CERT_PIN_INVALID,
             codes::ROUTING_MODE_INVALID,
             codes::RULE_SET_HOST_NOT_ALLOWED,
             codes::PINS_INVALID,

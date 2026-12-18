@@ -7,7 +7,6 @@ baseline cannot drift.
 
 | Path | What | Go runner |
 | --- | --- | --- |
-| `options.json`, `options-multi-ingress.json` | sing-box options built from `testdata/profiles/*` | `internal/config/golden_test.go` (sing-box specific; not a Rust baseline) |
 | `contract/` | Core API v1 contract: request sequences and the responses and events they produce | `api/golden_contract_test.go` |
 | `routing/` | routing decisions of the real engine for a profile and a set of connections | `internal/runtime/golden_routing_test.go` |
 
@@ -55,12 +54,12 @@ One file per scenario:
   - every event's `at`;
   - any other timestamp. A key named `*_at` holds `"<time>"` when set.
 - **Comparison.** JSON values are compared, not text: key order and whitespace do not matter.
-- **Rust engine.** It drives the same steps through its library API and maps the result to the same envelope and events. A method with no library equivalent must be listed in `docs/rust-parity.md` with the reason.
+- **Rust engine.** It drives the same steps through its library API and maps the result to the same envelope and events.
 - **Unexpected outcomes are recorded as they are.** Some outcomes are surprising and are kept on purpose, because they are what hosts see today:
   - `start` before any profile, and `select-node` with an unknown node, fold to `CORE_OPERATION_FAILED`;
   - an apply whose `default_node_id` no longer exists is accepted, and the current selection is kept.
 
-  Changing any of them in Rust is a decision to record in `docs/rust-parity.md`, not an accident.
+  Changing any of them in Rust is an explicit contract decision (`docs/host-integration.md`), not an accident.
 
 ## routing/
 

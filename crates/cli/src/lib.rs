@@ -23,7 +23,7 @@ use clap::Parser;
 
 use crate::cli::Cli;
 use crate::env::Env;
-use crate::error::CliError;
+use crate::error::{CliError, Exit};
 use crate::output::Printer;
 
 /// What an embedder or a test may replace: the compiled-in build
@@ -67,21 +67,24 @@ pub fn run_with(
                 err.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             ) {
-                if json {
+                let mut printer = Printer {
+                    json,
+                    stdout,
+                    stderr,
+                };
+                let result = if json {
                     let value = match err.kind() {
                         ErrorKind::DisplayHelp => {
                             serde_json::json!({"ok": true, "help": err.render().to_string()})
                         }
                         _ => serde_json::json!({"ok": true, "cli_version": buildinfo::version()}),
                     };
-                    let _ = Printer {
-                        json,
-                        stdout,
-                        stderr,
-                    }
-                    .success(&value, "");
+                    printer.success(&value, "")
                 } else {
-                    let _ = write!(stdout, "{}", err.render());
+                    write!(printer.stdout, "{}", err.render())
+                };
+                if let Err(err) = result {
+                    return report_error(&mut printer, commands::output_error(err));
                 }
                 return 0;
             }
@@ -110,9 +113,16 @@ pub fn run_with(
     };
     match commands::run(&cli, env, hooks, &mut printer) {
         Ok(()) => 0,
-        Err(error) => {
-            let _ = printer.failure(&error);
-            error.exit_code()
-        }
+        Err(error) => report_error(&mut printer, error),
     }
+}
+
+fn report_error(printer: &mut Printer<'_>, error: CliError) -> i32 {
+    // A failed stdout write may already have emitted part of the result.
+    // Only a local output error precludes reporting an error as JSON.
+    let failed_write = error.exit == Exit::Other && error.code == "OUTPUT_FAILED";
+    if !printer.json || !failed_write {
+        let _ = printer.failure(&error);
+    }
+    error.exit_code()
 }

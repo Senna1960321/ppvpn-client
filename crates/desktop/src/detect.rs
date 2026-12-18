@@ -17,19 +17,15 @@
 //! A process alone is not a conflict (an open app is not an active tunnel):
 //! competitors are reported only when signal 2, 3 or 4 holds. Tunnel-only apps
 //! (Tailscale, ZeroTier) count only when they hold the route. Our own TUN
-//! (10.60.159.89, 172.19.0.1 before core 0.5.7; see ppvpn-core's builder)
-//! and our own processes are excluded.
+//! (10.60.159.89; see ppvpn-core's builder) and our own processes are excluded.
 
 use std::net::Ipv4Addr;
 
-/// Addresses of our own TUN interface (ppvpn-core `addTUN`): 0.5.7 moved
-/// it off 172.19.0.1, the sing-box default other tunnels use too; a core
-/// from before still runs until the service is reinstalled.
-const OWN_TUN_ADDRESSES: [Ipv4Addr; 2] =
-    [Ipv4Addr::new(10, 60, 159, 89), Ipv4Addr::new(172, 19, 0, 1)];
+/// Address of our own TUN interface (`ppvpn_core` `TUN_INET4_ADDRESS`).
+const OWN_TUN_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 60, 159, 89);
 
-/// Result of [`crate::Client::detect_conflicts`].
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq, Eq)]
+/// Competing proxy or VPN tunnels and processes observed on the host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConflictReport {
     /// Apps actively competing (running *and* a tunnel signal holds), by
     /// display name. Empty means no conflict.
@@ -178,19 +174,7 @@ const PLATFORM: &[Known] = &[
     known(Contains("zsatray"), "Zscaler"),
 ];
 
-#[cfg(target_os = "linux")]
-const PLATFORM: &[Known] = &[
-    known(Contains("vpnagentd"), "Cisco AnyConnect"),
-    known(Contains("anyconnect"), "Cisco AnyConnect"),
-    known(Exact("gpclient"), "GlobalProtect"),
-    known(Exact("gpservice"), "GlobalProtect"),
-    known(Contains("zsatray"), "Zscaler"),
-    known(Exact("wg-quick"), "WireGuard"),
-    known(Contains("clash-linux"), "Clash"),
-    known(Contains("v2raya"), "v2rayA"),
-];
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 const PLATFORM: &[Known] = &[];
 
 fn table() -> impl Iterator<Item = &'static Known> {
@@ -362,9 +346,7 @@ fn is_fake_ip(ip: Ipv4Addr) -> bool {
 }
 
 fn is_own_interface(interface: &InterfaceInfo) -> bool {
-    OWN_TUN_ADDRESSES
-        .iter()
-        .any(|own| interface.ipv4.contains(own))
+    interface.ipv4.contains(&OWN_TUN_ADDRESS)
 }
 
 fn push_unique(list: &mut Vec<String>, value: &str) {
@@ -539,10 +521,10 @@ fn processes() -> Vec<ProcessInfo> {
 
 /// A public address for "which interface carries internet traffic" (no
 /// packet is sent; only the routing table is asked).
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", windows))]
 const PROBE_DESTINATION: &str = "1.1.1.1";
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", windows))]
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let mut command = std::process::Command::new(program);
     command.args(args);
@@ -632,88 +614,6 @@ pub(crate) fn parse_scutil_dns(text: &str) -> Vec<Ipv4Addr> {
             if !list.contains(&ip) {
                 list.push(ip);
             }
-        }
-    }
-    list
-}
-
-/// `/etc/resolv.conf` → the IPv4 resolvers.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_resolv_conf(text: &str) -> Vec<Ipv4Addr> {
-    text.lines()
-        .filter_map(|line| line.trim().strip_prefix("nameserver"))
-        .filter_map(|value| value.trim().parse().ok())
-        .collect()
-}
-
-/// `ip -j addr` JSON → interfaces.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_ip_addr_json(text: &str) -> Vec<InterfaceInfo> {
-    let Ok(serde_json::Value::Array(links)) = serde_json::from_str(text) else {
-        return Vec::new();
-    };
-    links
-        .iter()
-        .filter_map(|link| {
-            let name = link["ifname"].as_str()?.to_string();
-            let ipv4 = link["addr_info"]
-                .as_array()
-                .map(|addresses| {
-                    addresses
-                        .iter()
-                        .filter(|address| address["family"] == "inet")
-                        .filter_map(|address| address["local"].as_str()?.parse().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(InterfaceInfo { name, ipv4 })
-        })
-        .collect()
-}
-
-/// `ip -j route get <ip>` JSON → the device.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_ip_route_json(text: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    value
-        .as_array()?
-        .first()?
-        .get("dev")?
-        .as_str()
-        .map(str::to_string)
-}
-
-/// `/proc/net/route` → the device of the default route with the lowest
-/// metric (fallback when `ip` is missing).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_proc_net_route(text: &str) -> Option<String> {
-    text.lines()
-        .skip(1)
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            (fields.len() > 7 && fields[1] == "00000000" && fields[7] == "00000000")
-                .then(|| (fields[6].parse::<u64>().unwrap_or(u64::MAX), fields[0]))
-        })
-        .min()
-        .map(|(_, device)| device.to_string())
-}
-
-/// `/proc/net/route` → devices holding a default or split-default route
-/// (`0.0.0.0/0`, `0.0.0.0/1`, `128.0.0.0/1`; little-endian hex).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_proc_net_route_defaults(text: &str) -> Vec<String> {
-    let mut list = Vec::new();
-    for line in text.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() <= 7 {
-            continue;
-        }
-        let default = matches!(
-            (fields[1], fields[7]),
-            ("00000000", "00000000") | ("00000000", "00000080") | ("00000080", "00000080")
-        );
-        if default {
-            push_unique(&mut list, fields[0]);
         }
     }
     list
@@ -856,31 +756,6 @@ mod os {
             .unwrap_or_default();
         let resolvers = command_output("/usr/sbin/scutil", &["--dns"])
             .map(|text| parse_scutil_dns(&text))
-            .unwrap_or_default();
-        (interfaces, route, defaults, resolvers)
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod os {
-    use super::*;
-
-    pub(super) fn network() -> Network {
-        let interfaces = command_output("ip", &["-j", "addr"])
-            .map(|text| parse_ip_addr_json(&text))
-            .unwrap_or_default();
-        let proc_route = std::fs::read_to_string("/proc/net/route").ok();
-        // `ip route get` follows policy rules (Clash / sing-box TUN use their
-        // own table); /proc/net/route is the main table only.
-        let route = command_output("ip", &["-j", "route", "get", PROBE_DESTINATION])
-            .and_then(|text| parse_ip_route_json(&text))
-            .or_else(|| proc_route.as_deref().and_then(parse_proc_net_route));
-        let defaults = proc_route
-            .as_deref()
-            .map(parse_proc_net_route_defaults)
-            .unwrap_or_default();
-        let resolvers = std::fs::read_to_string("/etc/resolv.conf")
-            .map(|text| parse_resolv_conf(&text))
             .unwrap_or_default();
         (interfaces, route, defaults, resolvers)
     }
@@ -1055,7 +930,7 @@ mod os {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 mod os {
     pub(super) fn network() -> super::Network {
         Default::default()
@@ -1086,17 +961,6 @@ fn listener_pid(port: u16) -> Option<u32> {
         .and_then(|pid| pid.parse().ok())
 }
 
-#[cfg(target_os = "linux")]
-fn listener_pid(port: u16) -> Option<u32> {
-    let text = command_output("ss", &["-ltnpH", &format!("sport = :{port}")])?;
-    let start = text.find("pid=")? + 4;
-    text[start..]
-        .split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
-}
-
 #[cfg(windows)]
 fn listener_pid(port: u16) -> Option<u32> {
     let script = format!(
@@ -1111,7 +975,7 @@ fn listener_pid(port: u16) -> Option<u32> {
     .ok()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn listener_pid(_: u16) -> Option<u32> {
     None
 }
@@ -1260,20 +1124,6 @@ mod tests {
                 .as_deref(),
             Some("utun5")
         );
-        let ip = r#"[{"ifindex":1,"ifname":"lo","addr_info":[{"family":"inet","local":"127.0.0.1"}]},{"ifname":"Meta","addr_info":[{"family":"inet","local":"198.18.0.1"},{"family":"inet6","local":"fdfe::1"}]}]"#;
-        let interfaces = parse_ip_addr_json(ip);
-        assert_eq!(interfaces[1].name, "Meta");
-        assert_eq!(interfaces[1].ipv4, vec![Ipv4Addr::new(198, 18, 0, 1)]);
-        assert_eq!(
-            parse_ip_route_json(r#"[{"dst":"1.1.1.1","dev":"wg0","prefsrc":"10.0.0.2"}]"#)
-                .as_deref(),
-            Some("wg0")
-        );
-        let proc_route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
-            eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n\
-            wg0\t00000000\t00000000\t0001\t0\t0\t50\t00000000\n\
-            eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\n";
-        assert_eq!(parse_proc_net_route(proc_route).as_deref(), Some("wg0"));
         let network = windows_network(
             &[
                 win_adapter(1, "Wi-Fi", "Intel(R) Wi-Fi 6", &["192.168.1.5"]),
@@ -1389,7 +1239,9 @@ resolver #2\n\
         // Our TUN came up too and `route get` picks it, but Surge's utun
         // still holds the split-default routes.
         let mut inputs = surge_inputs();
-        inputs.interfaces.push(interface("utun6", &["172.19.0.1"])); // a core before 0.5.7
+        inputs
+            .interfaces
+            .push(interface("utun6", &["10.60.159.89"]));
         inputs.route_interface = Some("utun6".into());
         inputs.default_routes.insert(0, "utun6".into());
         let report = evaluate(&inputs);
@@ -1450,39 +1302,6 @@ resolver #2\n\
             report.competitors.first().map(String::as_str),
             Some("Tailscale")
         );
-    }
-
-    #[test]
-    fn linux_listings_parse() {
-        let proc_route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
-            eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n\
-            Meta\t00000000\t00000000\t0001\t0\t0\t0\t00000080\n\
-            Meta\t00000080\t00000000\t0001\t0\t0\t0\t00000080\n\
-            eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\n";
-        assert_eq!(
-            parse_proc_net_route_defaults(proc_route),
-            vec!["eth0", "Meta"]
-        );
-        assert_eq!(
-            parse_resolv_conf("# generated\nnameserver 198.18.0.2\nnameserver ::1\nsearch lan\n"),
-            vec![Ipv4Addr::new(198, 18, 0, 2)]
-        );
-        // mihomo's TUN "Meta" holding the split-default routes, `ip route
-        // get` says eth0 (policy table not consulted by the fallback).
-        let report = evaluate(&Inputs {
-            processes: vec![process(60, "mihomo", "/usr/bin/mihomo")],
-            interfaces: vec![
-                interface("eth0", &["192.168.1.5"]),
-                interface("Meta", &["28.0.0.1"]),
-            ],
-            route_interface: Some("eth0".into()),
-            default_routes: parse_proc_net_route_defaults(proc_route),
-            ..Inputs::default()
-        });
-        assert_eq!(report.foreign_default_route.as_deref(), Some("Meta"));
-        // One mihomo process with its "Meta" TUN: named once, as Mihomo.
-        assert_eq!(report.competitors, vec!["Mihomo"]);
-        assert!(tunnel_owns_network(&report));
     }
 
     fn win_adapter(index: u32, alias: &str, description: &str, ips: &[&str]) -> WindowsAdapter {

@@ -271,6 +271,29 @@ impl RealTun {
     }
 }
 
+/// A failure building the nft transaction must not leave newly installed
+/// route exceptions, or remove a rule that preceded this setup attempt.
+#[test]
+#[ignore = "needs root in a network namespace of its own: test/netns/run.sh"]
+fn reply_setup_rolls_back_only_its_new_rules() {
+    use super::{netlink::Netlink, replies, Action, Family, Rule};
+    if let Some(why) = skip_reason() {
+        eprintln!("SKIP: {why}");
+        return;
+    }
+    let mut scope = scope();
+    scope.interface = "too_long_for_a_linux_interface".into();
+    let mut nl = Netlink::open().unwrap();
+    let existing = replies::rule(&scope, Family::V4);
+    nl.add_rule(&existing).unwrap();
+    let before = nl.rules().unwrap();
+    let owned = [Family::V4, Family::V6]
+        .map(|family| Rule::new(family, scope.rule_start, Action::Table(scope.table)));
+    assert!(replies::start(&scope, &mut nl, &before, &owned).is_err());
+    assert_eq!(nl.rules().unwrap(), before);
+    nl.delete_rule(&existing).unwrap();
+}
+
 /// Go: TestTUNRulesRestoredAfterDeletion. Deletes the TUN's policy routing
 /// the ways seen in the field (everything, as networkd does on a link down;
 /// just the goto target; the split table's routes; the DNS table's routes)
@@ -284,6 +307,34 @@ async fn tun_rules_restored_after_deletion() {
         return;
     }
     let mut tun = RealTun::start(Tuning::default()).await;
+    // A firewall reload can remove the entire nft table, without emitting
+    // an rtnetlink route event. The regular guard check reinstalls both rules.
+    let table = format!("ppvpn_replies_{TUN}");
+    let remove = Command::new("nft")
+        .args(["delete", "table", "inet", &table])
+        .output()
+        .unwrap();
+    assert!(
+        remove.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remove.stderr)
+    );
+    tun.guard.as_ref().unwrap().check("after firewall reload");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let out = Command::new("nft")
+                .args(["list", "table", "inet", &table])
+                .output()
+                .unwrap();
+            let rules = String::from_utf8_lossy(&out.stdout);
+            if rules.contains("ct direction original") && rules.contains("ct direction reply") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reply table restored");
     let want = tun_rules();
     assert!(!want.is_empty(), "sail installed no rules");
     assert!(

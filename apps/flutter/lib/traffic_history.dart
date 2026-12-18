@@ -10,6 +10,12 @@ class TrafficHistory {
   var _up = 0;
   var _down = 0;
 
+  /// A new session starts its own time base and partial bucket.
+  void reset() {
+    _last = null;
+    _used = _up = _down = 0;
+  }
+
   List<rust.UiTraffic> add(rust.UiTraffic sample, Duration at) {
     final previous = _last;
     _last = at;

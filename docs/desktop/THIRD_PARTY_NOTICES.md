@@ -20,7 +20,7 @@ tree pins none, none is given.
 
 | Component | Version | Licence | Upstream |
 |---|---|---|---|
-| Sparkle (in-app updates) | 2.x, 2.6.0 or later (`apps/macos/project.yml`) | MIT; its bundled components carry their own notices, see upstream | https://github.com/sparkle-project/Sparkle |
+| Sparkle (in-app updates) | 2.10.1 (`apps/flutter/packaging/macos/SparkleArtifacts/Package.resolved`) | MIT; its bundled components carry their own notices, see upstream | https://github.com/sparkle-project/Sparkle |
 
 ## Windows
 
@@ -33,7 +33,6 @@ tree pins none, none is given.
 
 | Component | Version | Licence | Upstream |
 |---|---|---|---|
-| uniffi (bindings runtime in `ppvpn-client`, and the Swift generator) | 0.31.0 | MPL-2.0 | https://github.com/mozilla/uniffi-rs |
 
 `ppvpn-client` and `ppvpn-service` link further crates from crates.io (tokio,
 reqwest with rustls, serde, tracing, log4rs, sysinfo and others). Their exact

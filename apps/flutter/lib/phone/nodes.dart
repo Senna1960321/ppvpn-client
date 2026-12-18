@@ -9,6 +9,7 @@
 import '../icons.dart';
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart' show CupertinoSliverRefreshControl;
 import 'package:flutter/services.dart';
@@ -37,12 +38,18 @@ class PhoneNodes extends StatefulWidget {
 class _PhoneNodesState extends State<PhoneNodes> {
   rust.UiProbeMethod _method = rust.UiProbeMethod.icmp;
   bool _testing = false;
-  String _query = '';
+  final _search = TextEditingController();
 
   /// The region chip; null for 全部.
   String? _region;
 
   AppState get app => widget.app;
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
   Future<void> _testAll() async {
     setState(() => _testing = true);
@@ -104,19 +111,7 @@ class _PhoneNodesState extends State<PhoneNodes> {
       valueListenable: app.nodes,
       builder: (context, nodes, _) {
         if (nodes.isEmpty) {
-          return snapshot.profile == rust.UiProfile.invalid
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(Tokens.phonePadding),
-                    child: ConfigWarning(previous: snapshot.profilePrevious),
-                  ),
-                )
-              : LoadingNodes(
-                  error: snapshot.profile == rust.UiProfile.loading
-                      ? snapshot.error
-                      : null,
-                  onRetry: app.refreshNodes,
-                );
+          return LoadingNodes(snapshot: snapshot, onRetry: app.refreshNodes);
         }
         final regions = <String>{
           for (final node in nodes)
@@ -125,12 +120,13 @@ class _PhoneNodesState extends State<PhoneNodes> {
         // A refreshed profile can remove the selected region. Clear it before
         // the single-region layout hides the controls for changing it.
         if (_region != null && !regions.contains(_region)) _region = null;
-        final query = _query.trim().toLowerCase();
+        final query = _search.text.trim().toLowerCase();
         final shown = [
           for (final node in nodes)
             if ((_region == null || node.exitRegion == _region) &&
                 (query.isEmpty ||
                     nodeTitle(node).toLowerCase().contains(query) ||
+                    nodeDisplayName(node).toLowerCase().contains(query) ||
                     (nodeEntryLabel(node) ?? '').toLowerCase().contains(
                       query,
                     ) ||
@@ -138,6 +134,7 @@ class _PhoneNodesState extends State<PhoneNodes> {
               node,
         ];
         final padding = phoneScrollPadding(context);
+        final keyboard = MediaQuery.viewInsetsOf(context).bottom;
         // Keep every node in its original region and position.
         final groups = <String, List<rust.UiNode>>{};
         final counts = <String, int>{};
@@ -163,7 +160,8 @@ class _PhoneNodesState extends State<PhoneNodes> {
                       12,
                     ),
                     child: _SearchField(
-                      onChanged: (value) => setState(() => _query = value),
+                      controller: _search,
+                      onChanged: (_) => setState(() {}),
                     ),
                   ),
                   if (regions.length > 1)
@@ -177,13 +175,22 @@ class _PhoneNodesState extends State<PhoneNodes> {
             ),
             Expanded(
               child: CustomScrollView(
+                // Start a new result set at the top, but keep the position
+                // across refreshes and equivalent edits to the search text.
+                key: ValueKey((_region, query)),
                 physics: const BouncingScrollPhysics(
                   parent: AlwaysScrollableScrollPhysics(),
                 ),
                 slivers: [
                   CupertinoSliverRefreshControl(onRefresh: app.refreshNodes),
                   SliverPadding(
-                    padding: padding.copyWith(top: 0),
+                    padding: padding.copyWith(
+                      top: 0,
+                      bottom: math.max(
+                        padding.bottom,
+                        keyboard + Tokens.phonePadding,
+                      ),
+                    ),
                     sliver: shown.isEmpty
                         ? SliverToBoxAdapter(
                             child: Padding(
@@ -360,7 +367,9 @@ class _TestAllButton extends StatelessWidget {
 
 /// The search field: 44 high on the phone's sunk fill, radius 12.
 class _SearchField extends StatefulWidget {
-  const _SearchField({required this.onChanged});
+  const _SearchField({required this.controller, required this.onChanged});
+
+  final TextEditingController controller;
 
   final ValueChanged<String> onChanged;
 
@@ -369,12 +378,10 @@ class _SearchField extends StatefulWidget {
 }
 
 class _SearchFieldState extends State<_SearchField> {
-  final TextEditingController _controller = TextEditingController();
   final FocusNode _focus = FocusNode();
 
   @override
   void dispose() {
-    _controller.dispose();
     _focus.dispose();
     super.dispose();
   }
@@ -405,7 +412,7 @@ class _SearchFieldState extends State<_SearchField> {
                   alignment: Alignment.centerLeft,
                   children: [
                     ValueListenableBuilder(
-                      valueListenable: _controller,
+                      valueListenable: widget.controller,
                       builder: (context, value, _) => value.text.isEmpty
                           ? ExcludeSemantics(
                               child: Text(
@@ -417,7 +424,7 @@ class _SearchFieldState extends State<_SearchField> {
                           : const SizedBox(),
                     ),
                     EditableText(
-                      controller: _controller,
+                      controller: widget.controller,
                       focusNode: _focus,
                       style: style,
                       cursorColor: t.accent,
@@ -439,7 +446,7 @@ class _SearchFieldState extends State<_SearchField> {
   }
 }
 
-/// The regions as chips (34 high), scrolling sideways; 全部 first.
+/// Region pills scroll sideways, with a 34-high face centered in each touch target.
 class _RegionChips extends StatelessWidget {
   const _RegionChips({
     required this.regions,
@@ -454,31 +461,35 @@ class _RegionChips extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    Widget chip(String? region) {
+    Widget chip(int index, String? region) {
       final on = region == selected;
       final text = region ?? S.current('allRegions');
       return Pressable(
+        // Cancel a held press if the region at this position changes.
+        key: ValueKey((index, region)),
         onPress: () => onSelect(region),
         selected: on,
         label: text,
         radius: 17,
-        builder: (context, _) => AnimatedContainer(
-          duration: Tokens.motion(context, Tokens.motionFast),
-          curve: Tokens.motionFastCurve,
-          height: 34,
-          padding: const EdgeInsets.symmetric(horizontal: 15),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: on ? t.accent : t.phoneSunk,
-            borderRadius: BorderRadius.circular(17),
-          ),
-          child: Text(
-            text,
-            style: t.phoneBody.copyWith(
-              fontSize: 14,
-              height: 20 / 14,
-              fontWeight: on ? FontWeight.w600 : FontWeight.w500,
-              color: on ? t.onAccent : t.t2,
+        builder: (context, _) => Center(
+          child: AnimatedContainer(
+            duration: Tokens.motion(context, Tokens.motionFast),
+            curve: Tokens.motionFastCurve,
+            height: 34,
+            padding: const EdgeInsets.symmetric(horizontal: 15),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: on ? t.accent : t.phoneSunk,
+              borderRadius: BorderRadius.circular(17),
+            ),
+            child: Text(
+              text,
+              style: t.phoneBody.copyWith(
+                fontSize: 14,
+                height: 20 / 14,
+                fontWeight: on ? FontWeight.w600 : FontWeight.w500,
+                color: on ? t.onAccent : t.t2,
+              ),
             ),
           ),
         ),
@@ -486,14 +497,14 @@ class _RegionChips extends StatelessWidget {
     }
 
     return SizedBox(
-      height: 34,
+      height: Tokens.phoneControl,
       child: ListView(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: Tokens.phonePadding),
         children: [
           for (final (i, region) in <String?>[null, ...regions].indexed) ...[
             if (i > 0) const SizedBox(width: 8),
-            chip(region),
+            chip(i, region),
           ],
         ],
       ),

@@ -127,65 +127,6 @@ fn allow_unsigned_windows_client() -> bool {
 struct Caller {
     pid: u32,
     user: Option<String>,
-    /// Linux only: `/proc/<pid>/exe` carried a `" (deleted)"` suffix after an
-    /// in-place package upgrade. Such a process may only query, renew, watch or
-    /// disconnect an active session it already owns, and must restart before
-    /// starting a new connection.
-    replaced_image: bool,
-}
-
-/// `(session_id, client_pid)` of the most recently connected session, used to
-/// verify that a replaced-on-disk Linux client (`" (deleted)"`) only manages
-/// the active session it established before the package upgrade.
-static ACTIVE_OWNER_PID: Lazy<Mutex<Option<(String, u32)>>> = Lazy::new(|| Mutex::new(None));
-
-pub const CLIENT_IMAGE_REPLACED: &str = "CLIENT_IMAGE_REPLACED";
-
-/// Pure policy check for a client whose on-disk executable was replaced since
-/// launch (`Caller::replaced_image == true`).
-fn replaced_client_command_allowed(
-    command: &Command,
-    request_session_id: Option<&str>,
-    caller_pid: u32,
-    active_session: Option<(&str, u32)>,
-) -> bool {
-    let Some((active_id, active_pid)) = active_session else {
-        return false;
-    };
-    if active_pid != caller_pid {
-        return false;
-    }
-    match command {
-        Command::Handshake => true,
-        Command::GetVersion | Command::GetStatus => true,
-        Command::RenewLease | Command::Disconnect | Command::Watch | Command::CoreApi => {
-            request_session_id == Some(active_id)
-        }
-        Command::Connect | Command::UpdateProfile | Command::InstallUpdate => false,
-    }
-}
-
-fn request_session_id(req: &Request) -> Option<String> {
-    req.payload
-        .get("session_id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-}
-
-fn check_replaced_client(req: &Request, caller: &Caller) -> bool {
-    if !caller.replaced_image {
-        return true;
-    }
-    let recorded = ACTIVE_OWNER_PID.lock().clone();
-    let live_session_id = CORE.lock().status(caller.user.as_deref()).session_id;
-    let active = match (recorded.as_ref(), live_session_id.as_deref()) {
-        (Some((recorded_id, pid)), Some(live_id)) if recorded_id == live_id => {
-            Some((recorded_id.as_str(), *pid))
-        }
-        _ => None,
-    };
-    let req_session = request_session_id(req);
-    replaced_client_command_allowed(&req.command, req_session.as_deref(), caller.pid, active)
 }
 
 #[derive(Clone)]
@@ -313,13 +254,6 @@ fn admit(req: &Request, caller: &Caller, stopping: bool) -> Result<Admission> {
             &auth.key,
         )?));
     }
-    if !check_replaced_client(req, caller) {
-        return Ok(Admission::Refused(signed_error(
-            req.id.clone(),
-            CLIENT_IMAGE_REPLACED,
-            &auth.key,
-        )?));
-    }
     Ok(Admission::Authorized(auth))
 }
 
@@ -355,12 +289,8 @@ fn handle_with(req: Request, caller: &Caller, stopping: bool) -> Result<Response
                 Ok(p) => p,
                 Err(e) => return signed_error(req.id, format!("bad payload: {e}"), &auth.key),
             };
-            let connected_session = payload.session.session_id.clone();
             match crate::update::guard_connect(|| CORE.lock().connect(payload, caller_user)) {
-                Ok(pid) => {
-                    *ACTIVE_OWNER_PID.lock() = Some((connected_session, caller.pid));
-                    signed_ok(req.id, serde_json::json!({ "pid": pid }), &auth.key)
-                }
+                Ok(pid) => signed_ok(req.id, serde_json::json!({ "pid": pid }), &auth.key),
                 Err(e) => signed_error(req.id, e.to_string(), &auth.key),
             }
         }
@@ -395,18 +325,8 @@ fn handle_with(req: Request, caller: &Caller, stopping: bool) -> Result<Response
                     return signed_error(req.id, format!("bad payload: {error}"), &auth.key)
                 }
             };
-            let disconnected_session = session.session_id.clone();
             match CORE.lock().disconnect(&session, caller_user) {
-                Ok(()) => {
-                    let mut owner = ACTIVE_OWNER_PID.lock();
-                    if owner
-                        .as_ref()
-                        .is_some_and(|(id, _)| id == &disconnected_session)
-                    {
-                        *owner = None;
-                    }
-                    signed_ok(req.id, serde_json::json!({}), &auth.key)
-                }
+                Ok(()) => signed_ok(req.id, serde_json::json!({}), &auth.key),
                 Err(error) => signed_error(req.id, error.to_string(), &auth.key),
             }
         }
@@ -1235,7 +1155,6 @@ fn validate_windows_client(pipe_handle: winapi::shared::ntdef::HANDLE) -> Result
     Ok(Caller {
         pid: process_id,
         user,
-        replaced_image: false,
     })
 }
 
@@ -1624,7 +1543,7 @@ fn spawn_unix_connection<P, V>(
     });
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub async fn run_ipc_server() -> Result<()> {
     use crate::protocol::IPC_SOCKET_PATH;
     use anyhow::Context;
@@ -1633,10 +1552,7 @@ pub async fn run_ipc_server() -> Result<()> {
     use std::sync::Arc;
     use tokio::sync::Semaphore;
 
-    #[cfg(target_os = "macos")]
     prepare_macos_socket_directory()?;
-    #[cfg(target_os = "linux")]
-    prepare_linux_socket_directory()?;
     // Remove stale socket if previous service crashed without cleanup.
     let _ = std::fs::remove_file(IPC_SOCKET_PATH);
 
@@ -1654,38 +1570,14 @@ pub async fn run_ipc_server() -> Result<()> {
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                #[cfg(target_os = "macos")]
-                {
-                    let peer = match peer_macos_credentials(&stream) {
-                        Ok(peer) => peer,
-                        Err(error) => {
-                            error!("reject unix-socket client: {error}");
-                            continue;
-                        }
-                    };
-                    spawn_unix_connection(stream, peer, &inflight, validate_macos_peer);
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    let peer = match peer_linux_credentials(&stream) {
-                        Ok(peer) => peer,
-                        Err(error) => {
-                            error!("reject unix-socket client: {error}");
-                            continue;
-                        }
-                    };
-                    spawn_unix_connection(stream, peer, &inflight, validate_linux_peer);
-                }
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                {
-                    spawn_unix_connection(stream, (), &inflight, |()| {
-                        Ok(Caller {
-                            pid: 0,
-                            user: None,
-                            replaced_image: false,
-                        })
-                    });
-                }
+                let peer = match peer_macos_credentials(&stream) {
+                    Ok(peer) => peer,
+                    Err(error) => {
+                        error!("reject unix-socket client: {error}");
+                        continue;
+                    }
+                };
+                spawn_unix_connection(stream, peer, &inflight, validate_macos_peer);
             }
             Err(e) => {
                 error!("accept failed: {e}");
@@ -1778,7 +1670,6 @@ fn validate_macos_peer(peer: &MacosPeer) -> Result<Caller> {
     let caller = Caller {
         pid: pid as u32,
         user: Some(peer.euid.to_string()),
-        replaced_image: false,
     };
     let bytes: Vec<u8> = peer
         .audit_token
@@ -1844,174 +1735,16 @@ fn set_socket_permissions(path: &str) {
     let _ = Command::new("chmod").args(["666", path]).status();
 }
 
-/// systemd creates /run/ppvpn (RuntimeDirectory=ppvpn, mode 0755); this only
-/// covers a service started by hand.
-#[cfg(target_os = "linux")]
-fn prepare_linux_socket_directory() -> Result<()> {
-    use anyhow::{anyhow, Context};
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
-
-    let directory = Path::new(crate::protocol::IPC_SOCKET_PATH)
-        .parent()
-        .ok_or_else(|| anyhow!("SERVICE_SOCKET_DIRECTORY_INVALID"))?;
-    std::fs::create_dir_all(directory)
-        .with_context(|| format!("create {}", directory.display()))?;
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("chmod {}", directory.display()))?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-struct LinuxPeer {
-    pid: libc::pid_t,
-    uid: libc::uid_t,
-}
-
-#[cfg(target_os = "linux")]
-fn peer_linux_credentials(stream: &std::os::unix::net::UnixStream) -> Result<LinuxPeer> {
-    use anyhow::anyhow;
-    use std::os::fd::AsRawFd;
-
-    let mut credentials = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut credentials as *mut libc::ucred).cast(),
-            &mut length,
-        )
-    };
-    if result != 0 || length as usize != std::mem::size_of::<libc::ucred>() || credentials.pid <= 0
-    {
-        return Err(anyhow!("CLIENT_PID_UNAVAILABLE"));
-    }
-    Ok(LinuxPeer {
-        pid: credentials.pid,
-        uid: credentials.uid,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn linux_mnt_ns_id(path: &str) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
-/// Rejects unprivileged mount-namespace bind-mount spoofing (`CLONE_NEWUSER |
-/// CLONE_NEWNS`): the peer must share either the host PID 1 initial mount
-/// namespace (when `ppvpn-service` runs in its own systemd sandbox mount
-/// namespace) or `ppvpn-service`'s own privileged mount namespace (direct root
-/// launch or `ip netns exec` end-to-end tests).
-#[cfg(any(target_os = "linux", test))]
-fn linux_mount_ns_allowed(
-    peer: (u64, u64),
-    pid1: Option<(u64, u64)>,
-    service: Option<(u64, u64)>,
-) -> bool {
-    pid1.is_some_and(|id| id == peer) || service.is_some_and(|id| id == peer)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn linux_inode_matches(exe: (u64, u64), installed: (u64, u64)) -> bool {
-    exe == installed
-}
-
-/// Same policy as macOS: the peer PID must be running the installed PPVPN
-/// executable in a trusted mount namespace, verified by `(dev, ino)` against
-/// `/usr/lib/ppvpn/ppvpn`.
-#[cfg(target_os = "linux")]
-fn validate_linux_peer(peer: &LinuxPeer) -> Result<Caller> {
-    use anyhow::anyhow;
-    use std::os::unix::fs::MetadataExt;
-
-    let pid = peer.pid;
-    let peer_mnt = linux_mnt_ns_id(&format!("/proc/{pid}/ns/mnt"))
-        .ok_or_else(|| anyhow!("CLIENT_MOUNT_NS_UNAVAILABLE"))?;
-    let pid1_mnt = linux_mnt_ns_id("/proc/1/ns/mnt");
-    let self_mnt = linux_mnt_ns_id("/proc/self/ns/mnt");
-    if !linux_mount_ns_allowed(peer_mnt, pid1_mnt, self_mnt) {
-        return Err(anyhow!("CLIENT_MOUNT_NS_MISMATCH"));
-    }
-
-    let exe = format!("/proc/{pid}/exe");
-    let link = std::fs::read_link(&exe).map_err(|_| anyhow!("CLIENT_PROCESS_PATH_UNAVAILABLE"))?;
-    // After a package upgrade the running app still executes the replaced
-    // binary, which reads back as "<path> (deleted)": judge the path it was
-    // started from, and restrict replaced binaries to their existing session.
-    let (path, replaced_image) = linux_client_image_state(&link);
-    if !linux_client_path_allowed(&path) {
-        return Err(anyhow!("CLIENT_IMAGE_NOT_ALLOWED:{}", link.display()));
-    }
-    let exe_meta = std::fs::metadata(&exe)
-        .map_err(|_| anyhow!("CLIENT_IMAGE_NOT_ALLOWED:{}", path.display()))?;
-    if !replaced_image {
-        let installed_meta = std::fs::metadata(&path)
-            .map_err(|_| anyhow!("CLIENT_IMAGE_NOT_ALLOWED:{}", path.display()))?;
-        if !linux_inode_matches(
-            (exe_meta.dev(), exe_meta.ino()),
-            (installed_meta.dev(), installed_meta.ino()),
-        ) {
-            return Err(anyhow!("CLIENT_IMAGE_INODE_MISMATCH:{}", path.display()));
-        }
-    }
-    if !cfg!(debug_assertions) && (exe_meta.uid() != 0 || exe_meta.mode() & 0o022 != 0) {
-        return Err(anyhow!("CLIENT_IMAGE_NOT_ROOT_OWNED:{}", path.display()));
-    }
-    Ok(Caller {
-        pid: pid as u32,
-        user: Some(peer.uid.to_string()),
-        replaced_image,
-    })
-}
-
-/// Returns `(original_path, was_deleted)` for `/proc/<pid>/exe`.
-#[cfg(any(target_os = "linux", test))]
-fn linux_client_image_state(link: &std::path::Path) -> (std::path::PathBuf, bool) {
-    let text = link.to_string_lossy();
-    match text.strip_suffix(" (deleted)") {
-        Some(original) => (std::path::PathBuf::from(original), true),
-        None => (link.to_path_buf(), false),
-    }
-}
-
-/// The path a client was started from: `/proc/<pid>/exe` of a binary that was
-/// replaced since (a package upgrade) reads back with a " (deleted)" suffix.
-#[cfg(test)]
-fn linux_client_image(link: &std::path::Path) -> std::path::PathBuf {
-    linux_client_image_state(link).0
-}
-
-/// The deb/rpm install location.
-#[cfg(any(target_os = "linux", test))]
-fn linux_client_path_allowed(path: &std::path::Path) -> bool {
-    path == std::path::Path::new("/usr/lib/ppvpn/ppvpn")
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn set_socket_permissions(path: &str) {
-    use std::{fs, os::unix::fs::PermissionsExt};
-
-    if let Ok(meta) = fs::metadata(path) {
-        let mut perms = meta.permissions();
-        perms.set_mode(0o666);
-        let _ = fs::set_permissions(path, perms);
-    }
+#[cfg(not(any(windows, target_os = "macos")))]
+pub async fn run_ipc_server() -> Result<()> {
+    anyhow::bail!("ppvpn-service unsupported platform")
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        check_publisher, decode_publisher_ekus, handle, handle_with, linux_client_image,
-        linux_client_path_allowed, macos_client_path_allowed, parse_allow_unsigned_client, Caller,
-        ReplayWindow, SERVICE_STOPPING,
+        check_publisher, decode_publisher_ekus, handle, handle_with, macos_client_path_allowed,
+        parse_allow_unsigned_client, Caller, ReplayWindow, SERVICE_STOPPING,
     };
     use crate::protocol::{Command, HandshakeResponse, Request, VersionInfo};
 
@@ -2019,7 +1752,6 @@ mod tests {
         Caller {
             pid,
             user: Some("501".to_string()),
-            replaced_image: false,
         }
     }
 
@@ -2274,7 +2006,6 @@ mod tests {
             &Caller {
                 pid: 4242,
                 user: Some("502".to_string()),
-                replaced_image: false,
             },
         )
         .unwrap();
@@ -2757,15 +2488,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn peer_linux_credentials_extracts_current_pid_and_uid() {
-        let (server, _client) = std::os::unix::net::UnixStream::pair().unwrap();
-        let peer = super::peer_linux_credentials(&server).unwrap();
-        assert_eq!(peer.pid as u32, std::process::id());
-        assert_eq!(peer.uid, unsafe { libc::geteuid() });
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn peer_macos_credentials_extracts_current_pid_and_euid() {
@@ -2785,156 +2507,6 @@ mod tests {
         assert!(!macos_client_path_allowed(Path::new(
             "/tmp/PPVPN.app/Contents/MacOS/PPVPN"
         )));
-    }
-
-    #[test]
-    fn linux_client_path_requires_the_package_install() {
-        use std::path::Path;
-
-        assert!(linux_client_path_allowed(Path::new("/usr/lib/ppvpn/ppvpn")));
-        assert!(!linux_client_path_allowed(Path::new(
-            "/usr/lib/ppvpn/ppvpn (deleted)"
-        )));
-        assert!(!linux_client_path_allowed(Path::new(
-            "/work/user/ppvpn/apps/flutter/build/linux/x64/debug/bundle/ppvpn"
-        )));
-    }
-
-    #[test]
-    fn a_client_whose_binary_was_upgraded_is_judged_by_its_original_path() {
-        use std::path::Path;
-
-        let replaced = linux_client_image(Path::new("/usr/lib/ppvpn/ppvpn (deleted)"));
-        assert_eq!(replaced, Path::new("/usr/lib/ppvpn/ppvpn"));
-        assert!(linux_client_path_allowed(&replaced));
-        assert_eq!(
-            linux_client_image(Path::new("/usr/lib/ppvpn/ppvpn")),
-            Path::new("/usr/lib/ppvpn/ppvpn")
-        );
-        // Only the kernel's suffix is removed: another binary stays another binary.
-        assert!(!linux_client_path_allowed(&linux_client_image(Path::new(
-            "/tmp/ppvpn (deleted)"
-        ))));
-    }
-
-    #[test]
-    fn linux_mount_ns_and_inode_checks_reject_spoofed_namespaces_and_inodes() {
-        use super::{linux_client_image_state, linux_inode_matches, linux_mount_ns_allowed};
-        use std::path::Path;
-
-        let init_ns = (3, 4026531840);
-        let systemd_sandbox_ns = (3, 4026532200);
-        let unpriv_attacker_ns = (3, 4026532999);
-
-        // Production systemd sandbox: service is in `systemd_sandbox_ns`, client in `init_ns`.
-        assert!(linux_mount_ns_allowed(
-            init_ns,
-            Some(init_ns),
-            Some(systemd_sandbox_ns)
-        ));
-        // `ip netns exec` test harness: service and client share the root test mount ns.
-        assert!(linux_mount_ns_allowed(
-            systemd_sandbox_ns,
-            Some(init_ns),
-            Some(systemd_sandbox_ns)
-        ));
-        // Unprivileged `CLONE_NEWUSER | CLONE_NEWNS` bind-mount spoof matches neither.
-        assert!(!linux_mount_ns_allowed(
-            unpriv_attacker_ns,
-            Some(init_ns),
-            Some(systemd_sandbox_ns)
-        ));
-        assert!(!linux_mount_ns_allowed(init_ns, None, None));
-
-        assert!(linux_inode_matches((2049, 12345), (2049, 12345)));
-        assert!(!linux_inode_matches((2049, 99999), (2049, 12345)));
-        assert!(!linux_inode_matches((2050, 12345), (2049, 12345)));
-
-        let (p1, deleted1) = linux_client_image_state(Path::new("/usr/lib/ppvpn/ppvpn"));
-        assert_eq!(
-            (p1.as_path(), deleted1),
-            (Path::new("/usr/lib/ppvpn/ppvpn"), false)
-        );
-        let (p2, deleted2) = linux_client_image_state(Path::new("/usr/lib/ppvpn/ppvpn (deleted)"));
-        assert_eq!(
-            (p2.as_path(), deleted2),
-            (Path::new("/usr/lib/ppvpn/ppvpn"), true)
-        );
-    }
-
-    #[test]
-    fn replaced_linux_client_may_only_manage_its_existing_active_session() {
-        use super::{replaced_client_command_allowed, CLIENT_IMAGE_REPLACED};
-
-        let active = Some(("s-active", 7001u32));
-        // Existing session owner PID may handshake, inspect status/version, renew, watch, and disconnect.
-        for allowed_cmd in [
-            Command::Handshake,
-            Command::GetVersion,
-            Command::GetStatus,
-            Command::RenewLease,
-            Command::Disconnect,
-            Command::Watch,
-            Command::CoreApi,
-        ] {
-            assert!(
-                replaced_client_command_allowed(&allowed_cmd, Some("s-active"), 7001, active),
-                "{allowed_cmd:?}"
-            );
-        }
-        // Cannot start a new connection, update profile, install updates, or touch another session.
-        for denied_cmd in [
-            Command::Connect,
-            Command::UpdateProfile,
-            Command::InstallUpdate,
-        ] {
-            assert!(!replaced_client_command_allowed(
-                &denied_cmd,
-                Some("s-active"),
-                7001,
-                active
-            ));
-        }
-        assert!(!replaced_client_command_allowed(
-            &Command::Disconnect,
-            Some("s-other"),
-            7001,
-            active
-        ));
-        // A deleted binary PID without an active session (or another PID) is refused.
-        assert!(!replaced_client_command_allowed(
-            &Command::GetStatus,
-            None,
-            7002,
-            active
-        ));
-        assert!(!replaced_client_command_allowed(
-            &Command::GetStatus,
-            None,
-            7001,
-            None
-        ));
-
-        // End-to-end admission check: handshake succeeds so the client receives a signed
-        // `CLIENT_IMAGE_REPLACED` error when attempting a new `Connect` without an active session.
-        let replaced_caller = Caller {
-            pid: 7788,
-            user: Some("1000".to_string()),
-            replaced_image: true,
-        };
-        let (token, key) = authenticate(&replaced_caller);
-        let req = Request::signed(
-            uuid::Uuid::new_v4().to_string(),
-            Command::GetVersion,
-            serde_json::json!({}),
-            Some(token),
-            &key,
-        )
-        .unwrap();
-        let resp = handle_with(req, &replaced_caller, false).unwrap();
-        assert!(!resp.success);
-        assert_eq!(resp.error.as_deref(), Some(CLIENT_IMAGE_REPLACED));
-        assert!(resp.verify_with(&key).unwrap());
     }
 
     #[test]
@@ -3342,9 +2914,4 @@ mod tests {
         });
         drop(legacy_server);
     }
-}
-
-#[cfg(not(any(windows, unix)))]
-pub async fn run_ipc_server() -> Result<()> {
-    anyhow::bail!("ppvpn-service unsupported platform")
 }

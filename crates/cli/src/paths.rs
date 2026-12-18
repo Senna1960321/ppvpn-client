@@ -49,16 +49,16 @@ pub struct Paths {
 impl Paths {
     pub fn resolve(env: &Env) -> Result<Paths> {
         let home = env
-            .var("HOME")
+            .checked_var("HOME")?
             .filter(|h| h.starts_with('/'))
             .map(PathBuf::from)
             .ok_or_else(|| {
                 CliError::environment("HOME_UNAVAILABLE", "HOME is not set to an absolute path")
             })?;
-        let xdg = |name: &str, fallback: &[&str]| -> PathBuf {
-            match env.var(name).filter(|v| v.starts_with('/')) {
-                Some(dir) => PathBuf::from(dir),
-                None => fallback.iter().fold(home.clone(), |p, c| p.join(c)),
+        let xdg = |name: &str, fallback: &[&str]| -> Result<PathBuf> {
+            match env.checked_var(name)?.filter(|v| v.starts_with('/')) {
+                Some(dir) => Ok(PathBuf::from(dir)),
+                None => Ok(fallback.iter().fold(home.clone(), |p, c| p.join(c))),
             }
         };
         let (config_dir, base) = match env.os {
@@ -67,8 +67,8 @@ impl Paths {
                 (dir.clone(), dir)
             }
             Os::Linux => (
-                xdg("XDG_CONFIG_HOME", &[".config"]).join(APP_DIR),
-                xdg("XDG_STATE_HOME", &[".local", "state"]).join(APP_DIR),
+                xdg("XDG_CONFIG_HOME", &[".config"])?.join(APP_DIR),
+                xdg("XDG_STATE_HOME", &[".local", "state"])?.join(APP_DIR),
             ),
         };
         Ok(Paths::from_dirs(
@@ -90,11 +90,19 @@ impl Paths {
         if socket.as_os_str().len() > max_socket_path(env.os) {
             // A hash of the runtime directory keeps the name stable and
             // distinct per directory; the parent is checked as private.
-            socket_dir = temp_dir(env).join(format!("{APP_DIR}-{}", unsafe { libc::getuid() }));
-            socket = socket_dir.join(format!(
+            let private = format!("{APP_DIR}-{}", unsafe { libc::getuid() });
+            let name = format!(
                 "{:016x}.sock",
                 fnv1a(runtime_dir.as_os_str().as_encoded_bytes())
-            ));
+            );
+            socket_dir = temp_dir(env).join(&private);
+            socket = socket_dir.join(&name);
+            // TMPDIR itself can be too long. Use the same private location
+            // as an unset TMPDIR, keeping the runtime-specific socket name.
+            if socket.as_os_str().len() > max_socket_path(env.os) {
+                socket_dir = Path::new("/tmp").join(private);
+                socket = socket_dir.join(name);
+            }
         }
         Paths {
             settings: config_dir.join("settings.json"),
@@ -147,8 +155,8 @@ fn max_socket_path(os: Os) -> usize {
 }
 
 fn temp_dir(env: &Env) -> PathBuf {
-    env.var("TMPDIR")
-        .filter(|d| d.starts_with('/'))
+    env.var_os("TMPDIR")
+        .filter(|d| Path::new(d).is_absolute())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
@@ -191,16 +199,47 @@ pub fn ensure_private_dir(dir: &Path, create_parents: bool) -> io::Result<()> {
 
 /// Writes `data` to `path` atomically with mode 0600.
 pub fn write_private_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    stage_private_file(path, data)?.commit()
+}
+
+/// A synced replacement in the destination directory. Dropping it before
+/// commit (including on a failed live edit) leaves the old file in place.
+pub(crate) struct PendingWrite<'a> {
+    path: &'a Path,
+    temporary: PathBuf,
+    committed: bool,
+}
+
+impl PendingWrite<'_> {
+    pub(crate) fn commit(mut self) -> io::Result<()> {
+        fs::rename(&self.temporary, self.path)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingWrite<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.temporary);
+        }
+    }
+}
+
+pub(crate) fn stage_private_file<'a>(path: &'a Path, data: &[u8]) -> io::Result<PendingWrite<'a>> {
     use std::io::Write;
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("no parent directory"))?;
-    let mut tmp = tempfile_in(dir)?;
-    tmp.1.write_all(data)?;
-    tmp.1.sync_all()?;
-    fs::rename(&tmp.0, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp.0);
-    })
+    let (temporary, mut file) = tempfile_in(dir)?;
+    let pending = PendingWrite {
+        path,
+        temporary,
+        committed: false,
+    };
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(pending)
 }
 
 fn tempfile_in(dir: &Path) -> io::Result<(PathBuf, fs::File)> {
@@ -319,6 +358,29 @@ mod tests {
         let meta = fs::symlink_metadata(&paths.socket_dir).unwrap();
         assert!(meta.is_dir());
         assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_long_tmpdir_cannot_overflow_the_short_socket_path() {
+        for os in [Os::Macos, Os::Linux] {
+            let home = format!("/{}", "h".repeat(120));
+            let resolve = |tmp: &str| {
+                Paths::resolve(&Env::with_vars(os, &[("HOME", &home), ("TMPDIR", tmp)])).unwrap()
+            };
+            let fallback = resolve("");
+            let sample = resolve("/t");
+            let spare = max_socket_path(os) - sample.socket.as_os_str().len();
+            let exact = format!("/t{}", "a".repeat(spare));
+            let fits = resolve(&exact);
+            assert!(fits.socket.starts_with(&exact));
+            assert_eq!(fits.socket.as_os_str().len(), max_socket_path(os));
+
+            let longer = format!("{exact}x");
+            assert_eq!(resolve(&longer), fallback);
+            // One more byte with the same character count.
+            assert_eq!(resolve(&exact.replacen('a', "é", 1)), fallback);
+            assert!(fallback.socket.as_os_str().len() <= max_socket_path(os));
+        }
     }
 
     #[test]

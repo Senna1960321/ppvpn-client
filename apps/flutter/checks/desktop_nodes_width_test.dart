@@ -28,6 +28,35 @@ void main() {
     await Future.wait([inter.load(), mono.load(), cjk.load()]);
   });
   for (final language in [UiLanguage.english, UiLanguage.chinese]) {
+    for (final scale in [1.5, 2.0]) {
+      testWidgets(
+        'resizing keeps scaled node names visible ($language, $scale)',
+        (tester) async {
+          tester.view.devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+          tester.platformDispatcher.textScaleFactorTestValue = scale;
+          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+          samplePage = 'nodes';
+          Settings.language.value = language;
+          addTearDown(() {
+            samplePage = null;
+            Settings.language.value = UiLanguage.system;
+          });
+          final app = sampleState();
+          final name = nodeDisplayName(app.nodes.value[1]);
+          tester.view.physicalSize = const Size(940, 720);
+          await tester.pumpWidget(PrototypeApp(app: app));
+          for (final width in [940, 960, 980, 1000, 1100, 1150, 900, 760]) {
+            tester.view.physicalSize = Size(width.toDouble(), 540);
+            await tester.pumpAndSettle();
+            expect(tester.takeException(), isNull, reason: 'width=$width');
+            final label = tester.renderObject<RenderParagraph>(find.text(name));
+            expect(label.didExceedMaxLines, isFalse, reason: 'width=$width');
+            expect(find.text('46 ms').hitTestable(), findsOneWidget);
+          }
+        },
+      );
+    }
     for (final scale in [1.0, 1.25]) {
       testWidgets(
         'desktop nodes remain usable at the minimum window size ($language, $scale)',

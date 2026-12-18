@@ -82,15 +82,13 @@ class _NodesPageState extends State<NodesPage> {
       return ValueListenableBuilder(
         valueListenable: app.nodes,
         builder: (context, nodes, _) {
+          // A refreshed profile can remove the inspected row. Follow the
+          // current node again, even if the removed ID later reappears.
+          if (_selectedRow != null && app.nodeById(_selectedRow) == null) {
+            _selectedRow = null;
+          }
           if (nodes.isEmpty) {
-            return snapshot.profile == rust.UiProfile.invalid
-                ? const _InvalidEmpty()
-                : LoadingNodes(
-                    error: snapshot.profile == rust.UiProfile.loading
-                        ? snapshot.error
-                        : null,
-                    onRetry: app.refreshNodes,
-                  );
+            return LoadingNodes(snapshot: snapshot, onRetry: app.refreshNodes);
           }
           final selectedRow = _selectedRow ?? snapshot.selectedNodeId;
           return Column(
@@ -179,7 +177,10 @@ class _Tools extends StatelessWidget {
         Tokens.pageInset,
         12,
       ),
-      child: Row(
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        runSpacing: 8,
         children: [
           Segmented(
             label: s('probe'),
@@ -191,18 +192,22 @@ class _Tools extends StatelessWidget {
             value: method,
             onChanged: onMethod,
           ),
-          const Spacer(),
-          Button(
-            kind: ButtonKind.secondary,
-            label: refreshLabel,
-            onPress: refreshing ? null : onRefresh,
-          ),
-          const SizedBox(width: 8),
-          Button(
-            kind: ButtonKind.primary,
-            height: Tokens.controlHeight,
-            label: s('testAll'),
-            onPress: testing || !canTest ? null : onTestAll,
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Button(
+                kind: ButtonKind.secondary,
+                label: refreshLabel,
+                onPress: refreshing ? null : onRefresh,
+              ),
+              const SizedBox(width: 8),
+              Button(
+                kind: ButtonKind.primary,
+                height: Tokens.controlHeight,
+                label: s('testAll'),
+                onPress: testing || !canTest ? null : onTestAll,
+              ),
+            ],
           ),
         ],
       ),
@@ -277,15 +282,41 @@ class _Table extends StatelessWidget {
       1.0,
       MediaQuery.textScalerOf(context).scale(12) / 12,
     );
-    final compact = box.maxWidth < (s.zh ? 640 : 700);
+    // The latency pill and the name both grow with text size. Reserve
+    // their extra space before moving the routes into a separate column.
+    final extra = (84 + 100) * (scale - 1);
+    final compact = box.maxWidth < (s.zh ? 640 : 700) + extra;
+    final stacked = box.maxWidth < (s.zh ? 430 : 454) + extra;
     final padding = EdgeInsets.symmetric(horizontal: compact ? 8 : 16);
     Widget cells(List<Widget> c, {bool header = false}) => Row(
       spacing: compact ? 6 : 12,
       children: [
         SizedBox(width: compact ? 16 : 20, child: c[0]),
-        Expanded(child: c[1]),
-        SizedBox(width: s.zh ? 52 : 76, child: c[2]),
-        if (compact)
+        if (stacked)
+          Expanded(
+            child: header
+                ? c[1]
+                : Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      c[1],
+                      Row(
+                        spacing: 6,
+                        children: [
+                          SizedBox(width: s.zh ? 52 : 76, child: c[2]),
+                          Flexible(child: c[3]),
+                          Flexible(child: c[4]),
+                        ],
+                      ),
+                    ],
+                  ),
+          )
+        else ...[
+          Expanded(child: c[1]),
+          SizedBox(width: s.zh ? 52 : 76, child: c[2]),
+        ],
+        if (!stacked && compact)
           SizedBox(
             width: 116,
             child: header
@@ -301,7 +332,7 @@ class _Table extends StatelessWidget {
                     children: [c[3], c[4]],
                   ),
           )
-        else ...[
+        else if (!stacked) ...[
           SizedBox(width: s.zh ? 68 : 104, child: c[3]),
           SizedBox(width: 150, child: c[4]),
         ],
@@ -333,12 +364,13 @@ class _Table extends StatelessWidget {
           Expanded(
             child: ListView.builder(
               itemCount: nodes.length,
-              itemExtent: Tokens.tableRowHeight * scale,
+              itemExtent: (stacked ? 56 : Tokens.tableRowHeight) * scale,
               itemBuilder: (context, index) {
                 final node = nodes[index];
                 final isCurrent = node.id == current;
                 final isSelected = node.id == selected;
                 return Pressable(
+                  key: ValueKey(node.id),
                   radius: 0,
                   selected: isSelected,
                   label: nodeTitle(node),
@@ -379,10 +411,7 @@ class _Table extends StatelessWidget {
                           Flag(countryCode: node.exitCountryCode),
                           const SizedBox(width: 10),
                           Flexible(
-                            child: NodeIdentity(
-                              node: node,
-                              strong: isCurrent,
-                            ),
+                            child: NodeIdentity(node: node, strong: isCurrent),
                           ),
                         ],
                       ),
@@ -399,10 +428,7 @@ class _Table extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                         style: t.monoText(12, color: t.t2),
                       ),
-                      _NodeLatencyCell(
-                        latency: app.latency,
-                        nodeId: node.id,
-                      ),
+                      _NodeLatencyCell(latency: app.latency, nodeId: node.id),
                     ]),
                   ),
                 );
@@ -588,32 +614,6 @@ class _Footer extends StatelessWidget {
               ],
             );
           },
-        ),
-      ),
-    );
-  }
-}
-
-class _InvalidEmpty extends StatelessWidget {
-  const _InvalidEmpty();
-
-  @override
-  Widget build(BuildContext context) {
-    final t = Tokens.of(context);
-    return Center(
-      child: Padding(
-        padding: Tokens.pagePadding,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(S.current('invalidT'), style: t.heroTitle),
-            const SizedBox(height: 6),
-            Text(
-              S.current('invalidD'),
-              style: t.sub,
-              textAlign: TextAlign.center,
-            ),
-          ],
         ),
       ),
     );

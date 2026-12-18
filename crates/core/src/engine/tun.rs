@@ -166,13 +166,12 @@ fn policy(state: Ipv6State) -> &'static str {
 }
 
 impl Engine {
-    /// The default interface changed: probes the host's IPv6 path again and,
-    /// when it differs from the running build's, reloads (a kernel switch,
-    /// `KernelSwitched`). Nothing while offline: the path looks lost only
-    /// because every path is; the change that brings the network back
-    /// probes again. Its source is sail's network events (E1b), not wired
-    /// yet.
-    #[allow(dead_code)]
+    /// Re-probes the host's IPv6 path and, when it differs from the running
+    /// build's, reloads (`KernelSwitched`). Nothing while offline: the path
+    /// looks lost only because every path is; the change that brings the
+    /// network back probes again. Live runs trigger `Inner::reprobe_host_ipv6`
+    /// from sail's network events (`engine/network.rs`).
+    #[cfg(test)]
     pub(crate) async fn reprobe_host_ipv6(&self) {
         self.inner.reprobe_host_ipv6().await;
     }

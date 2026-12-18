@@ -2,7 +2,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::*;
 
@@ -263,47 +263,6 @@ fn startup_replaces_occupied_persisted_port_only() {
     drop(listener);
 }
 
-/// Go: TestMigratesVersion1StateInPlace.
-#[test]
-fn migrates_version_1_state_in_place() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (old_user, old_password) = secret();
-    write_state(
-        tmp.path(),
-        &serde_json::json!({
-            "version": 1,
-            "endpoints": { "hk-001": {
-                "node_id": "hk-001", "listen": "127.0.0.1", "port": free_port(),
-                "username": old_user, "password": old_password,
-            }},
-        })
-        .to_string(),
-    );
-    let state = LocalProxyState::open(tmp.path(), &any_port()).unwrap();
-    assert_eq!(state.credentials_reset(), None, "an upgrade is not a reset");
-    let got = state.routed_credential();
-    assert!(got.username != old_user, "legacy username survived");
-    assert!(got.password != old_password, "legacy password survived");
-    assert_ne!(got.port, 0);
-    let raw: Value =
-        serde_json::from_slice(&fs::read(tmp.path().join(STATE_FILE)).unwrap()).unwrap();
-    assert!(raw["version"] == STATE_VERSION, "version not upgraded");
-    assert!(raw.get("endpoints").is_none(), "endpoints kept");
-    let disk = read_state(tmp.path());
-    assert!(valid_prefix(&disk.prefix), "invalid prefix");
-    assert!(disk.password == got.password, "persisted password");
-    assert_eq!(disk.port, got.port);
-    #[cfg(unix)]
-    assert_eq!(mode(&tmp.path().join(STATE_FILE)), 0o600);
-    drop(state);
-    // The upgrade happens once: the next open keeps the generated values.
-    let again = LocalProxyState::open(tmp.path(), &any_port()).unwrap();
-    assert!(
-        same(&again.routed_credential(), &got),
-        "upgraded state not stable"
-    );
-}
-
 /// Go: TestRejectsUnsupportedOrCorruptState. Rust rebuilds such a file
 /// instead of failing `Engine::new` until it is deleted by hand.
 #[test]
@@ -318,7 +277,11 @@ fn unsupported_or_corrupt_state_is_rebuilt() {
             "no-version",
             json!({ "prefix": prefix, "password": password }),
         ),
-        ("legacy-no-map", json!({ "version": 1 })),
+        (
+            "retired-v1",
+            json!({ "version": 1, "endpoints": { "hk-001": { "port": 7890 } } }),
+        ),
+        ("v1-empty", json!({ "version": 1 })),
         (
             "bad-prefix",
             json!({ "version": 2, "prefix": upper, "password": password, "port": 7890 }),

@@ -61,7 +61,7 @@ pub fn resolve_with(
     let raw = match (profile, default_base) {
         (Profile::Prod, Some(base)) => base,
         _ => env
-            .var("PPVPN_API_BASE")
+            .checked_var("PPVPN_API_BASE")?
             .or(default_base)
             .ok_or_else(|| invalid("a dev build needs PPVPN_API_BASE"))?,
     };
@@ -89,6 +89,15 @@ fn validate_origin(raw: &str, allow_loopback_http: bool) -> std::result::Result<
                 "API base must use HTTPS (HTTP is allowed only for loopback development)".into(),
             )
         }
+    }
+    // Use the same URL parser as the diagnostics client. Splitting out
+    // the scheme alone accepts invalid hosts and out-of-range ports.
+    if authority.contains('\\')
+        || authority.chars().any(char::is_whitespace)
+        || authority.ends_with(':')
+        || ppvpn_account::reachability::api_target(raw).is_none_or(|target| target.port == 0)
+    {
+        return Err("API base must have a valid host and port".into());
     }
     Ok(format!("{scheme}://{authority}"))
 }
@@ -189,10 +198,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.api_base, "http://127.0.0.1:8080");
+        for origin in ["http://[::1]:8080", "https://api.example.test:65535"] {
+            let config =
+                resolve_with(Some("dev"), None, &env(&[("PPVPN_API_BASE", origin)])).unwrap();
+            assert_eq!(config.api_base, origin);
+        }
         let config =
             resolve_with(Some("dev"), Some("https://api.example.test"), &env(&[])).unwrap();
         assert_eq!(config.api_base, "https://api.example.test");
         for bad in [
+            "https://api.example.test:70000",
+            "https://api.example.test:0",
+            "https://api.example.test:",
+            "https://api.example.test\\path",
+            "https://api.example.test:port",
+            "https://bad host",
+            "https://[::1",
+            "http://localhost:65536",
             "http://api.example.test",
             "https://api.example.test/v1",
             "https://u:p@api.example.test",

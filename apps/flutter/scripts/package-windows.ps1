@@ -17,7 +17,8 @@
     1. the version: PPVPN_VERSION and PPVPN_BUILD_NUMBER as ci-build.sh reads them (default:
        the workspace's version, build 0); the bundle's ppvpn.exe must carry it
     2. builds ppvpn-service, -install, -uninstall from crates/service, as package.ps1 does
-    3. builds the push agent (apps/flutter/push-agent, release) -> ppvpn-push-agent.exe
+    3. validates optional External-Location Sparse MSIX identity variables (Partner Center
+       or CI -TestSparseMsix) and skips the retired Windows push agent
     4. stages the bundle (ppvpn.exe, flutter_windows.dll, ppvpn_flutter.dll, the plugins' DLLs,
        data\), the agent, the service binaries, wintun.dll (pinned release, sha256-checked),
        WinSparkle.dll (the updater, rust/src/update.rs: the pinned WinSparkle package), the Visual C++ runtime (app-local; every import is then checked to be
@@ -33,8 +34,7 @@
 
   release.yml builds the service in a job of its own, beside the app's (#459):
   -ServiceOnly builds just step 2 into -OutDir (default build\windows-service),
-  and the packaging job passes that directory as -ServiceDir and the app job's
-  push agent as -PushAgent, so that it compiles nothing.
+  and the packaging job passes that directory as -ServiceDir, so that it compiles nothing.
 
   Environment:
     PPVPN_VERSION, PPVPN_BUILD_NUMBER                version and build number (see above)
@@ -69,8 +69,10 @@ param(
   [switch] $ServiceOnly,
   # The service helpers of a -ServiceOnly run, instead of building them.
   [string] $ServiceDir,
-  # ppvpn-push-agent.exe built with the bundle, instead of building it.
-  [string] $PushAgent
+  # Opt-in for CI smoke tests only: pack and self-sign a test External-Location
+  # Sparse MSIX without Partner Center credentials. Refused for signed or
+  # channelled release builds.
+  [switch] $TestSparseMsix
 )
 
 $ErrorActionPreference = "Stop"
@@ -103,7 +105,7 @@ $signStagedScript = Join-Path $PSScriptRoot "sign-staged-pe.ps1"
 $target = "x86_64-pc-windows-msvc"
 if (-not $Bundle) { $Bundle = Join-Path $flutterDir "build\windows\x64\runner\Release" }
 if (-not $OutDir) { $OutDir = Join-Path $repo $(if ($ServiceOnly) { "build\windows-service" } else { "dist\windows" }) }
-if ($ServiceOnly -and ($ServiceDir -or $PushAgent)) { throw "-ServiceOnly builds the service; it takes no -ServiceDir or -PushAgent." }
+if ($ServiceOnly -and $ServiceDir) { throw "-ServiceOnly builds the service; it takes no -ServiceDir." }
 $work = Join-Path $repo "staging\windows-flutter"
 $stage = Join-Path $work "app"
 
@@ -173,6 +175,17 @@ if ($env:PPVPN_WINDOWS_ALLOW_UNSIGNED_CLIENT -eq "0") {
 # run must sign as the service expects (an unsigned ppvpn.exe is refused otherwise).
 $serviceBins = @("ppvpn-service", "ppvpn-service-install", "ppvpn-service-uninstall")
 $serviceRecord = "allow-unsigned-client.txt"
+# A packaging-only job gets both artifacts from earlier jobs and needs no Cargo.
+if (-not $ServiceDir) {
+  Push-Location $repo
+  try {
+    $metadata = Invoke-Native "cargo" @("metadata", "--locked", "--no-deps", "--format-version", "1") | ConvertFrom-Json
+    $cargoTargetDir = $metadata.target_directory
+    if (-not $cargoTargetDir) { throw "cargo metadata returned no target_directory" }
+  } finally {
+    Pop-Location
+  }
+}
 if ($ServiceDir) {
   $serviceOut = (Resolve-Path -LiteralPath $ServiceDir).Path
   $built = (Get-Content -Raw -LiteralPath (Join-Path $serviceOut $serviceRecord)).Trim()
@@ -193,7 +206,7 @@ if ($ServiceDir) {
   } finally {
     Pop-Location
   }
-  $serviceOut = Join-Path $repo "target\$target\service"
+  $serviceOut = Join-Path $cargoTargetDir "$target\service"
 }
 if ($ServiceOnly) {
   New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -205,21 +218,21 @@ if ($ServiceOnly) {
   return
 }
 
-# --- 3. the push agent -------------------------------------------------------------
-if ($PushAgent) {
-  $agentExe = (Resolve-Path -LiteralPath $PushAgent).Path
-} else {
-  # The host's release build with the bridge, the command ci-build.sh runs: alone, its
-  # features (the windows crate's) differ from the bridge's, and everything that shares
-  # them would be built again.
-  Write-Host "==> cargo build ppvpn-flutter ppvpn-push-agent (release)"
-  Push-Location $repo
-  try {
-    Invoke-Native "cargo" @("build", "--release", "--locked", "-p", "ppvpn-flutter", "-p", "ppvpn-push-agent")
-  } finally {
-    Pop-Location
+# --- 3. External-Location Sparse MSIX inputs ---------------------------------------
+$msixIdentityName = "$env:PPVPN_WINDOWS_MSIX_IDENTITY_NAME".Trim()
+$msixPublisher = "$env:PPVPN_WINDOWS_MSIX_PUBLISHER".Trim()
+$msixPublisherDisplayName = "$env:PPVPN_WINDOWS_MSIX_PUBLISHER_DISPLAY_NAME".Trim()
+if (-not $msixPublisherDisplayName) { $msixPublisherDisplayName = "PeakPass Labs LLC" }
+if ($TestSparseMsix) {
+  if ($signing -or $Channel) {
+    throw "-TestSparseMsix is for unsigned CI smoke tests only (cannot combine with WINDOWS_SIGN_COMMAND or -Channel)"
   }
-  $agentExe = Join-Path $repo "target\release\ppvpn-push-agent.exe"
+  $msixIdentityName = "PeakPassLabs.PPVPN.CITest"
+  $msixPublisher = "CN=PPVPN CI Sparse Test"
+  $msixPublisherDisplayName = "PPVPN CI Sparse Test"
+}
+if (($msixIdentityName -and -not $msixPublisher) -or (-not $msixIdentityName -and $msixPublisher)) {
+  throw "PPVPN_WINDOWS_MSIX_IDENTITY_NAME and PPVPN_WINDOWS_MSIX_PUBLISHER must be set together"
 }
 
 # --- 4. stage ------------------------------------------------------------------------
@@ -235,7 +248,6 @@ Get-ChildItem -LiteralPath $stage -Recurse -File |
 foreach ($required in @("ppvpn.exe", "flutter_windows.dll", "ppvpn_flutter.dll", "data\icudtl.dat", "data\app.so", "data\flutter_assets")) {
   if (-not (Test-Path -LiteralPath (Join-Path $stage $required))) { throw "the bundle lacks $required" }
 }
-Copy-Item -LiteralPath $agentExe -Destination (Join-Path $stage "ppvpn-push-agent.exe")
 foreach ($bin in $serviceBins) {
   Copy-Item -LiteralPath (Join-Path $serviceOut "$bin.exe") -Destination (Join-Path $stage "$bin.exe")
 }
@@ -310,11 +322,11 @@ foreach ($pe in Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object 
 if ($missing) { throw "imports neither staged nor part of Windows:`n  $($missing -join "`n  ")" }
 Write-Host "imports: every DLL is staged or part of Windows"
 
-# --- 5. Authenticode (optional) --------------------------------------------------------
+# --- 5. Authenticode (optional) + External-Location Sparse MSIX ------------------------
 # Sign our own binaries and any staged .exe/.dll without an existing Valid
 # third-party signature (preserving valid signatures such as wintun.dll and the
 # Visual C++ runtime), then verify every staged PE file is Valid before NSIS.
-$ownBinaries = @("ppvpn.exe", "ppvpn_flutter.dll", "ppvpn-push-agent.exe", "ppvpn-service.exe",
+$ownBinaries = @("ppvpn.exe", "ppvpn_flutter.dll", "ppvpn-service.exe",
   "ppvpn-service-install.exe", "ppvpn-service-uninstall.exe")
 if ($signing) {
   & $signStagedScript -StageDir $stage -SignScript $signScript -AlwaysSign $ownBinaries
@@ -323,6 +335,49 @@ if ($signing) {
     (Join-Path $PSScriptRoot "check-publisher.ps1"), (Join-Path $stage "ppvpn.exe"))
 } else {
   Write-Host "skipping Authenticode signing for staged binaries (no WINDOWS_SIGN_COMMAND)"
+}
+
+if ($msixIdentityName -and ($signing -or $TestSparseMsix)) {
+  $kitBin = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
+    Sort-Object FullName | Select-Object -Last 1
+  if (-not $kitBin) { throw "makeappx.exe not found under Windows Kits 10" }
+  $kitDir = Split-Path -Parent $kitBin.FullName
+  $msixStage = Join-Path $work "msix"
+  New-Item -ItemType Directory -Force -Path (Join-Path $msixStage "Assets") | Out-Null
+  Copy-Item -LiteralPath (Join-Path $windowsDir "AppLogo.png") -Destination (Join-Path $msixStage "Assets\AppLogo.png")
+  $manifestTemplate = Get-Content -Raw -LiteralPath (Join-Path $windowsDir "AppxManifest.xml.in")
+  $xmlEscape = { param([string] $v) [System.Security.SecurityElement]::Escape($v) }
+  $manifestXml = $manifestTemplate.
+    Replace("@IDENTITY_NAME@", (& $xmlEscape $msixIdentityName)).
+    Replace("@PUBLISHER@", (& $xmlEscape $msixPublisher)).
+    Replace("@PUBLISHER_DISPLAY_NAME@", (& $xmlEscape $msixPublisherDisplayName)).
+    Replace("@VERSION@", (& $xmlEscape $buildVersion))
+  Write-Utf8NoBom (Join-Path $msixStage "AppxManifest.xml") $manifestXml
+  $msixPath = Join-Path $stage "PPVPN.msix"
+  Write-Host "==> makeappx pack ($msixIdentityName)"
+  Invoke-Native $kitBin.FullName @("pack", "/nv", "/o", "/d", $msixStage, "/p", $msixPath)
+  if ($signing) {
+    Invoke-Native "powershell" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $signScript, $msixPath)
+  } else {
+    $signtool = Join-Path $kitDir "signtool.exe"
+    if (-not (Test-Path -LiteralPath $signtool)) { throw "signtool.exe not found beside makeappx.exe" }
+    $cert = New-SelfSignedCertificate -Type Custom -Subject $msixPublisher `
+      -KeyUsage DigitalSignature -FriendlyName "PPVPN CI Sparse Test" `
+      -CertStoreLocation "Cert:\CurrentUser\My" `
+      -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+    try {
+      Invoke-Native $signtool @("sign", "/fd", "SHA256", "/sha1", $cert.Thumbprint, $msixPath)
+      $cerOut = Join-Path (Resolve-Path $OutDir).Path "ppvpn-ci-sparse-test.cer"
+      Export-Certificate -Cert $cert -FilePath $cerOut -Force | Out-Null
+      Write-Host "exported CI sparse test cert: $cerOut"
+    } finally {
+      Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue
+    }
+  }
+  Write-Utf8NoBom (Join-Path $stage "sparse-package-name.txt") ($msixIdentityName + "`n")
+  Write-Host "staged PPVPN.msix ($msixIdentityName)"
+} else {
+  Write-Host "skipping External-Location Sparse MSIX (no Partner Center identity/signing configured)"
 }
 
 # The GPL text, as package.ps1 (CRLF, for the installer's text box and Notepad).

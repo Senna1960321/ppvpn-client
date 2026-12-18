@@ -20,10 +20,10 @@ const fn option_eq(value: Option<&str>, expected: &[u8]) -> bool {
     true
 }
 
-/// Whether runtime end-to-end test environment overrides (`PPVPN_FLUTTER_HOME`,
-/// `PPVPN_API_BASE` over a compiled-in backend, `PPVPN_FLUTTER_E2E`,
-/// `PPVPN_FLUTTER_SYNTHETIC_TRAFFIC`) are enabled in this build: debug and CI
-/// test builds only; never in a shipping release channel or default release build.
+/// Whether runtime end-to-end test environment overrides (`PPVPN_FLUTTER_HOME`
+/// and `PPVPN_API_BASE` over a compiled-in backend) are enabled in this build:
+/// debug and CI test builds only; never in a shipping release channel or
+/// default release build.
 pub(crate) const TEST_ENV_ALLOWED: bool = {
     let is_release_channel = match option_env!("PPVPN_RELEASE_CHANNEL") {
         Some(ch) => !ch.is_empty(),

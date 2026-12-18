@@ -26,9 +26,11 @@ use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record, RecordType};
 
 pub use cache::{Cache, Change};
-pub(crate) use exchange::{Dial, PlainDial, RuntimeDial};
+#[cfg(test)]
+pub(crate) use exchange::PlainDial;
+pub(crate) use exchange::{Dial, RuntimeDial};
 pub use hosts::Hosts;
-pub use servers::{Interface, Prefix, Server};
+pub use servers::{Interface, Server};
 
 /// The TTL of answers from the hosts file.
 pub const HOSTS_TTL: u32 = 10;

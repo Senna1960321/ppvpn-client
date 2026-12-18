@@ -1,13 +1,12 @@
 //! Launch at login (#401 step 4), as the native apps do it: macOS through
 //! `SMAppService.mainApp` (apps/macos LoginItem), in the runner's Swift and
 //! not here; Windows through the per-user Run key (apps/windows
-//! LaunchAtLogin), Linux through an XDG autostart entry (apps/linux
-//! Autostart). The system holds the state: it is
-//! read back each time, never kept in the app's settings. Off by default.
+//! LaunchAtLogin). The system holds the state: it is read back each time,
+//! never kept in the app's settings. Off by default.
 //!
-//! The Windows and Linux entries start the app with `--background`: the tray
-//! only, no window. The macOS login item starts it without arguments and the
-//! window opens, as the native app's does.
+//! The Windows entry starts the app with `--background`: the tray only, no
+//! window. The macOS login item starts it without arguments and the window
+//! opens, as the native app's does.
 
 /// Command-line flag that starts the app hidden in the tray.
 pub(crate) const BACKGROUND_ARGUMENT: &str = "--background";
@@ -218,68 +217,27 @@ mod platform {
     }
 }
 
-/// Linux (and other Unix desktops): an XDG autostart entry, honoured by
-/// GNOME, KDE and most other desktops. Like the menu entry, it caps glibc's
-/// malloc arenas: the standard engine runs in this process.
+/// Targets without desktop launch-at-login support in the bridge.
 #[cfg(not(any(target_os = "macos", windows)))]
 mod platform {
-    use std::path::PathBuf;
-
     use crate::api::UiLaunchAtLogin;
 
-    /// The native app's application id (apps/linux PPVPNApplication.Id):
-    /// the entry's file name and icon.
-    const APP_ID: &str = "com.peakpassvpn.ppvpn.desktop";
-
-    /// `$XDG_CONFIG_HOME/autostart/<id>.desktop`, `~/.config` when the
-    /// variable is unset or not absolute.
-    fn entry_path() -> Option<PathBuf> {
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-        Some(config.join("autostart").join(format!("{APP_ID}.desktop")))
-    }
+    const UNSUPPORTED: &str = "launch at login is not available on this system";
 
     pub(crate) fn state() -> Result<UiLaunchAtLogin, String> {
         Ok(UiLaunchAtLogin {
-            enabled: entry_path().is_some_and(|path| path.exists()),
+            enabled: false,
             needs_approval: false,
         })
     }
 
-    pub(crate) fn set(enabled: bool) -> Result<(), String> {
-        let path = entry_path().ok_or("HOME is not set")?;
-        let failed = |error: std::io::Error| format!("{}: {error}", path.display());
-        if !enabled {
-            return match std::fs::remove_file(&path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
-                _ => Ok(()),
-            };
-        }
-        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(failed)?;
-        }
-        let entry = format!(
-            "[Desktop Entry]\n\
-             Type=Application\n\
-             Name=PPVPN\n\
-             Exec=env MALLOC_ARENA_MAX=2 \"{}\" {}\n\
-             Icon={APP_ID}\n\
-             X-GNOME-Autostart-enabled=true\n\
-             NoDisplay=true\n",
-            exe.display(),
-            super::BACKGROUND_ARGUMENT,
-        );
-        std::fs::write(&path, entry).map_err(failed)
+    pub(crate) fn set(_enabled: bool) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
     }
 
-    /// The desktop has no setting that holds the entry back.
     pub(crate) fn open_settings() -> Result<(), String> {
-        Ok(())
+        Err(UNSUPPORTED.into())
     }
 
-    /// Not rewritten at start, as in the native app.
     pub(crate) fn refresh() {}
 }

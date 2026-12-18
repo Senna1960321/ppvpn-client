@@ -1,10 +1,10 @@
 # 构建
 
 命令都在仓库根执行，路径相对仓库根。完整步骤在 `apps/flutter/README.md`（macOS 与 Windows 的 Flutter
-桌面应用和安装包）和 `apps/macos/README.md`（macOS 的推送代理和打包）。
+桌面应用和安装包）和 `apps/macos/README.md`（macOS 打包脚本与升级迁移 plist）。
 
 工具链：Rust 1.98.1（仓库根的 `rust-toolchain.toml`）；Flutter（`apps/flutter/scripts/install-flutter.sh`）；
-macOS 用 Xcode、XcodeGen 和 Swift 6.4。
+macOS 用 Xcode 和 Swift，不需要 XcodeGen。
 
 ## 共用的前置步骤
 
@@ -19,11 +19,14 @@ core 二进制。
 cargo build --locked -p ppvpn-service --profile service --bins
 ```
 
+打包脚本从仓库根运行 `cargo metadata` 读取原生库和服务的输出目录，支持 `CARGO_TARGET_DIR` 和 Cargo
+配置中的 `build.target-dir`。Bash 脚本用 Python 3 解析结果（Windows 上使用 `python`）。
+
 ## 各平台
 
 - 桌面图形应用为 macOS 与 Windows 的 Flutter 版（`apps/flutter`），由 `apps/flutter/scripts/ci-build.sh` 构建；Linux 平台交付 `ppvpn-cli` 静态归档（`tools/cli/build-release.sh`）。
-- **macOS**：`apps/flutter/scripts/package-macos.sh` 打包，它用 `apps/macos/scripts/bootstrap.sh`
-  生成 `PPVPNClient` Swift 包和 `PPVPN.xcodeproj`，构建推送代理（`PPVPNAgent`）。
+- **macOS**：`apps/flutter/scripts/package-macos.sh` 用 `packaging/macos/SparkleArtifacts` 独立解析
+  Sparkle（工具链签名）并用 `tools/desktop/macos/build-sparkle.sh` 构建带全屏抑制补丁的 `Sparkle.framework`，不再 bootstrap 或构建旧代理/FFI。签名构建所需的 APNs profile 见 [发布配置](../release.md#macos-apns-签名与配置)。
 - **Windows**：Windows 安装包由 `apps/flutter/scripts/package-windows.ps1` 打包（MSVC 工具链），自己构建 service。Windows
   安装包里另有 `wintun.dll`（增强模式的 TUN 驱动，`package-windows.ps1` 下载并按哈希校验）。
 
@@ -34,9 +37,10 @@ cargo build --locked -p ppvpn-service --profile service --bins
 tools/desktop/build-service.sh macos
 ```
 
-macOS 的打包（`apps/flutter/scripts/package-macos.sh`）需要这些产物。
+macOS 打包脚本（`apps/flutter/scripts/package-macos.sh`）优先使用目标架构的服务程序，缺少对应文件时才使用通用版。
+用 `tools/desktop/build-service.sh macos-arm64` 或 `macos-x86_64` 单独重建后，可以直接打包该架构。
 
-## 尚未迁入的部分
+## 安装包工作流
 
-安装包的打包与发布工作流尚未迁入：安装包暂时不从本仓库构建。每次提交的 CI 见
-[docs/desktop/ci.md](ci.md)。
+安装包由本仓库的 `release.yml` 构建；PR 的 macOS 打包检查在 `ci.yml` 的 `flutter` job 里。
+触发条件见 [docs/desktop/ci.md](ci.md)，手工验收见 [QA 清单](qa-checklist.md)。

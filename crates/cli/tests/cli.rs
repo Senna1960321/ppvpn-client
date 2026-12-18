@@ -71,6 +71,41 @@ fn run(args: &[&str]) -> Outcome {
 }
 
 #[test]
+fn the_binary_only_requires_unicode_for_environment_values_it_uses() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Command;
+
+    let home = tempfile::tempdir().unwrap();
+    let binary = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ppvpn"));
+        command.env_clear().env("HOME", home.path()).arg("--json");
+        command
+    };
+    let invalid = OsStr::from_bytes(b"demo-\xff");
+    for (name, value) in [
+        (OsStr::new("LABEL"), invalid),
+        (invalid, OsStr::new("value")),
+    ] {
+        let out = binary().env(name, value).arg("version").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty());
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["cli_version"], buildinfo::version());
+    }
+
+    // A path that is actually needed must not silently select a fallback.
+    let out = binary().env("HOME", invalid).arg("mode").output().unwrap();
+    assert_eq!(out.status.code(), Some(8), "{out:?}");
+    assert!(out.stderr.is_empty());
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["code"], "ENVIRONMENT_INVALID");
+    assert!(json["message"].as_str().unwrap().contains("HOME"));
+    assert!(!json["message"].as_str().unwrap().contains("demo"));
+}
+
+#[test]
 fn version_text_and_json() {
     let out = run(&["version"]);
     assert_eq!(
@@ -156,6 +191,28 @@ fn json_help_preserves_the_requested_command_and_output_contract() {
 }
 
 #[test]
+fn ingress_commands_accept_global_options_after_the_parent() {
+    for command in ["pin", "auto"] {
+        let help = run(&["ingress", "--json", command, "-h"]);
+        assert_eq!(help.code, 0);
+        assert_eq!(help.json()["help"], run(&["ingress", command, "-h"]).stdout);
+        let missing = run(&["ingress", "--json", command]);
+        assert_eq!(missing.code, 2);
+        assert_eq!(missing.json()["code"], "INVALID_ARGUMENT");
+
+        // The end-of-options marker still allows a literal node ID.
+        let query = run(&["ingress", "--json", "--", command]);
+        assert_eq!(query.json()["code"], "CORE_NOT_RUNNING");
+    }
+    for args in [
+        &["ingress", "node", "pin", "other", "9001"][..],
+        &["ingress", "--json", "node", "auto", "other"],
+    ] {
+        assert_eq!(run(args).code, 2, "{args:?}");
+    }
+}
+
+#[test]
 fn arguments_are_checked_before_anything_else() {
     let cases: &[&[&str]] = &[
         &["use"],
@@ -164,6 +221,8 @@ fn arguments_are_checked_before_anything_else() {
         &["proxy", "credential", "a", "b"],
         &["proxy", "credential", " "],
         &["probe"],
+        &["--json", "probe", ""],
+        &["--json", "probe", "  ", "--type", "availability"],
         &["probe", "a", "b"],
         &["probe", "node", "--all"],
         &["probe", "--all", "--type", "availability"],
@@ -172,6 +231,13 @@ fn arguments_are_checked_before_anything_else() {
         &["probe", "--all", "--timeout", "0s"],
         &["probe", "--all", "--timeout", "0.5ms"],
         &["probe", "--all", "--timeout", "soon"],
+        &[
+            "--json",
+            "probe",
+            "--all",
+            "--timeout",
+            "10000000000000000000s10000000000000000000s",
+        ],
         &["probe", "--all", "--concurrency", "0"],
         &["probe", "--all", "--concurrency", "33"],
         &["mode", "rules", "global"],
@@ -192,7 +258,10 @@ fn arguments_are_checked_before_anything_else() {
     for args in cases {
         let out = run(args);
         assert_eq!(out.code, 2, "{args:?}: {} {}", out.stdout, out.stderr);
-        if args.first() != Some(&"--json") {
+        if args.first() == Some(&"--json") {
+            assert_eq!(out.json()["code"], "INVALID_ARGUMENT", "{args:?}");
+            assert!(out.stderr.is_empty(), "{args:?}: {}", out.stderr);
+        } else {
             assert!(
                 out.stdout.is_empty(),
                 "{args:?} wrote to stdout: {:?}",
@@ -207,6 +276,10 @@ fn completion_scripts_for_each_shell() {
     for shell in ["bash", "zsh", "fish"] {
         let out = run(&["completion", shell]);
         assert_eq!(out.code, 0, "{shell}: {}", out.stderr);
+        assert!(!out.stdout.contains("daemon"), "{shell}: hidden command");
+        assert!(out.stdout.contains("start"), "{shell}: public command");
+        assert!(out.stdout.contains("pin"), "{shell}: nested command");
+        assert!(out.stdout.contains("json"), "{shell}: global flag");
         assert!(out.stdout.contains("ppvpn"), "{shell}");
         assert!(
             out.stdout.contains("ingress"),
@@ -216,10 +289,11 @@ fn completion_scripts_for_each_shell() {
 }
 
 #[test]
-fn completion_reports_a_closed_output_stream() {
-    struct ClosedPipe;
+fn commands_report_a_closed_output_stream() {
+    struct ClosedPipe(usize);
     impl std::io::Write for ClosedPipe {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0 += 1;
             Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "output closed",
@@ -231,12 +305,69 @@ fn completion_reports_a_closed_output_stream() {
         }
     }
 
-    for shell in ["bash", "zsh", "fish"] {
-        let args = ["ppvpn", "completion", shell].map(std::ffi::OsString::from);
+    for args in [
+        &["ppvpn", "version"][..],
+        &["ppvpn", "--json", "version"],
+        &["ppvpn", "completion", "bash"],
+        &["ppvpn", "completion", "zsh"],
+        &["ppvpn", "completion", "fish"],
+        &["ppvpn", "--help"],
+        &["ppvpn", "team", "use", "-h"],
+        &["ppvpn", "--json", "-h"],
+        &["ppvpn", "team", "use", "--help", "--json"],
+    ] {
+        let argv: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let mut pipe = ClosedPipe(0);
         let mut stderr = Vec::new();
-        let code = ppvpn_cli::run(&args, &Home::new().env(), &mut ClosedPipe, &mut stderr);
-        assert_eq!(code, 1, "{shell}");
-        assert_eq!(stderr, b"Error: output closed\n", "{shell}");
+        let code = ppvpn_cli::run(&argv, &Home::new().env(), &mut pipe, &mut stderr);
+        assert_eq!(code, 1, "{args:?}");
+        // Do not try to append a JSON error to a failed JSON write.
+        assert_eq!(pipe.0, 1, "{args:?}");
+        if args.contains(&"--json") {
+            assert!(stderr.is_empty(), "{args:?}");
+        } else {
+            assert_eq!(stderr, b"Error: output closed\n", "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn a_partial_json_result_is_not_followed_by_a_second_document() {
+    #[derive(Default)]
+    struct ShortWrite {
+        bytes: Vec<u8>,
+        failed: bool,
+    }
+    impl std::io::Write for ShortWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if self.bytes.is_empty() {
+                self.bytes.push(buf[0]);
+                return Ok(1);
+            }
+            if !self.failed {
+                self.failed = true;
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for command in ["version", "mode", "--help"] {
+        let argv = ["ppvpn", "--json", command].map(std::ffi::OsString::from);
+        let mut stdout = ShortWrite::default();
+        let mut stderr = Vec::new();
+        let code = ppvpn_cli::run(&argv, &Home::new().env(), &mut stdout, &mut stderr);
+        assert_eq!(code, 1, "{command}");
+        assert!(stderr.is_empty(), "{command}");
+        assert_eq!(String::from_utf8(stdout.bytes).unwrap(), "{", "{command}");
     }
 }
 

@@ -1,28 +1,14 @@
 # Third-party notices
 
-## sing-box v1.13.12
+## The Rust `ppvpn-core` and workspace crates (`crates/`)
 
-`ppvpn-core` incorporates and links to [sing-box](https://github.com/SagerNet/sing-box), licensed under the GNU General Public License version 3 or later with the following additional term:
-
-> Copyright (C) 2022 by nekohasekai <contact-sagernet@sekai.icu>
->
-> This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
->
-> This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
->
-> You should have received a copy of the GNU General Public License along with this program. If not, see <http://www.gnu.org/licenses/>.
->
-> In addition, no derivative work may use the name or imply association with this application without prior consent.
-
-PPVPN and `ppvpn-core` are not affiliated with or endorsed by the sing-box project or its maintainers.
-
-## The Rust `ppvpn-core` (`crates/`)
-
-The Rust `ppvpn-core`, `ppvpn-account` and `ppvpn-cli` crates are built from source together with their dependencies, which are linked into the binaries. Every dependency's license is compatible with the GNU GPL v3 or later; the complete list, with each crate's declared license, is what `cargo metadata --format-version 1` reports for this workspace's `Cargo.lock`, and each crate's own license text ships with its source.
+The Rust `ppvpn-core`, `ppvpn-account`, `ppvpn-cli`, `ppvpn-desktop`, `ppvpn-engine-host`, `ppvpn-service` and `ppvpn-tunnel-host` crates are built from source together with their dependencies, which are linked into the shipped binaries. Every dependency's license is compatible with the GNU GPL v3 or later; the complete list, with each crate's declared license, is what `cargo metadata --format-version 1` reports for this workspace's `Cargo.lock`, and each crate's own license text ships with its source.
 
 ### Sail
 
 `ppvpn-core` links [Sail](https://github.com/peakpassvpn/sail), licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0); code Sail took from leaf keeps its original copyright. Sail's own third-party notices are in its `THIRD_PARTY_LICENSES.md`; the parts that reach `ppvpn-core`'s binaries are repeated below.
+
+([sing-box](https://github.com/SagerNet/sing-box), GNU GPL v3 or later, is used only by local Go test harnesses under `test/go.mod` and is not linked into or distributed with any shipped binary.)
 
 ### BoringSSL (through `btls` and `btls-sys`)
 
@@ -30,7 +16,7 @@ TLS, REALITY included, uses [BoringSSL](https://boringssl.googlesource.com/borin
 
 ### Patched dependencies
 
-The workspace's `[patch.crates-io]` builds these from forks, under their upstream licenses: `btls` and `btls-sys` (above), `quinn-proto` (MIT OR Apache-2.0), `route_manager` (Apache-2.0) and `netconfig-rs` (MIT).
+The workspace's `[patch.crates-io]` builds these from forks, under their upstream licenses: `btls` and `btls-sys` (above), and `quinn` and `quinn-proto` (MIT OR Apache-2.0).
 
 ### webpki-root-certs 1.0.9
 
@@ -178,9 +164,9 @@ The remaining crates are under permissive licenses, most under MIT OR Apache-2.0
 
 PPVPN and `ppvpn-core` are not affiliated with or endorsed by the authors of these components.
 
-## The Flutter desktop prototype (`apps/flutter/`)
+## The Flutter app (`apps/flutter/`)
 
-Not part of any release (#387). Besides the Rust crates above it bundles:
+Shipped desktop and mobile app (#401). Besides the Rust crates above it bundles:
 
 - [Inter](https://github.com/rsms/inter), through forui, under the SIL Open Font License 1.1.
 - [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) 2.304 (`apps/flutter/assets/fonts`), under the SIL Open Font License 1.1 (`JetBrainsMono-OFL.txt` there).

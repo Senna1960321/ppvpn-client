@@ -12,7 +12,7 @@ import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart'
-    show defaultTargetPlatform, TargetPlatform;
+    show defaultTargetPlatform, TargetPlatform, ValueListenable;
 import 'package:flutter/cupertino.dart' show CupertinoPageRoute;
 import 'package:flutter/widgets.dart';
 import 'package:forui/forui.dart';
@@ -105,9 +105,12 @@ class _PhoneShellState extends State<PhoneShell> {
         );
       }
       final s = S.current;
+      final session = app.messages.session.value;
       final bell = PhoneBell(
         unread: snapshot.unread,
-        onPress: () => openMessages(context, app),
+        onPress: () {
+          if (session == app.messages.session.value) openMessages(context, app);
+        },
       );
       final page = switch (_tab) {
         _Tab.overview => PhoneOverview(
@@ -115,7 +118,9 @@ class _PhoneShellState extends State<PhoneShell> {
           bell: bell,
           onNodes: () => setState(() => _tab = _Tab.nodes),
         ),
-        _Tab.nodes => PhoneNodes(app: app),
+        // A replacement account can arrive without an intervening sign-in
+        // screen. Keep search text and region filters within this session.
+        _Tab.nodes => PhoneNodes(key: ValueKey(session), app: app),
         _Tab.me => PhoneScaffold(
           title: s('me'),
           trailing: bell,
@@ -668,33 +673,82 @@ class _PhonePageRoute<T> extends CupertinoPageRoute<T> {
 /// goes back with a swipe from the screen's left edge (#535). Elsewhere it
 /// slides in from the end over [Tokens.motionPage]. Routes sit beside the
 /// app's home, so the page gets forui's theme and the body text style here.
-Future<T?> pushPhonePage<T>(BuildContext context, Widget page) {
+Future<T?> pushPhonePage<T>(
+  BuildContext context,
+  Widget page, {
+  ValueListenable<int>? session,
+}) => _pushPhoneRoute<T>(
+  Navigator.of(context),
+  _phoneRoute<T>(context, page, session: session),
+  session: session,
+);
+
+PageRoute<T> _phoneRoute<T>(
+  BuildContext context,
+  Widget page, {
+  ValueListenable<int>? session,
+}) {
+  final openedIn = session?.value;
   Widget themed(BuildContext context) {
     final t = Tokens.of(context);
-    return FTheme(
+    final content = FTheme(
       data: t.forui,
       child: DefaultTextStyle(style: t.body, child: page),
     );
+    if (session == null) return content;
+    // A popped route can still paint while animating out.
+    return ValueListenableBuilder(
+      valueListenable: session,
+      child: content,
+      builder: (_, current, child) => current == openedIn ? child! : const SizedBox.shrink(),
+    );
   }
 
-  if (defaultTargetPlatform == TargetPlatform.iOS)
-    return Navigator.of(context).push<T>(_PhonePageRoute<T>(builder: themed));
-  return Navigator.of(context).push<T>(
-    PageRouteBuilder<T>(
-      transitionDuration: Tokens.motion(context, Tokens.motionPage),
-      reverseTransitionDuration: Tokens.motion(context, Tokens.motionFast),
-      pageBuilder: (context, _, _) => themed(context),
-      transitionsBuilder: (context, animation, _, child) => SlideTransition(
-        position: animation.drive(
-          Tween(
-            begin: const Offset(1, 0),
-            end: Offset.zero,
-          ).chain(CurveTween(curve: Tokens.motionCurve)),
-        ),
-        child: child,
+  if (defaultTargetPlatform == TargetPlatform.iOS) {
+    return _PhonePageRoute<T>(builder: themed);
+  }
+  return PageRouteBuilder<T>(
+    transitionDuration: Tokens.motion(context, Tokens.motionPage),
+    reverseTransitionDuration: Tokens.motion(context, Tokens.motionFast),
+    pageBuilder: (context, _, _) => themed(context),
+    transitionsBuilder: (context, animation, _, child) => SlideTransition(
+      position: animation.drive(
+        Tween(
+          begin: const Offset(1, 0),
+          end: Offset.zero,
+        ).chain(CurveTween(curve: Tokens.motionCurve)),
       ),
+      child: child,
     ),
   );
+}
+
+Future<T?> _pushPhoneRoute<T>(
+  NavigatorState navigator,
+  PageRoute<T> route, {
+  ValueListenable<int>? session,
+}) {
+  final openedIn = session?.value;
+  final result = navigator.push<T>(route);
+  if (session == null) return result;
+
+  // The list and detail live above PhoneShell. Let Cupertino finish any
+  // interactive pop first: disposing its controller during a cancelled
+  // swipe would leave the navigator waiting for the gesture to end.
+  final gesture = navigator.userGestureInProgressNotifier;
+  void dismiss() {
+    if (session.value == openedIn || gesture.value) return;
+    scheduleMicrotask(() {
+      if (route.isActive && !gesture.value) navigator.removeRoute(route);
+    });
+  }
+
+  session.addListener(dismiss);
+  gesture.addListener(dismiss);
+  return result.whenComplete(() {
+    session.removeListener(dismiss);
+    gesture.removeListener(dismiss);
+  });
 }
 
 /// Pushes the choices of a row: one 50 row each, the current one checked;
@@ -857,14 +911,30 @@ class PhoneTile extends StatelessWidget {
   }
 }
 
-/// The message center, pushed.
-void openMessages(BuildContext context, AppState app) => unawaited(
-  pushPhonePage<void>(
+/// One message page per navigator: notification taps reuse its listener
+/// instead of opening the detail underneath a second, empty inbox page.
+final _messageRoutes = Expando<PageRoute<void>>();
+
+void openMessages(BuildContext context, AppState app) {
+  final navigator = Navigator.of(context);
+  final existing = _messageRoutes[navigator];
+  if (existing != null && existing.isActive) {
+    navigator.popUntil((route) => identical(route, existing));
+    return;
+  }
+  final route = _phoneRoute<void>(
     context,
     PhoneScaffold(
       title: S.current('msgCenter'),
       back: true,
       child: PhoneMessagesPage(app: app),
     ),
-  ),
-);
+    session: app.messages.session,
+  );
+  _messageRoutes[navigator] = route;
+  unawaited(
+    _pushPhoneRoute<void>(navigator, route, session: app.messages.session).then((_) {
+      if (identical(_messageRoutes[navigator], route)) _messageRoutes[navigator] = null;
+    }),
+  );
+}

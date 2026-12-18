@@ -12,6 +12,14 @@ import 'dart:ui';
 import 'settings.dart';
 import 'src/rust/api.dart' as rust;
 
+/// RFC 3339 as the local subscription date, YYYY-MM-DD.
+String? subscriptionDate(String? rfc3339) {
+  final time = rfc3339 == null ? null : DateTime.tryParse(rfc3339)?.toLocal();
+  if (time == null) return null;
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${time.year}-${two(time.month)}-${two(time.day)}';
+}
+
 class S {
   S._(this._table, this.locale);
 
@@ -85,13 +93,18 @@ const _zh = <String, String>{
   'noSubD': '购买订阅后即可连接节点。',
   'expiredT': '订阅已过期',
   'expiredD': '你的订阅已于 {d} 到期，续费后即可恢复连接。',
+  'expiredNoDateD': '你的订阅已到期，续费后即可恢复连接。',
+  'expiredOn': '已于 {d} 到期',
   'buy': '购买订阅',
   'refresh': '刷新',
   'teamOffT': '团队已停用',
   'teamOffD': '“{team}”已被管理员停用。切换到其他团队以继续使用。',
   'switchTeam': '切换团队',
+  'teamsFailed': '无法加载团队列表',
+  'teamsEmpty': '暂无团队',
   'personal': '个人',
   'teamDisabled': '已停用',
+  'teamSwitchFailed': '团队切换失败，请重试。',
   'cfgT': '节点配置无效',
   'cfgD': '最新的节点配置无法解析，正在继续使用之前的配置。',
   'colName': '节点',
@@ -153,6 +166,7 @@ const _zh = <String, String>{
   'account': '账户',
   'team': '团队',
   'ok': '好',
+  'vpnPermissionHint': '连接需要 VPN 权限。请再次点击连接，并在系统提示中允许。',
   'st_connecting': '正在连接',
   'st_disconnecting': '正在断开',
   'st_failed': '连接失败',
@@ -221,6 +235,7 @@ const _zh = <String, String>{
   'general': '通用',
   'advanced': '高级',
   'appearance': '外观',
+  'preferencesSaveFailed': '无法保存设置，请重试。',
   'sys': '跟随系统',
   'light': '浅色',
   'dark': '深色',
@@ -300,6 +315,7 @@ const _zh = <String, String>{
   'settingsMenuWin': '设置',
   'preferences': '首选项',
   'checkUpdates': '检查更新…',
+  'checkingUpdates': '正在检查…',
   'apkInstall': '下载并安装',
   'apkDownloading': '正在下载…',
   'apkPermission': '请在系统设置中允许此来源安装应用，然后返回并再次点击“下载并安装”。',
@@ -383,14 +399,19 @@ const _en = <String, String>{
   'noSubD': 'Buy a subscription to start connecting to nodes.',
   'expiredT': 'Subscription Expired',
   'expiredD': 'Your subscription expired on {d}. Renew to reconnect.',
+  'expiredNoDateD': 'Your subscription has expired. Renew to reconnect.',
+  'expiredOn': 'Expired on {d}',
   'buy': 'Buy Subscription',
   'refresh': 'Refresh',
   'teamOffT': 'Team Disabled',
   'teamOffD':
       '“{team}” was disabled by its admin. Switch to another team to continue.',
   'switchTeam': 'Switch Team',
+  'teamsFailed': 'Couldn’t load teams',
+  'teamsEmpty': 'No teams found',
   'personal': 'Personal',
   'teamDisabled': 'Disabled',
+  'teamSwitchFailed': 'Could not switch teams. Please try again.',
   'cfgT': 'Node Configuration Invalid',
   'cfgD': 'The latest node configuration couldn’t be parsed. Still using the previous configuration.',
   'colName': 'Node',
@@ -453,6 +474,7 @@ const _en = <String, String>{
   'account': 'Account',
   'team': 'Team',
   'ok': 'OK',
+  'vpnPermissionHint': 'VPN permission is required. Tap Connect again and allow the system request.',
   'st_connecting': 'Connecting',
   'st_disconnecting': 'Disconnecting',
   'st_failed': 'Connection Failed',
@@ -522,6 +544,7 @@ const _en = <String, String>{
   'general': 'General',
   'advanced': 'Advanced',
   'appearance': 'Appearance',
+  'preferencesSaveFailed': 'Could not save your settings. Please try again.',
   'sys': 'System',
   'light': 'Light',
   'dark': 'Dark',
@@ -602,6 +625,7 @@ const _en = <String, String>{
   'settingsMenuWin': 'Settings',
   'preferences': 'Preferences',
   'checkUpdates': 'Check for Updates…',
+  'checkingUpdates': 'Checking…',
   'apkInstall': 'Download and Install',
   'apkDownloading': 'Downloading…',
   'apkPermission': 'Allow installs from this source in Settings, then return and tap Download and Install again.',

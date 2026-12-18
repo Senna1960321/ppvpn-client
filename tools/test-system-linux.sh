@@ -58,7 +58,7 @@ tun() {
 # dns-local and the host-IPv6 re-probe across network changes (#61, #69) on
 # the Rust engine (ppvpn-core-lab), strictly: SWITCH_GRACE_MS=0, the change
 # reported within 2 s and the first query after it on the new network
-# (docs/rust-parity.md). Scripts that build namespaces of their own, through
+# (#214). Scripts that build namespaces of their own, through
 # run.sh --host for the timeout and the host check.
 network_change() {
   # Cargo can put the host in a custom target directory or target triple.

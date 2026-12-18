@@ -20,12 +20,6 @@ use crate::errors::{ClientErrorInfo, ErrorCode};
 use crate::standard::{CoreLauncher, Launched};
 use crate::ClientConfig;
 
-/// Engine and sail versions, for diagnostics.
-#[allow(dead_code)]
-pub(crate) fn version() -> ppvpn_core::VersionInfo {
-    Engine::version()
-}
-
 // ---------------------------------------------------------------------------
 // Launcher
 // ---------------------------------------------------------------------------
@@ -245,6 +239,7 @@ fn api_error(error: ApiError) -> CoreCallError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TempDir;
     use ppvpn_core::ApplyRequest;
     use serde_json::json;
 
@@ -252,27 +247,6 @@ mod tests {
     fn mobile_platforms_keep_mobile_engine_settings() {
         assert_eq!(platform("ios"), Platform::Ios);
         assert_eq!(platform("android"), Platform::Android);
-    }
-
-    /// A fresh directory, removed on drop.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("ppvpn-engine-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
     }
 
     fn config(dir: &Path) -> ClientConfig {
@@ -310,7 +284,7 @@ mod tests {
 
     #[test]
     fn the_rust_core_links() {
-        let version = super::version();
+        let version = Engine::version();
         assert!(!version.core_version.is_empty());
         assert!(!version.sail_version.is_empty());
         assert!(!version.sail_commit.is_empty());

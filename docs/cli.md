@@ -14,6 +14,8 @@ follows the engine: while an engine method is not implemented yet, the command r
 stderr, opens the URL in the default browser unless `--no-browser` is given, and waits until the
 authorization is confirmed, denied or expired. A CLI login is its own device session, separate from the
 desktop app's: the CLI sends no product header and only accepts access tokens whose audience is `cli`.
+With `--no-browser`, if stderr cannot accept the instructions, the command exits with
+`LOGIN_INSTRUCTIONS_UNAVAILABLE` (exit 1) before polling for confirmation.
 
 The device credential is kept in the platform secret store and nowhere else:
 
@@ -67,6 +69,11 @@ control channel:
 - `stop` asks the daemon to shut core down (at most 10 seconds) and waits for it to exit; if the control
   channel is gone, it sends SIGTERM to the verified process;
 - if `start` launched a daemon and then failed to apply or start, it stops that daemon again.
+
+`start`, `restart` and a `mode` change that refreshes an expired profile release the settings lock
+before printing warnings about cleared pins or a reset selection, then print the result. A slow
+reader can still block the command's output, but other commands can edit the settings. If writing the
+result fails in foreground mode, the CLI shuts the daemon down before returning the output error.
 
 Errors from core keep their code; `--json` also includes core's `field` when there is one. Core's runtime codes
 map to exits 2 (`NODE_NOT_FOUND`, `INGRESS_NOT_FOUND`, `PINS_INVALID`, `ROUTING_MODE_INVALID`), 5
@@ -148,6 +155,10 @@ ppvpn [--json] [--no-color] <command>
 | `doctor [--network]` | privacy-safe diagnostics; `--network` also checks reaching the API host: the system resolver's and AliDNS's and DNSPod's DoH answers, and TCP and TLS to each address (#521) |
 | `version` / `completion <bash\|zsh\|fish>` | version; shell completion script |
 
+Global flags can appear before or after a command, including between a parent and its subcommand
+(e.g. `ppvpn ingress --json pin <node-id> <endpoint-key>`). Use `ppvpn ingress -- pin` or
+`ppvpn ingress -- auto` to query a node whose ID matches a subcommand.
+
 Argument values are checked before any file, keychain, network or core access. For example, `probe` needs
 either one node ID or `--all` for entrance probes and exactly one node ID for availability probes, a timeout
 between 1 ms and 2 minutes, and a concurrency between 1 and 32. Each ingress gets its own timeout;
@@ -158,10 +169,15 @@ the CLI allows enough time for the selected ingresses to run in batches of that 
 - Without `--json`, results go to stdout and errors to stderr as `Error: <message>`.
 - With `--json`, stdout carries exactly one JSON value per invocation, for errors too:
   `{"ok": false, "code": "<CODE>", "message": "<text>", "retryable": <bool>}`. Progress and warnings go to
-  stderr.
+  stderr. If writing a successful result fails, the CLI exits with code 1 and leaves any partial
+  JSON as is. It never appends a second document.
 - `--json` combined with `-h` or `--help` returns `{"ok": true, "help": "<text>"}` for the requested
-  command. The text is the same as the corresponding plain help, including line breaks.
+  command. The text is the same as the corresponding plain help, including line breaks. If stdout
+  fails while writing help, the exit code is 1.
 - `code` is stable and upper-case; `message` is for people and may change.
+- Unrelated Unix environment entries may contain arbitrary bytes. If a command needs a text setting
+  such as `HOME` and the supplied value is not UTF-8, it reports `ENVIRONMENT_INVALID` (exit 8) and
+  names the variable without printing its value.
 - Byte counts in text output use decimal units, as the backend counts traffic: 1 KB = 1000 bytes, 1 MB = 10⁶,
   1 GB = 10⁹, 1 TB = 10¹² (`traffic` prints `400.0 GB (400000000000 bytes)`). JSON always has the exact byte count.
 
@@ -200,7 +216,9 @@ into other applications, so they must not change.
 
 When the runtime directory is too long for a Unix socket address (`sun_path`: 104 bytes on macOS, 108 on
 Linux), the control socket moves to a private, owner-checked `0700` directory `ppvpn-cli-<uid>/` under the
-system temporary directory, named after a hash of the runtime directory.
+system temporary directory, named after a hash of the runtime directory. An absolute `TMPDIR` is used
+when the complete socket path fits there. Otherwise the same private directory and name are used under
+`/tmp`.
 
 The process record survives reboots, so a recorded process counts as the CLI's daemon only when its PID is
 alive, runs the recorded executable, and is the process that was recorded: on Linux the same boot (the
@@ -223,6 +241,10 @@ apply ([host integration](host-integration.md), section 4.1):
 Unknown fields are ignored and an unknown `routing_mode` falls back to `rules`.
 The settings file is limited to 64 KiB. If the formatted JSON would exceed that limit, the CLI tries compact
 JSON. If it still does not fit, the CLI reports `SETTINGS_UNAVAILABLE` (exit 8) and keeps the previous file.
+For `mode`, `use`, `ingress pin` and `ingress auto`, the CLI checks the size, writes the replacement
+to a temporary file and syncs it before changing the running instance. A rejected live change
+discards the temporary file. The final atomic rename follows a successful edit. If that rename
+fails, the CLI reports the save error and the live choice can differ from the saved one.
 
 ## Build
 
