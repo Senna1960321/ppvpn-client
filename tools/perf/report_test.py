@@ -34,6 +34,45 @@ class EmptyReport(unittest.TestCase):
             self.assertIn("size.binary.size_bytes", json.loads(sized.stdout)["metrics"])
 
 
+class FiniteReport(unittest.TestCase):
+    def test_finite_measurements_and_medians(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(*args):
+                return subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("report.py")), *args],
+                                      cwd=tmp, text=True, capture_output=True)
+
+            def rejected(*args):
+                result = run(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("finite", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+            log = Path(tmp) / "run.log"
+            collect = ("collect", "--sha", "abcdef0", "--engine", "rust", log)
+            sample = 'PERF {"profile":"tierb","tput_mbit":%s}\n'
+            log.write_text(sample % "3.25" + 'PERF {"engine":"go","profile":"tierb","tput_mbit":NaN}\n')
+            good = run(*collect)
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertEqual(json.loads(good.stdout)["metrics"]["tierb.tput_mbit"]["median"], 3.25)
+            (Path(tmp) / "good.json").write_text(good.stdout)
+            for token in ("1e999", "NaN", "-Infinity"):
+                with self.subTest(token=token):
+                    log.write_text(sample % token)
+                    rejected(*collect)
+                    (Path(tmp) / "bad.json").write_text(good.stdout.replace("3.25", token))
+                    rejected("check", "bad.json")
+                    rejected("merge", "bad.json")
+                    rejected("compare", "good.json", "--baseline", "bad.json")
+
+            # Finite rounds can overflow when statistics.median averages the middle pair.
+            log.write_text(sample % "1e308")
+            single = run(*collect)
+            self.assertEqual(single.returncode, 0, single.stderr)
+            (Path(tmp) / "large.json").write_text(single.stdout)
+            rejected("merge", "large.json", "large.json")
+            rejected(*collect, log)
+
+
 class Compare(unittest.TestCase):
     def compare(self, old, new, *, against="baseline"):
         with tempfile.TemporaryDirectory() as tmp:

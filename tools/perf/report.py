@@ -30,6 +30,7 @@ published as a workflow artifact of a public repository.
 import argparse
 from decimal import Decimal
 import json
+import math
 import os
 import re
 import statistics
@@ -176,13 +177,24 @@ def check(args):
 
 
 def load(path):
+    def finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            sys.exit(f"{path}: expected a finite number, got {token}")
+        return value
+
     with open(path) as f:
-        return json.load(f)
+        return json.load(f, parse_constant=finite, parse_float=finite)
 
 
 def dump(data):
-    json.dump(data, sys.stdout, indent=1)
-    print()
+    # A median can overflow even with finite inputs. Finish encoding
+    # before writing anything to the workflow's redirected output.
+    try:
+        report = json.dumps(data, indent=1, allow_nan=False)
+    except ValueError:
+        sys.exit("report contains a non-finite number")
+    print(report)
 
 
 def change_of(now, old):
