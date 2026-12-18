@@ -83,6 +83,19 @@ declare -A FILE=() INSTALL=()
 for platform in "${PLATFORMS[@]}"; do
   meta="$DIR/release-meta-$platform.json"
   [[ -f "$meta" ]] || die "release-meta-$platform.json is missing"
+  # The pointer retains the original JSON. jq -r and shell substitution
+  # would otherwise coerce types and strip trailing line breaks.
+  invalid="$(jq -sr '
+    if length != 1 or (.[0] | type) != "object" then "expected one metadata object"
+    else .[0] as $meta | [
+      if ($meta.schema | type) != "number" then "schema" else empty end,
+      if ($meta.length | type) != "number" then "length" else empty end,
+      (("platform", "channel", "version", "build", "min_os", "published_at",
+        "file", "sha256", "ed_signature", "install_file", "install_sha256", "install_ed_signature")
+       | select($meta[.] | . != null and (type != "string" or test("[[:cntrl:]]"))))
+    ] | join(", ") end
+  ' "$meta")"
+  [[ -z "$invalid" ]] || die "$platform: invalid release metadata: $invalid"
   field() { jq -r "$1 // empty" "$meta"; }
   [[ "$(field .schema)" == 1 ]] || die "$platform: schema is not 1"
   [[ "$(field .platform)" == "$platform" ]] || die "$platform: the release-meta is of $(field .platform)"

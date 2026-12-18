@@ -296,6 +296,24 @@ class UploadDownloads(unittest.TestCase):
                 for name, text in originals.items():
                     (self.release / name).write_text(text)
 
+    def test_pointer_fields_keep_their_types_and_contents(self):
+        self.add_packages(signed=True)
+        path = self.release / "release-meta-macos-arm64.json"
+        original = json.loads(path.read_text())
+        for field, value in [
+            ("schema", "1"), ("length", str(original["length"])), ("min_os", 14),
+            ("ed_signature", True), ("published_at", original["published_at"] + "\n"),
+            ("file", original["file"] + "\n"), ("install_file", original["install_file"] + "\n"),
+            ("install_ed_signature", [original["install_ed_signature"]]),
+        ]:
+            path.write_text(json.dumps({**original, field: value}))
+            for args in (("--plan",), ()):
+                with self.subTest(field=field, args=args):
+                    result = self.run_script(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(field, result.stderr)
+                    self.assertFalse((self.bucket / ".calls").exists())
+
     def test_invalid_release_time_stops_before_any_bucket_request(self):
         path = self.release / "release-meta-macos-arm64.json"
         metadata = json.loads(path.read_text())
