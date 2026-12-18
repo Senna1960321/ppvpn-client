@@ -102,6 +102,28 @@ void main() {
     expect(find.byType(PhoneMessagesPage), findsNothing);
   }
 
+  testWidgets('reopening before the pop animation ends defers the reload', (
+    tester,
+  ) async {
+    await launch(tester);
+    await open(tester);
+    api.replies.single.complete(_inbox);
+    await tester.pumpAndSettle();
+    final outgoing = tester.element(find.byType(PhoneMessagesPage));
+    Navigator.of(outgoing).pop();
+    await tester.pump();
+    expect(outgoing.mounted, isTrue);
+
+    app.showPage(WindowPage.messages);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(api.pages, [1, 1]);
+    api.replies.last.complete(_empty);
+    await tester.pumpAndSettle();
+    expect(find.byType(PhoneMessagesPage), findsOneWidget);
+    expect(find.text('New announcement'), findsNothing);
+  });
+
   testWidgets(
     'reopening the bell loads messages received since an empty inbox',
     (tester) async {

@@ -30,14 +30,19 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   @override
   void initState() {
     super.initState();
-    if (messages.view.value.loading) {
-      messages.view.addListener(_checkSharedPage);
-    } else {
-      unawaited(messages.reload());
-    }
-    messages.openRequests.addListener(_requested);
     _session = messages.session.value;
-    WidgetsBinding.instance.addPostFrameCallback((_) => _requested());
+    messages.openRequests.addListener(_requested);
+    // The outgoing inbox can still be listening during its pop animation.
+    // Reloading synchronously here would dirty that route during build.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _session != messages.session.value) return;
+      if (messages.view.value.loading) {
+        messages.view.addListener(_checkSharedPage);
+      } else {
+        unawaited(messages.reload());
+      }
+      _requested();
+    });
   }
 
   @override
