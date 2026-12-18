@@ -8,7 +8,7 @@
 //!   Engine over the fake runtime: the response and the events it sent.
 //!
 //! Steps where the Rust engine deliberately differs are listed with their
-//! expected outcome (docs/rust-parity.md, D1–D3, D5); steps that exist only
+//! expected outcome (docs/host-integration.md); steps that exist only
 //! because Core API v1 is IPC are in `IPC_ONLY`.
 
 use std::fs;

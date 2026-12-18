@@ -4,20 +4,12 @@ version.workspace = true
 edition = "2021"
 license.workspace = true
 publish = false
-description = "PPVPN desktop client logic shared by the native macOS and Windows apps"
+description = "PPVPN client logic shared by the Flutter desktop and mobile apps"
 
 [lib]
 name = "ppvpn_client"
-crate-type = ["staticlib", "cdylib", "lib"]
-
-[[bin]]
-name = "uniffi-bindgen"
-path = "uniffi-bindgen.rs"
 
 [features]
-# Compiles the Linux enhanced-mode end-to-end test (src/e2e_linux.rs; CI job
-# linux). Test-only: no code outside #[cfg(test)].
-linux-e2e = []
 # Controlled automatic route selection policy; default-off and refused by release builds.
 controlled-auto = ["ppvpn-account/controlled-auto"]
 
@@ -28,7 +20,6 @@ sha2 = "0.10"
 ppvpn-account = { path = "../account" }
 ppvpn-core = { path = "../core" }
 ppvpn-engine-host = { path = "../engine-host" }
-uniffi = { version = "=0.31.0", features = ["cli", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "process", "io-util", "net", "fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }

@@ -4,10 +4,6 @@
 //! they name. Notification clicks end up in [`next`] whichever way they
 //! come:
 //!
-//! - Linux: the push agent runs `ppvpn --open-notification <push id>`
-//!   (apps/linux/App/PPVPNApplication.cs). The running instance holds an
-//!   exclusive lock on `instance.lock` in the data directory and listens on
-//!   `instance.sock` beside it.
 //! - Windows: the toast's COM activator ([`toast`], as
 //!   apps/windows/PPVPN.Windows/Platform/AppNotifications.cs). The running
 //!   instance owns the first instance of a named pipe named after the data
@@ -28,8 +24,6 @@ use tokio::sync::Notify;
 
 use crate::api::UiActivation;
 
-/// The push agent's argument on Linux, followed by the push id.
-const OPEN_SWITCH: &str = "--open-notification";
 /// A click forwarded to the running instance on Windows, as the native
 /// app forwards it: `--notification-activated=id%3D<push id>`.
 const FORWARD_SWITCH: &str = "--notification-activated=";
@@ -42,11 +36,39 @@ const FORWARD_SWITCH: &str = "--notification-activated=";
 #[cfg(windows)]
 const QUIT_EVENT: &str = r"Local\PPVPN.Desktop.Quit";
 /// More than any launch's arguments.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(windows)]
 const MAX_MESSAGE: usize = 64 * 1024;
 
 static QUEUE: Mutex<VecDeque<UiActivation>> = Mutex::new(VecDeque::new());
 static READY: Notify = Notify::const_new();
+
+/// Validated notification activation target from a `ppvpn://push/<ref>` link
+/// or legacy COM toast launch argument (`id=<digits>`). Never carries raw
+/// notification body text, URLs or account identifiers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PushActivation {
+    Numeric(u64),
+    Ref(String),
+}
+
+impl PushActivation {
+    fn into_ui_activation(self) -> UiActivation {
+        match self {
+            Self::Numeric(id) => UiActivation {
+                push_id: i64::try_from(id).ok(),
+                open_messages: true,
+                quit: false,
+                update: false,
+            },
+            Self::Ref(_) => UiActivation {
+                push_id: None,
+                open_messages: true,
+                quit: false,
+                update: false,
+            },
+        }
+    }
+}
 
 /// See [`crate::api::claim_instance`].
 pub(crate) fn claim() -> bool {
@@ -58,9 +80,9 @@ pub(crate) fn claim() -> bool {
             .collect();
         match platform::claim(&args) {
             Ok(true) => {
-                // Started for a click (Linux, or a click forwarded to an
-                // instance that has gone since).
-                if push_in(&args).is_some() {
+                // Started for a click (protocol activation, or a click
+                // forwarded to an instance that has gone since).
+                if push_activation_in(&args).is_some() {
                     deliver(activation(&args));
                 }
                 true
@@ -90,15 +112,19 @@ pub(crate) fn deliver(activation: UiActivation) {
 }
 
 fn activation(args: &[String]) -> UiActivation {
-    UiActivation {
-        push_id: push_in(args).and_then(|id| i64::try_from(id).ok()),
-        quit: false,
-        update: false,
+    match push_activation_in(args) {
+        Some(target) => target.into_ui_activation(),
+        None => UiActivation {
+            push_id: None,
+            open_messages: false,
+            quit: false,
+            update: false,
+        },
     }
 }
 
 /// Another launch's arguments, from the platform's listener.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(windows)]
 fn received(message: &[u8]) {
     match serde_json::from_slice::<Vec<String>>(message) {
         Ok(args) => deliver(activation(&args)),
@@ -106,18 +132,51 @@ fn received(message: &[u8]) {
     }
 }
 
-/// The push a launch's arguments name.
-fn push_in(args: &[String]) -> Option<u64> {
-    if let Some(at) = args.iter().position(|arg| arg == OPEN_SWITCH) {
-        return args.get(at + 1).map(String::as_str).and_then(digits);
-    }
-    args.iter()
+/// The validated notification target a launch's arguments name:
+/// - `--notification-activated=<encoded>` (forwarded COM toast click)
+/// - `ppvpn://push/<ref>` (Windows protocol activation)
+fn push_activation_in(args: &[String]) -> Option<PushActivation> {
+    if let Some(target) = args
+        .iter()
         .find_map(|arg| arg.strip_prefix(FORWARD_SWITCH))
-        .and_then(|value| toast_id(&percent_decoded(value)))
+        .and_then(|value| parse_toast_arguments(&percent_decoded(value)))
+    {
+        return Some(target);
+    }
+    args.iter().find_map(|arg| parse_push_link(arg))
 }
 
-/// The push id in a toast's launch arguments, `id=<push id>` (the push
-/// agent writes them; other pairs are ignored).
+/// Strictly parses `ppvpn://push/<ref>`:
+/// - exact lowercase `ppvpn://push/` prefix (no userinfo, no port)
+/// - single non-empty segment matching `[A-Za-z0-9_-]{1,128}`
+/// - no query, fragment, extra path segments or whitespace.
+fn parse_push_link(link: &str) -> Option<PushActivation> {
+    let reference = link.strip_prefix("ppvpn://push/")?;
+    if reference.is_empty()
+        || reference.len() > 128
+        || !reference
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return None;
+    }
+    match digits(reference) {
+        Some(id) => Some(PushActivation::Numeric(id)),
+        None => Some(PushActivation::Ref(reference.to_string())),
+    }
+}
+
+/// Parses a toast's launch arguments: either WNS `ppvpn://push/<ref>` or
+/// legacy `id=<push id>`.
+fn parse_toast_arguments(arguments: &str) -> Option<PushActivation> {
+    if let Some(link) = parse_push_link(arguments.trim()) {
+        return Some(link);
+    }
+    toast_id(arguments).map(PushActivation::Numeric)
+}
+
+/// The push id in legacy toast launch arguments, `id=<push id>` (other pairs
+/// are ignored).
 fn toast_id(arguments: &str) -> Option<u64> {
     arguments
         .split('&')
@@ -156,86 +215,6 @@ fn percent_decoded(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-#[cfg(target_os = "linux")]
-mod platform {
-    use std::fs::{File, Permissions, TryLockError};
-    use std::io::{Read, Write};
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::Path;
-    use std::sync::OnceLock;
-    use std::time::Duration;
-
-    /// Held for the process's life: holding the lock is being the instance.
-    static LOCK: OnceLock<File> = OnceLock::new();
-
-    pub(super) fn claim(args: &[String]) -> Result<bool, String> {
-        let (data_dir, _) = crate::dirs::dirs()?;
-        let dir = Path::new(&data_dir);
-        let socket = dir.join("instance.sock");
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("instance.lock"))
-            .map_err(|error| format!("instance.lock: {error}"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                // Another instance runs: it shows its window. Exit even when
-                // it does not answer (as the native apps give up).
-                if let Err(error) = forward(&socket, args) {
-                    tracing::warn!(%error, "the running instance did not take this launch");
-                }
-                return Ok(false);
-            }
-            Err(TryLockError::Error(error)) => return Err(format!("instance.lock: {error}")),
-        }
-        let _ = LOCK.set(lock);
-        // Left by an instance that has gone.
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket)
-            .map_err(|error| format!("{}: {error}", socket.display()))?;
-        std::fs::set_permissions(&socket, Permissions::from_mode(0o600))
-            .map_err(|error| format!("{}: {error}", socket.display()))?;
-        std::thread::Builder::new()
-            .name("ppvpn-instance".into())
-            .spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut message = Vec::new();
-                    if stream
-                        .take(super::MAX_MESSAGE as u64)
-                        .read_to_end(&mut message)
-                        .is_ok()
-                    {
-                        super::received(&message);
-                    }
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(true)
-    }
-
-    fn forward(socket: &Path, args: &[String]) -> Result<(), String> {
-        let message = serde_json::to_vec(args).map_err(|error| error.to_string())?;
-        // The running instance takes the lock a moment before it listens.
-        let mut last = String::new();
-        for _ in 0..20 {
-            match UnixStream::connect(socket) {
-                Ok(mut stream) => {
-                    return stream
-                        .write_all(&message)
-                        .map_err(|error| error.to_string())
-                }
-                Err(error) => last = error.to_string(),
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Err(last)
-    }
 }
 
 #[cfg(windows)]
@@ -364,6 +343,7 @@ mod platform {
                     tracing::info!("quit requested ({})", super::QUIT_EVENT);
                     super::deliver(crate::api::UiActivation {
                         push_id: None,
+                        open_messages: false,
                         quit: true,
                         update: false,
                     });
@@ -455,8 +435,8 @@ mod platform {
     }
 }
 
-/// macOS keeps one instance itself (see the module's documentation).
-#[cfg(not(any(target_os = "linux", windows)))]
+/// Non-Windows targets keep a single instance through the OS (macOS, mobile).
+#[cfg(not(windows))]
 mod platform {
     pub(super) fn claim(_args: &[String]) -> Result<bool, String> {
         Ok(true)
@@ -540,7 +520,7 @@ mod toast {
     };
 
     /// The latest click in this process, for [`forwarded`].
-    static CLICK: Mutex<Option<u64>> = Mutex::new(None);
+    static CLICK: Mutex<Option<super::PushActivation>> = Mutex::new(None);
     static CLICKED: Condvar = Condvar::new();
 
     /// Receive clicks in this process from now on. The class object lives
@@ -599,8 +579,13 @@ mod toast {
             };
             click = CLICKED.wait_timeout(click, left).unwrap().0;
         }
-        match *click {
-            Some(id) => vec![format!("{}id%3D{id}", super::FORWARD_SWITCH)],
+        match click.clone() {
+            Some(super::PushActivation::Numeric(id)) => {
+                vec![format!("{}id%3D{id}", super::FORWARD_SWITCH)]
+            }
+            Some(super::PushActivation::Ref(reference)) => {
+                vec![format!("ppvpn://push/{reference}")]
+            }
             None => args.to_vec(),
         }
     }
@@ -687,14 +672,10 @@ mod toast {
             }
             String::from_utf16_lossy(std::slice::from_raw_parts(arguments, len))
         };
-        if let Some(id) = super::toast_id(&arguments) {
-            *CLICK.lock().unwrap() = Some(id);
+        if let Some(target) = super::parse_toast_arguments(&arguments) {
+            *CLICK.lock().unwrap() = Some(target.clone());
             CLICKED.notify_all();
-            super::deliver(crate::api::UiActivation {
-                push_id: i64::try_from(id).ok(),
-                quit: false,
-                update: false,
-            });
+            super::deliver(target.into_ui_activation());
         }
         S_OK
     }
@@ -710,19 +691,60 @@ mod tests {
 
     #[test]
     fn push_from_the_arguments() {
-        assert_eq!(push_in(&args(&["--open-notification", "42"])), Some(42));
         assert_eq!(
-            push_in(&args(&["--notification-activated=id%3D7"])),
-            Some(7)
+            push_activation_in(&args(&["--notification-activated=id%3D7"])),
+            Some(PushActivation::Numeric(7))
         );
         assert_eq!(
-            push_in(&args(&["--notification-activated=a%3Db%26id%3D9"])),
-            Some(9)
+            push_activation_in(&args(&["--notification-activated=a%3Db%26id%3D9"])),
+            Some(PushActivation::Numeric(9))
         );
-        assert_eq!(push_in(&args(&["--open-notification"])), None);
-        assert_eq!(push_in(&args(&["--open-notification", "+4"])), None);
-        assert_eq!(push_in(&args(&["--toast-activated", "-Embedding"])), None);
-        assert_eq!(push_in(&args(&[])), None);
+        assert_eq!(
+            push_activation_in(&args(&["ppvpn://push/42"])),
+            Some(PushActivation::Numeric(42))
+        );
+        assert_eq!(
+            push_activation_in(&args(&["ppvpn://push/dlv_abc-123"])),
+            Some(PushActivation::Ref("dlv_abc-123".into()))
+        );
+        assert_eq!(
+            activation(&args(&["ppvpn://push/dlv_abc-123"])),
+            UiActivation {
+                push_id: None,
+                open_messages: true,
+                quit: false,
+                update: false,
+            }
+        );
+        assert_eq!(
+            push_activation_in(&args(&["--toast-activated", "-Embedding"])),
+            None
+        );
+        assert_eq!(push_activation_in(&args(&[])), None);
+    }
+
+    #[test]
+    fn push_link_rejects_malformed_or_untrusted_payloads() {
+        for bad in [
+            "",
+            "ppvpn://push/",
+            "ppvpn://push/42?body=evil",
+            "ppvpn://push/42#frag",
+            "ppvpn://push/a/b",
+            "ppvpn://push/../secret",
+            "ppvpn://user@push/42",
+            "ppvpn://push:443/42",
+            "PPVPN://push/42",
+            "https://push/42",
+            &format!("ppvpn://push/{}", "a".repeat(129)),
+        ] {
+            assert_eq!(parse_push_link(bad), None, "must reject {bad}");
+        }
+        let max_len = format!("ppvpn://push/{}", "a".repeat(128));
+        assert_eq!(
+            parse_push_link(&max_len),
+            Some(PushActivation::Ref("a".repeat(128)))
+        );
     }
 
     #[test]
@@ -732,5 +754,14 @@ mod tests {
         assert_eq!(toast_id("id="), None);
         assert_eq!(toast_id("id=-1"), None);
         assert_eq!(toast_id(""), None);
+        assert_eq!(
+            parse_toast_arguments("ppvpn://push/99"),
+            Some(PushActivation::Numeric(99))
+        );
+        assert_eq!(
+            parse_toast_arguments("ppvpn://push/uuid-1234_abcd"),
+            Some(PushActivation::Ref("uuid-1234_abcd".into()))
+        );
+        assert_eq!(parse_toast_arguments("ppvpn://push/99?account=1"), None);
     }
 }

@@ -725,14 +725,12 @@ fn local_dns_servers_as_go_reads_them() {
             server("fe80::4", Some("6"), 53),
         ]
     );
-    // Inside the tunnel, now or before 0.5.7: left out, the rest in order.
+    // Inside the tunnel: left out, the rest in order.
     assert_eq!(
         read(&[
             "10.60.159.90",
             "fe80::1%en0",
-            "172.19.0.2",
             "fde2:ec40:9312:c7fd::2",
-            "fdfe:dcba:9876::2",
             "192.168.1.1:5353",
         ])
         .unwrap(),
@@ -1168,4 +1166,104 @@ fn the_desktop_tun_routes_no_private_network_but_its_own() {
     for public in ["8.8.4.4", "2001:db8::1"] {
         assert!(!covered(public), "{public} is excluded");
     }
+}
+
+#[test]
+fn sail_outbound_translates_token_and_tls_fields() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    use crate::profile::{Credentials, SailCredentials, Utls};
+
+    let token = URL_SAFE_NO_PAD.encode([0x42u8; 32]);
+    let spki_pin = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let cert_pin = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let mut profile = contract();
+    let ingress = &mut profile.nodes[1].ingresses[0];
+    ingress.protocol = "sail".into();
+    ingress.endpoint.domain = "sail-01.edge.example.com".into();
+    ingress.endpoint.ip = "1.1.1.1".into();
+    ingress.endpoint.port = 8443;
+    ingress.credentials = Credentials {
+        sail: Some(SailCredentials {
+            token: token.clone(),
+        }),
+        ..Credentials::default()
+    };
+    ingress.tls = Some(Tls {
+        server_name: "sail-01.edge.example.com".into(),
+        alpn: vec!["http/1.1".into()],
+        insecure: true,
+        utls: Some(Utls {
+            enabled: true,
+            fingerprint: "firefox".into(),
+        }),
+        record_fragment: true,
+        certificate_public_key_sha256: vec![spki_pin.into()],
+        certificate_sha256: vec![cert_pin.into()],
+        reality: None,
+    });
+
+    crate::profile::validate(&profile, crate::Timestamp::now()).expect("sail profile validates");
+    let config = value(&translate(&profile, &Options::default()).unwrap());
+    let sail = outbound(&config, &node_tag(NODE_2));
+    assert_eq!(
+        sail,
+        &json!({
+            "type": "sail",
+            "tag": node_tag(NODE_2),
+            "server": "1.1.1.1",
+            "server_port": 8443,
+            "token": token,
+            "tls": {
+                "enabled": true,
+                "server_name": "sail-01.edge.example.com",
+                "insecure": true,
+                "alpn": ["http/1.1"],
+                "record_fragment": true,
+                "certificate_public_key_sha256": [spki_pin],
+                "certificate_sha256": [cert_pin],
+                "utls": {
+                    "enabled": true,
+                    "fingerprint": "firefox",
+                },
+            },
+        })
+    );
+
+    // Explicit utls.enabled = false is preserved.
+    let ingress = &mut profile.nodes[1].ingresses[0];
+    ingress.tls.as_mut().unwrap().utls = Some(Utls {
+        enabled: false,
+        fingerprint: String::new(),
+    });
+    let config = value(&translate(&profile, &Options::default()).unwrap());
+    let disabled_utls = outbound(&config, &node_tag(NODE_2));
+    assert_eq!(disabled_utls["tls"]["utls"], json!({ "enabled": false }));
+
+    // Minimal Sail TLS omits optional fields (utls, record_fragment, pins, insecure).
+    let ingress = &mut profile.nodes[1].ingresses[0];
+    ingress.endpoint.ip.clear();
+    ingress.tls = Some(Tls {
+        server_name: "sail-01.edge.example.com".into(),
+        ..Tls::default()
+    });
+    crate::profile::validate(&profile, crate::Timestamp::now())
+        .expect("minimal sail profile validates");
+    let config = value(&translate(&profile, &Options::default()).unwrap());
+    let minimal = outbound(&config, &node_tag(NODE_2));
+    assert_eq!(
+        minimal,
+        &json!({
+            "type": "sail",
+            "tag": node_tag(NODE_2),
+            "server": "sail-01.edge.example.com",
+            "server_port": 8443,
+            "token": token,
+            "tls": {
+                "enabled": true,
+                "server_name": "sail-01.edge.example.com",
+            },
+        })
+    );
 }

@@ -5,7 +5,6 @@
 //! service touches, so the evidence of a failed session survives a repair:
 //!
 //! - macOS: `/Library/Logs/PPVPN` (root, 0755; files 0644)
-//! - Linux: `/var/log/ppvpn` (systemd `LogsDirectory=`)
 //! - Windows: `%ProgramData%\PPVPN\logs`
 //!
 //! Each file is capped at [`MAX_BYTES`]; when it is full it becomes
@@ -31,11 +30,6 @@ pub fn log_dir() -> PathBuf {
     PathBuf::from("/Library/Logs/PPVPN")
 }
 
-#[cfg(target_os = "linux")]
-pub fn log_dir() -> PathBuf {
-    PathBuf::from(crate::protocol::LINUX_LOG_DIR)
-}
-
 #[cfg(windows)]
 pub fn log_dir() -> PathBuf {
     std::env::var_os("ProgramData")
@@ -45,7 +39,7 @@ pub fn log_dir() -> PathBuf {
         .join("logs")
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn log_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -236,6 +230,39 @@ mod tests {
         assert_eq!(
             format_record(local_time, &record),
             "[1970-01-01 05:45:00.007][WARN] update 42\nretry\n"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn worker_records_keep_the_local_time() {
+        use log4rs::append::Append;
+
+        let dir = temp_dir();
+        let path = dir.join("worker.log");
+        let appender = RotatingAppender {
+            log: parking_lot::Mutex::new(RotatingLog::open(&path, MAX_BYTES, KEEP_FILES).unwrap()),
+        };
+        let before = OffsetDateTime::now_local().unwrap();
+        std::thread::spawn(move || {
+            let record = log::Record::builder()
+                .level(log::Level::Info)
+                .args(format_args!("worker"))
+                .build();
+            appender.append(&record).unwrap();
+        })
+        .join()
+        .unwrap();
+        let after = OffsetDateTime::now_local().unwrap();
+        let line = read(&path);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(line.ends_with("][INFO] worker\n"), "{line}");
+        // Allow a minute boundary (including a local offset change).
+        assert!(
+            [before, after].iter().any(|t| {
+                line.starts_with(&format!("[{} {:02}:{:02}:", t.date(), t.hour(), t.minute()))
+            }),
+            "{line}"
         );
     }
 

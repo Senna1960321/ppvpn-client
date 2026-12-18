@@ -60,12 +60,13 @@ class MessagesView {
 
 /// What a notification click opens: inbox message [messageId], else (or
 /// when the inbox does not have it) the push itself, read-only.
-typedef OpenRequest = ({int? messageId, rust.UiMessage push});
+typedef OpenRequest = ({int? messageId, rust.UiMessage? push});
 
 class _ReadChanges {
   _ReadChanges(this.confirmed);
 
   bool confirmed;
+  int confirmedOperation = 0;
   final pending = <({int operation, bool read})>[];
 }
 
@@ -87,6 +88,23 @@ class MessagesState {
   final ValueNotifier<MessagesView> view = ValueNotifier(const MessagesView());
 
   int _pages = 0;
+
+  // A reload replaces pages within a session. Ending the session must
+  // also retire pushed routes, read callbacks and notification lookups.
+  final _session = ValueNotifier(0);
+  ValueListenable<int> get session => _session;
+
+  void reset() {
+    _generation++;
+    _pages = 0;
+    _failedMore = false;
+    _reloading = null;
+    _loadingMore = null;
+    _openRequest = null;
+    _readChanges = Expando<_ReadChanges>();
+    _session.value++;
+    view.value = const MessagesView();
+  }
 
   /// Bumped by [reload]: answers to an older load are dropped.
   int _generation = 0;
@@ -127,13 +145,16 @@ class MessagesState {
   /// Null when it is not there or a load fails.
   Future<int?> locate(int id) async {
     if (fixed) return null;
+    final account = session.value;
     final reloading = _reloading;
     await (view.value.loading && reloading != null ? reloading : reload());
     for (var pages = 1; ; pages++) {
+      if (account != session.value) return null;
       final current = view.value;
+      if (current.failed) return null;
       final index = current.items.indexWhere((message) => message.id == id);
       if (index >= 0) return index;
-      if (current.failed || !current.hasMore || pages >= searchPages) return null;
+      if (!current.hasMore || pages >= searchPages) return null;
       await loadMore();
     }
   }
@@ -144,19 +165,43 @@ class MessagesState {
   Future<void> _reload() async {
     if (fixed) return;
     final generation = ++_generation;
+    final operationAtStart = _readOperation;
     view.value = view.value.copyWith(loading: true, loadingMore: false, failed: false);
     try {
       final page = await rust.notifications(page: 1, pageSize: pageSize);
       if (generation != _generation) return;
       _pages = 1;
-      _readChanges = Expando<_ReadChanges>();
-      view.value = MessagesView(items: page.items, total: page.total, loaded: true);
+      final items = _refreshedItems(page.items, operationAtStart);
+      view.value = MessagesView(items: items, total: page.total, loaded: true);
     } catch (error) {
       if (generation != _generation) return;
       debugPrint('notifications: $error');
       _failedMore = false;
       view.value = view.value.copyWith(loading: false, failed: true);
     }
+  }
+
+  // The old rows stay interactive during a refresh. A page supersedes
+  // earlier writes, but not choices made after its request started.
+  List<rust.UiMessage> _refreshedItems(List<rust.UiMessage> items, int operationAtStart) {
+    final previous = _readChanges;
+    _readChanges = Expando<_ReadChanges>();
+    if (operationAtStart == _readOperation) return items;
+
+    // Match only within this accepted reload. Keep the new row's content
+    // and use its read flag for rollback unless a newer write succeeded.
+    final byId = {
+      for (final row in view.value.items)
+        if (previous[row] case final changes?) row.id: changes,
+    };
+    return items.map((row) {
+      final old = byId[row.id];
+      if (old == null) return row;
+      final baseline = old.confirmedOperation > operationAtStart ? old.confirmed : row.read;
+      final changes = _ReadChanges(baseline)
+        ..pending.addAll(old.pending.where((change) => change.operation > operationAtStart));
+      return _applyRead(row, changes);
+    }).toList();
   }
 
   /// The next page, when there is one and nothing else loads (the one
@@ -204,8 +249,24 @@ class MessagesState {
     return reload();
   }
 
+  /// A linked system notification opens outside the app. Its inbox ID
+  /// can be outside the loaded pages or differ from the push payload ID.
+  /// Keep the usual rollback ordering but let the caller log failures quietly.
+  Future<void> markLinkedPushRead(int id) async {
+    if (fixed) return;
+    final operation = _beginRead(true, id: id);
+    var succeeded = false;
+    try {
+      await rust.markNotificationRead(id: id);
+      succeeded = true;
+    } finally {
+      _finishRead(operation, succeeded: succeeded);
+    }
+  }
+
   Future<void> setRead(rust.UiMessage message, bool read) async {
     if (message.read == read) return;
+    final account = session.value;
     final operation = _beginRead(read, id: message.id);
     try {
       if (!fixed) {
@@ -215,30 +276,36 @@ class MessagesState {
           await rust.markNotificationUnread(id: message.id);
         }
       }
-      _finishRead(operation, succeeded: true);
+      if (account == session.value) _finishRead(operation, succeeded: true);
     } catch (error) {
+      if (account != session.value) return;
       _finishRead(operation, succeeded: false);
       onError('$error');
     }
   }
 
   Future<void> markAllRead() async {
+    final account = session.value;
     final operation = _beginRead(true);
     try {
       if (!fixed) await rust.markAllNotificationsRead();
-      _finishRead(operation, succeeded: true);
+      if (account == session.value) _finishRead(operation, succeeded: true);
     } catch (error) {
+      if (account != session.value) return;
       _finishRead(operation, succeeded: false);
       onError('$error');
     }
   }
 
-  /// 「查看详情」: opens the link in the browser and marks the message read.
-  void openLink(rust.UiMessage message) {
+  /// 「查看详情」 opens the displayed link. A pushed detail can outlive the
+  /// original message's read state, so mark the current inbox item read.
+  void openLink(rust.UiMessage message, {bool readOnly = false}) {
     final link = message.deepLink;
     if (link == null || !canOpenUrl(link)) return;
     if (!fixed) unawaited(openUrl(link));
-    unawaited(setRead(message, true));
+    if (readOnly) return;
+    final current = view.value.items.where((item) => item.id == message.id).firstOrNull;
+    if (current != null) unawaited(setRead(current, true));
   }
 
   int _beginRead(bool read, {int? id}) {
@@ -256,8 +323,13 @@ class MessagesState {
   rust.UiMessage _optimisticRead(rust.UiMessage message, int operation, bool read) {
     final changes = _readChanges[message] ?? _ReadChanges(message.read);
     changes.pending.add((operation: operation, read: read));
+    return _applyRead(message, changes);
+  }
+
+  rust.UiMessage _applyRead(rust.UiMessage message, _ReadChanges changes, {bool keepConfirmed = false}) {
+    final read = changes.pending.lastOrNull?.read ?? changes.confirmed;
     final updated = _withRead(message, read);
-    _readChanges[updated] = changes;
+    if (changes.pending.isNotEmpty || keepConfirmed) _readChanges[updated] = changes;
     return updated;
   }
 
@@ -273,15 +345,14 @@ class MessagesState {
         // when their requests complete afterwards. Later pending actions
         // still win; if they fail, this becomes their rollback baseline.
         changes.confirmed = changes.pending[index].read;
+        changes.confirmedOperation = operation;
         changes.pending.removeRange(0, index + 1);
       } else {
         changes.pending.removeAt(index);
       }
-      final read = changes.pending.isEmpty ? changes.confirmed : changes.pending.last.read;
-      final updated = _withRead(message, read);
-      if (changes.pending.isNotEmpty) _readChanges[updated] = changes;
       changed = true;
-      return updated;
+      // A successful write can finish before the page that predates it.
+      return _applyRead(message, changes, keepConfirmed: view.value.loading && changes.confirmedOperation != 0);
     }).toList();
     if (changed) view.value = view.value.copyWith(items: items);
   }

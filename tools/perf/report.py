@@ -28,6 +28,7 @@ published as a workflow artifact of a public repository.
 """
 
 import argparse
+from decimal import Decimal
 import json
 import os
 import re
@@ -90,9 +91,13 @@ def crosses(now, old, limit, how):
     if how == "abs":
         delta = now - old
         return delta > limit, f"{delta:+.6g}"
-    growth = now / old - 1
-    over = growth < -limit if how == "down" else growth > limit
-    return over, f"{growth:+.1%}"
+    # Compare the recorded decimal values before rounding for display.
+    # For example, 95 / 100 - 1 in binary floats falls just below -5%.
+    previous = Decimal(str(old))
+    current = Decimal(str(now))
+    change = previous * Decimal(str(limit))
+    over = current < previous - change if how == "down" else current > previous + change
+    return over, change_of(now, old)
 
 
 def collect(args):
@@ -113,6 +118,8 @@ def collect(args):
     for spec in args.size or []:
         name, _, path = spec.partition("=")
         rounds[f"size.{name}.size_bytes"] = [os.path.getsize(path)]
+    if not rounds:
+        sys.exit(f"no metrics collected for engine {args.engine}")
     for name in rounds:
         if not NAME.match(name):
             sys.exit(f"{name}: not a metric name")
@@ -150,6 +157,8 @@ def check(args):
         problems.append("sha is not a commit")
     if not NAME.match(str(data.get("engine", ""))):
         problems.append("engine is not a name")
+    if not data.get("metrics"):
+        problems.append("no metrics")
     for name, value in data.get("metrics", {}).items():
         if not NAME.match(name):
             problems.append(f"{name!r}: not a metric name")
@@ -216,6 +225,8 @@ def throughput_breakdown(new, against):
 
 def compare(args):
     new = load(args.new)
+    if not new.get("metrics"):
+        sys.exit(f"{args.new}: no metrics to compare")
     against = []
     if args.main:
         against.append(("main", load(args.main)))
@@ -232,6 +243,11 @@ def compare(args):
         for which, base in against:
             old = base["metrics"].get(metric)
             how = limits[4] if limits else "up"
+            limit = limits and (limits[0] if which == "main" else limits[1])
+            # A no-increase limit still applies at zero idle CPU. Show
+            # the absolute change there since the ratio is undefined.
+            if old is not None and old["median"] == 0 and limit == 0:
+                how = "abs"
             if old is None or (how != "abs" and not old["median"]):
                 cells.append("—")
                 continue
@@ -246,7 +262,6 @@ def compare(args):
             if metric.endswith("_mbit") and (capped(base) or (capped(new) and now["median"] < old["median"])):
                 cells.append(f"{change_of(now['median'], old['median'])} (load-limited, not judged)")
                 continue
-            limit = limits and (limits[0] if which == "main" else limits[1])
             over, change = crosses(now["median"], old["median"], limit if limit is not None else 0, how)
             over = over and limit is not None
             if over:

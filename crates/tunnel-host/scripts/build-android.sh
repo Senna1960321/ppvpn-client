@@ -19,7 +19,7 @@ shift
 abis=("$@")
 [ ${#abis[@]} -gt 0 ] || abis=(arm64-v8a x86_64)
 cd "$(dirname "$0")/../../.."
-root=$(pwd)
+target_dir=$(tools/desktop/cargo-target-dir.sh)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
@@ -48,7 +48,7 @@ for abi in "${abis[@]}"; do
 	fi
 	env "${ndk_env[@]}" cargo rustc --locked --profile mobile -p ppvpn-tunnel-host --lib \
 		--crate-type cdylib --target "$triple"
-	so="$root/target/$triple/mobile/libppvpn_tunnel.so"
+	so="$target_dir/$triple/mobile/libppvpn_tunnel.so"
 	[ -f "$so" ] || { echo "no $so" >&2; exit 1; }
 	mkdir -p "$out/$abi"
 	"$bin/llvm-strip" --strip-unneeded -o "$out/$abi/libppvpn_tunnel.so" "$so"
@@ -62,8 +62,11 @@ for abi in "${abis[@]}"; do
 		grep -q " T $symbol\$" "$symbols" || { echo "$abi: libppvpn_tunnel.so lacks $symbol" >&2; rm -f "$symbols"; exit 1; }
 	done
 	rm -f "$symbols"
-	if "$bin/llvm-readelf" -d "$so" | grep -F 'libc++_shared.so' >/dev/null; then
+	dynamic=$("$bin/llvm-readelf" -d "$so")
+	if [[ $dynamic == *libc++_shared.so* ]]; then
 		cp "$ndk/toolchains/llvm/prebuilt/$host/sysroot/usr/lib/$triple/libc++_shared.so" "$out/$abi/"
+	else
+		rm -f "$out/$abi/libc++_shared.so"
 	fi
 	ls -l "$out/$abi"
 done

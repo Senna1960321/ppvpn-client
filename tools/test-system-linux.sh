@@ -58,22 +58,26 @@ tun() {
 # dns-local and the host-IPv6 re-probe across network changes (#61, #69) on
 # the Rust engine (ppvpn-core-lab), strictly: SWITCH_GRACE_MS=0, the change
 # reported within 2 s and the first query after it on the new network
-# (docs/rust-parity.md). Scripts that build namespaces of their own, through
+# (#214). Scripts that build namespaces of their own, through
 # run.sh --host for the timeout and the host check.
 network_change() {
-  cargo build -p ppvpn-core-lab --locked
+  # Cargo can put the host in a custom target directory or target triple.
+  local lab
+  lab=$(cargo build -p ppvpn-core-lab --bin ppvpn-core-lab --locked --message-format=json-render-diagnostics |
+    jq -er 'select(.reason == "compiler-artifact" and .target.name == "ppvpn-core-lab" and .executable) | .executable')
+  test -x "$lab"
   (cd test && CGO_ENABLED=0 go build -trimpath -o "$tmp/ldnslab" ./lab/localdns/ldnslab)
   command -v tcpdump >/dev/null || { echo "network-change needs tcpdump" >&2; exit 1; }
 
   sudo NETNS_TIMEOUT=180 NETNS_ENV="CORE_ENGINE=rust SWITCH_GRACE_MS=0" \
-    test/netns/run.sh --host test/lab/localdns/run.sh target/debug/ppvpn-core-lab "$tmp/ldnslab" testdata/profiles/multi-ingress.json "$tmp/localdns"
+    test/netns/run.sh --host test/lab/localdns/run.sh "$lab" "$tmp/ldnslab" testdata/profiles/multi-ingress.json "$tmp/localdns"
 
   # Link down/up, no kernel switch while offline (#69), modes 0-4.
   local status=0 mode
   for mode in 0 1 2 3 4; do
     echo "::group::mode $mode"
     sudo NETNS_TIMEOUT=90 NETNS_ENV="CORE_ENGINE=rust" \
-      test/netns/run.sh --host test/lab/localdns/updown.sh target/debug/ppvpn-core-lab "$tmp/ldnslab" testdata/profiles/multi-ingress.json "$mode" "$tmp/updown-$mode" || status=1
+      test/netns/run.sh --host test/lab/localdns/updown.sh "$lab" "$tmp/ldnslab" testdata/profiles/multi-ingress.json "$mode" "$tmp/updown-$mode" || status=1
     echo "::endgroup::"
   done
   return $status

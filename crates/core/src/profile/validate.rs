@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use crate::Timestamp;
 use base64::alphabet;
-use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE_NO_PAD};
 use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
 
@@ -273,7 +273,8 @@ fn validate_credentials(ingress: &Ingress, base: &str) -> Result {
     let c = &ingress.credentials;
     let count = usize::from(c.shadowsocks.is_some())
         + usize::from(c.vless.is_some())
-        + usize::from(c.anytls.is_some());
+        + usize::from(c.anytls.is_some())
+        + usize::from(c.sail.is_some());
     if count != 1 {
         return Err(invalid(
             codes::CREDENTIALS_INVALID,
@@ -397,6 +398,48 @@ fn validate_credentials(ingress: &Ingress, base: &str) -> Result {
                 ));
             }
         }
+        "sail" => {
+            let Some(sail) = c.sail.as_ref().filter(|s| !s.token.is_empty()) else {
+                return Err(invalid(
+                    codes::CREDENTIALS_INVALID,
+                    format!("{base}.credentials.sail"),
+                    "Sail credentials are incomplete",
+                ));
+            };
+            if !valid_sail_token(&sail.token) {
+                return Err(invalid(
+                    codes::SAIL_TOKEN_INVALID,
+                    format!("{base}.credentials.sail.token"),
+                    "Sail token must be 32 bytes as canonical unpadded base64url (43 characters)",
+                ));
+            }
+            let Some(tls) = ingress
+                .tls
+                .as_ref()
+                .filter(|tls| !tls.server_name.is_empty())
+            else {
+                return Err(invalid(
+                    codes::TLS_REQUIRED,
+                    format!("{base}.tls"),
+                    "Sail TLS settings are required",
+                ));
+            };
+            if tls.server_name != ingress.endpoint.domain {
+                return Err(invalid(
+                    codes::TLS_SERVER_NAME_MISMATCH,
+                    format!("{base}.tls.server_name"),
+                    "TLS server name must equal endpoint domain",
+                ));
+            }
+            validate_tls_pins(tls, base)?;
+            if tls.insecure && !has_tls_cert_pin(tls) {
+                return Err(invalid(
+                    codes::TLS_INSECURE_REQUIRES_PIN,
+                    format!("{base}.tls.insecure"),
+                    "Sail TLS with insecure=true requires at least one certificate pin",
+                ));
+            }
+        }
         _ => {
             return Err(invalid(
                 codes::PROTOCOL_UNSUPPORTED,
@@ -437,6 +480,44 @@ fn valid_reality_public_key(value: &str) -> bool {
     lenient(&alphabet::URL_SAFE, DecodePaddingMode::RequireNone)
         .decode(without_line_breaks(value))
         .is_ok_and(|bytes| bytes.len() == 32)
+}
+
+/// Sail/1 token: 32 random bytes as canonical unpadded base64url (strictly 43
+/// characters, no padding or line breaks).
+fn valid_sail_token(value: &str) -> bool {
+    if value.len() != 43 {
+        return false;
+    }
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(value) else {
+        return false;
+    };
+    bytes.len() == 32 && URL_SAFE_NO_PAD.encode(bytes) == value
+}
+
+fn has_tls_cert_pin(tls: &Tls) -> bool {
+    !tls.certificate_public_key_sha256.is_empty() || !tls.certificate_sha256.is_empty()
+}
+
+fn validate_tls_pins(tls: &Tls, base: &str) -> Result {
+    for (i, pin) in tls.certificate_public_key_sha256.iter().enumerate() {
+        if pin.trim().is_empty() {
+            return Err(invalid(
+                codes::TLS_CERT_PIN_INVALID,
+                format!("{base}.tls.certificate_public_key_sha256[{i}]"),
+                "TLS certificate public key pin cannot be empty",
+            ));
+        }
+    }
+    for (i, pin) in tls.certificate_sha256.iter().enumerate() {
+        if pin.trim().is_empty() {
+            return Err(invalid(
+                codes::TLS_CERT_PIN_INVALID,
+                format!("{base}.tls.certificate_sha256[{i}]"),
+                "TLS certificate pin cannot be empty",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`
@@ -839,6 +920,15 @@ mod tests {
                     ..Tls::default()
                 });
             }
+            "sail" => {
+                ingress.credentials.sail = Some(SailCredentials {
+                    token: URL_SAFE_NO_PAD.encode(random::<32>()),
+                });
+                ingress.tls = Some(Tls {
+                    server_name: domain.into(),
+                    ..Tls::default()
+                });
+            }
             other => panic!("no test ingress for {other}"),
         }
         ingress
@@ -1101,5 +1191,149 @@ mod tests {
                 "nodes[0].ingresses[0].tls.server_name".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn sail_ingress_validation_rules() {
+        let valid = profile("sail");
+        validate(&valid, Timestamp::now()).expect("valid sail profile");
+
+        // Token must be canonical unpadded base64url of 32 bytes (43 chars).
+        let canonical = URL_SAFE_NO_PAD.encode([0x11u8; 32]);
+        // Last char of a 32-byte base64url string has 2 unused trailing bits;
+        // 'B' (index 1, 0b000001) has a non-zero trailing bit, so it is always
+        // non-canonical while still being 43 valid base64url characters.
+        let mut non_canonical = canonical.clone();
+        non_canonical.pop();
+        non_canonical.push('B');
+        let padded = format!("{canonical}=");
+        let std_base64 = format!("{}++", &canonical[..41]);
+        let short = canonical[..42].to_owned();
+        let long = format!("{canonical}A");
+
+        for bad_token in [short, long, padded, std_base64, non_canonical] {
+            let mut p = profile("sail");
+            p.nodes[0].ingresses[0].credentials.sail = Some(SailCredentials {
+                token: bad_token.clone(),
+            });
+            let err = validate(&p, Timestamp::now()).expect_err("bad sail token");
+            assert_eq!(
+                (err.code, err.field.as_deref()),
+                (
+                    codes::SAIL_TOKEN_INVALID,
+                    Some("nodes[0].ingresses[0].credentials.sail.token"),
+                )
+            );
+            assert!(
+                !err.message.contains(&bad_token),
+                "error message must not echo raw token"
+            );
+        }
+
+        // Empty token / missing credentials.sail -> CREDENTIALS_INVALID.
+        let mut empty_token = profile("sail");
+        empty_token.nodes[0].ingresses[0].credentials.sail = Some(SailCredentials::default());
+        assert_eq!(
+            rejection(&empty_token),
+            (
+                codes::CREDENTIALS_INVALID,
+                "nodes[0].ingresses[0].credentials.sail".to_owned()
+            )
+        );
+
+        // Missing TLS or empty server_name -> TLS_REQUIRED.
+        let mut no_tls = profile("sail");
+        no_tls.nodes[0].ingresses[0].tls = None;
+        assert_eq!(
+            rejection(&no_tls),
+            (codes::TLS_REQUIRED, "nodes[0].ingresses[0].tls".to_owned())
+        );
+
+        // server_name mismatch -> TLS_SERVER_NAME_MISMATCH.
+        let mut mismatch = profile("sail");
+        mismatch.nodes[0].ingresses[0]
+            .tls
+            .as_mut()
+            .unwrap()
+            .server_name = "other.example.com".into();
+        assert_eq!(
+            rejection(&mismatch),
+            (
+                codes::TLS_SERVER_NAME_MISMATCH,
+                "nodes[0].ingresses[0].tls.server_name".to_owned()
+            )
+        );
+
+        // tls.insecure = true without any certificate pin -> TLS_INSECURE_REQUIRES_PIN.
+        let mut insecure_no_pin = profile("sail");
+        insecure_no_pin.nodes[0].ingresses[0]
+            .tls
+            .as_mut()
+            .unwrap()
+            .insecure = true;
+        assert_eq!(
+            rejection(&insecure_no_pin),
+            (
+                codes::TLS_INSECURE_REQUIRES_PIN,
+                "nodes[0].ingresses[0].tls.insecure".to_owned()
+            )
+        );
+
+        // Blank pin entries cannot bypass the pin requirement.
+        let mut blank_spki_pin = profile("sail");
+        {
+            let tls = blank_spki_pin.nodes[0].ingresses[0].tls.as_mut().unwrap();
+            tls.insecure = true;
+            tls.certificate_public_key_sha256 = vec!["   ".into()];
+        }
+        assert_eq!(
+            rejection(&blank_spki_pin),
+            (
+                codes::TLS_CERT_PIN_INVALID,
+                "nodes[0].ingresses[0].tls.certificate_public_key_sha256[0]".to_owned()
+            )
+        );
+
+        let mut blank_cert_pin = profile("sail");
+        {
+            let tls = blank_cert_pin.nodes[0].ingresses[0].tls.as_mut().unwrap();
+            tls.insecure = true;
+            tls.certificate_sha256 = vec![String::new()];
+        }
+        assert_eq!(
+            rejection(&blank_cert_pin),
+            (
+                codes::TLS_CERT_PIN_INVALID,
+                "nodes[0].ingresses[0].tls.certificate_sha256[0]".to_owned()
+            )
+        );
+
+        // tls.insecure = true with certificate_public_key_sha256 -> allowed.
+        let mut insecure_spki_pin = profile("sail");
+        {
+            let tls = insecure_spki_pin.nodes[0].ingresses[0]
+                .tls
+                .as_mut()
+                .unwrap();
+            tls.insecure = true;
+            tls.certificate_public_key_sha256 =
+                vec!["47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".into()];
+        }
+        validate(&insecure_spki_pin, Timestamp::now())
+            .expect("insecure=true with SPKI pin is allowed");
+
+        // tls.insecure = true with certificate_sha256 -> allowed.
+        let mut insecure_cert_pin = profile("sail");
+        {
+            let tls = insecure_cert_pin.nodes[0].ingresses[0]
+                .tls
+                .as_mut()
+                .unwrap();
+            tls.insecure = true;
+            tls.certificate_sha256 =
+                vec!["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into()];
+        }
+        validate(&insecure_cert_pin, Timestamp::now())
+            .expect("insecure=true with certificate_sha256 pin is allowed");
     }
 }

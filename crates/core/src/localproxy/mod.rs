@@ -9,7 +9,7 @@
 //! instance holds the `state_dir` lock, so memory is authoritative after
 //! that and every change is written through.
 //!
-//! Where Rust differs from Go 0.5.21 (docs/rust-parity.md):
+//! Where Rust differs from Go 0.5.21:
 //! - A state file that cannot be used (not JSON, unknown version, invalid
 //!   prefix, prefix without password) is rebuilt, not refused: a refusal
 //!   would fail `Engine::new` until someone deletes the file by hand.
@@ -19,8 +19,6 @@
 //!   the Engine shows it in `status.local_proxy.credentials_reset`.
 //! - The routed user exists without a profile: its credential is readable
 //!   right after `new` (contract, section 3).
-
-#![allow(dead_code)] // the Engine is wired to it with the runtime
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -90,8 +88,6 @@ fn is_zero(port: &u16) -> bool {
 enum Loaded {
     Missing,
     Current(DiskState),
-    /// Version 1: its per-node values are dropped and regenerated.
-    Legacy,
     /// Unusable: the reason, for the log.
     Corrupt(String),
 }
@@ -145,10 +141,6 @@ impl LocalProxyState {
         let mut state = match loaded {
             Loaded::Missing => DiskState::default(),
             Loaded::Current(state) => state,
-            Loaded::Legacy => {
-                changed = true;
-                DiskState::default()
-            }
             Loaded::Corrupt(reason) => {
                 tracing::warn!(reason = %reason, "local proxy: state unusable, rebuilt");
                 reset = Some(CredentialsResetReason::Corrupt);
@@ -192,6 +184,7 @@ impl LocalProxyState {
 
     /// Why `open` replaced the prefix and password (the file is rewritten
     /// 0600 either way); None when it kept them or created the first ones.
+    #[cfg(test)]
     pub(crate) fn credentials_reset(&self) -> Option<CredentialsResetReason> {
         self.reset
     }
@@ -201,6 +194,7 @@ impl LocalProxyState {
     }
 
     /// The shared port, chosen by `open` or the last `reconcile_port`.
+    #[cfg(test)]
     pub(crate) fn port(&self) -> u16 {
         self.state.port
     }
@@ -369,6 +363,7 @@ pub(crate) fn format_username(prefix: &str, node_id: &str) -> String {
 /// '-', so the node id is everything after the first one and may contain
 /// more. A bare prefix is the routed user (empty node id); node ids are
 /// never empty, so the two cannot collide.
+#[cfg(test)]
 pub(crate) fn parse_username(username: &str) -> Option<(&str, &str)> {
     let (prefix, node_id) = match username.split_once('-') {
         Some((_, "")) => return None,
@@ -397,20 +392,12 @@ fn decode(data: &[u8]) -> Loaded {
         #[serde(default)]
         version: u32,
     }
-    #[derive(Deserialize)]
-    struct Legacy {
-        endpoints: Option<serde_json::Map<String, serde_json::Value>>,
-    }
     let corrupt = |reason: &str| Loaded::Corrupt(reason.to_owned());
     let header: Header = match serde_json::from_slice(data) {
         Ok(header) => header,
         Err(e) => return decode_error(&e),
     };
     match header.version {
-        1 => match serde_json::from_slice::<Legacy>(data) {
-            Ok(Legacy { endpoints: Some(_) }) => Loaded::Legacy,
-            _ => corrupt("version 1 without endpoints"),
-        },
         STATE_VERSION => match serde_json::from_slice::<DiskState>(data) {
             Err(e) => decode_error(&e),
             Ok(state) if !state.prefix.is_empty() && !valid_prefix(&state.prefix) => {

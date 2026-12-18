@@ -441,6 +441,54 @@ async fn the_profile_download_refreshes_once_on_401() {
     );
 }
 
+#[test]
+fn a_refused_retry_uses_the_retried_session_for_team_context() {
+    let backend = Backend::serve(|base| {
+        let mut responses = login_responses(base);
+        responses.extend([
+            (200, json!({"refresh_token": fake("prepared")}).to_string()),
+            token_set(),
+            (401, json!({"code": "AUTH_TOKEN_EXPIRED"}).to_string()),
+            (200, json!({"refresh_token": fake("prepared")}).to_string()),
+            token_set(),
+            (404, json!({"code": "PROXY_NODES_NOT_READY"}).to_string()),
+            teams(),
+        ]);
+        responses
+    });
+    let cli = Cli::new(&backend.base);
+    logged_in(&cli);
+    let out = cli.run(&["--json", "start"]);
+    assert_eq!(out.code, 4);
+    let message = out.json();
+    assert_eq!(message["code"], "PROXY_NODES_NOT_READY");
+    assert_eq!(message["retryable"], true);
+    let text = message["message"].as_str().unwrap();
+    assert!(text.contains("Quiet Quartz"));
+    assert!(text.contains("ppvpn team"));
+    assert_eq!(
+        &backend.requests()[6..],
+        [
+            "GET /api/v1/me/proxy-profile",
+            "POST /api/v1/auth/device/refresh",
+            "POST /api/v1/auth/device/refresh/commit",
+            "GET /api/v1/me/proxy-profile",
+            "GET /api/v1/me/teams",
+        ]
+    );
+
+    let heads = backend.heads.lock().unwrap();
+    let authorization = |i: usize| {
+        heads[i]
+            .lines()
+            .find(|line| line.starts_with("authorization:"))
+            .unwrap()
+    };
+    // Compare the generated values without printing them on failure.
+    assert!(authorization(6) != authorization(9));
+    assert!(authorization(9) == authorization(10));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_profile_404_says_there_is_no_usable_subscription() {
     // The backend's problem+json for an account without an active
@@ -742,4 +790,33 @@ fn login_accepts_relative_verification_uri_and_prints_configured_origin() {
         backend.base
     );
     assert!(out.stderr.contains(&expected), "stderr was: {}", out.stderr);
+}
+
+#[test]
+fn a_headless_login_does_not_poll_if_the_instructions_cannot_be_written() {
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let backend = Backend::serve(|base| {
+        vec![
+            device_code(base),
+            // Bound a regression instead of waiting for a real expiry.
+            (200, json!({"status": "access_denied"}).to_string()),
+        ]
+    });
+    let cli = Cli::new(&backend.base);
+    let args = ["ppvpn", "--json", "login", "--no-browser"].map(std::ffi::OsString::from);
+    let mut stdout = Vec::new();
+    let code = ppvpn_cli::run_with(&args, &cli.env(), &cli.hooks, &mut stdout, &mut Closed);
+    assert_eq!(backend.requests().len(), 1, "{:?}", backend.requests());
+    assert_eq!(code, 1);
+    let value: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(value["code"], "LOGIN_INSTRUCTIONS_UNAVAILABLE");
+    assert!(cli.store.is_empty());
 }

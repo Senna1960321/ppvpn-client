@@ -16,11 +16,16 @@ import 'src/rust/api.dart' as rust;
 
 const _loginItem = MethodChannel('ppvpn/login-item');
 
+enum ApiOverrideResult { saved, invalid, failed }
+
 class Settings {
   Settings._();
 
   static final ValueNotifier<rust.UiAppearance> appearance = ValueNotifier(rust.UiAppearance.system);
   static final ValueNotifier<rust.UiLanguage> language = ValueNotifier(rust.UiLanguage.system);
+
+  /// The last appearance or language edit could not be persisted.
+  static final preferenceSaveFailed = ValueNotifier(false);
 
   /// As saved; the client read it when it started (it takes effect on the
   /// next launch).
@@ -74,26 +79,29 @@ class Settings {
   }
 
   static void setAppearance(rust.UiAppearance value) {
-    appearance.value = value;
-    _save();
+    preferenceSaveFailed.value = _save(appearance: value) != null;
+    if (!preferenceSaveFailed.value) appearance.value = value;
   }
 
   static void setLanguage(rust.UiLanguage value) {
-    language.value = value;
-    _save();
+    preferenceSaveFailed.value = _save(language: value) != null;
+    if (!preferenceSaveFailed.value) language.value = value;
   }
 
-  /// Saves the override (trimmed); false when it is not empty and not an
-  /// http(s) URL, and nothing changed.
-  static bool setApiOverride(String value) {
+  /// A storage failure should not ask the user to correct a valid address.
+  static ApiOverrideResult setApiOverride(String value) {
     var text = value.trim();
     while (text.endsWith('/')) {
       text = text.substring(0, text.length - 1);
     }
-    if (text.isNotEmpty && !text.startsWith('https://') && !text.startsWith('http://')) return false;
-    if (_save(apiOverride: text) != null) return false;
+    if (text.isNotEmpty && !text.startsWith('https://') && !text.startsWith('http://')) {
+      return ApiOverrideResult.invalid;
+    }
+    // The editor can retain a trailing slash after the first successful save.
+    if (text == apiOverride.value) return ApiOverrideResult.saved;
+    if (_save(apiOverride: text) != null) return ApiOverrideResult.failed;
     apiOverride.value = text;
-    return true;
+    return ApiOverrideResult.saved;
   }
 
   /// Reads launch at login from the system (the settings page, when it

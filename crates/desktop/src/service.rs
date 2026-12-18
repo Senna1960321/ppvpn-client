@@ -37,11 +37,7 @@ pub(crate) const SERVICE_ENDPOINT: &str = r"\\.\pipe\ppvpn-service";
 /// Unix socket served by the macOS LaunchDaemon.
 #[cfg(target_os = "macos")]
 pub(crate) const SERVICE_ENDPOINT: &str = "/Library/Application Support/PPVPN/run/service.sock";
-/// Unix socket served by the Linux systemd service (owned by the Linux
-/// packaging team; keep in sync with their `service/` protocol constant).
-#[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) const SERVICE_ENDPOINT: &str = "/run/ppvpn/service.sock";
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) const SERVICE_ENDPOINT: &str = "";
 
 /// Where the service expects the calling app (its identity check); quoted in
@@ -50,9 +46,7 @@ pub(crate) const SERVICE_ENDPOINT: &str = "";
 const EXPECTED_CLIENT_LOCATION: &str = "/Applications/PPVPN.app";
 #[cfg(windows)]
 const EXPECTED_CLIENT_LOCATION: &str = "ppvpn.exe in the service's install directory";
-#[cfg(all(unix, not(target_os = "macos")))]
-const EXPECTED_CLIENT_LOCATION: &str = "/usr/lib/ppvpn/ppvpn";
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 const EXPECTED_CLIENT_LOCATION: &str = "the install location";
 
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -2088,9 +2082,9 @@ mod tests {
             SERVICE_ENDPOINT,
             "/Library/Application Support/PPVPN/run/service.sock"
         );
-        #[cfg(target_os = "linux")]
-        assert_eq!(SERVICE_ENDPOINT, "/run/ppvpn/service.sock");
         #[cfg(windows)]
         assert_eq!(SERVICE_ENDPOINT, r"\\.\pipe\ppvpn-service");
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert_eq!(SERVICE_ENDPOINT, "");
     }
 }

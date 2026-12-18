@@ -55,9 +55,9 @@ fn version_resource() {
         .split('.')
         .map(|p| p.parse::<u64>().unwrap())
         .fold(0u64, |acc, p| (acc << 16) | p);
-    // The app icon (assets/icons/icon.ico), so Explorer and Task Manager show PPVPN, not a blank exe.
+    // The shipping Windows app icon, so Explorer and Task Manager show PPVPN, not a blank exe.
     let icon = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
-        .join("../../apps/assets/icons/icon.ico");
+        .join("../../apps/flutter/runner/windows/runner/resources/app_icon.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
     let mut res = winresource::WindowsResource::new();
     res.set_icon(icon.to_str().expect("UTF-8 icon path"));

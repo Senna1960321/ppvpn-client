@@ -36,7 +36,7 @@ mkdir -p "$5"; OUT=$(realpath "$5"); rm -rf "${OUT:?}"/*
 R=$OUT/run; mkdir -p "$R"
 # The Rust core must recover within 2.5 s. On the Go baseline
 # (SWITCH_GRACE_MS > 0, as CI runs it) the kernel's own interface monitor can
-# be held back by each netlink event (#214, docs/rust-parity.md): 3035 ms was
+# be held back by each netlink event (#214): 3035 ms was
 # seen on a CI runner. Mode 3 (started while the link is down) once took
 # 11079 ms, against 0.99-1.1 s in 58 other runs: Go 0.5.21 now and then
 # misses the link coming up and finds it some 10 s later. It gets up to 15 s,

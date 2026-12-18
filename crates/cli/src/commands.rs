@@ -16,7 +16,7 @@ use crate::error::{CliError, Exit, Result};
 use crate::output::Printer;
 use crate::paths::Paths;
 use crate::queries;
-use crate::settings::{RoutingMode, Settings};
+use crate::settings::{RoutingMode, Settings, SettingsLock};
 use crate::Hooks;
 
 fn build_config(env: &Env, hooks: &Hooks) -> Result<BuildConfig> {
@@ -136,16 +136,29 @@ fn completion(shell: &str, out: &mut Printer) -> std::io::Result<()> {
         "zsh" => clap_complete::Shell::Zsh,
         _ => clap_complete::Shell::Fish,
     };
-    clap_complete::generate(shell, &mut Cli::command(), "ppvpn", out.stdout);
-    Ok(())
+    // Shell generators enumerate hidden commands too. Use the public
+    // command tree for completion and keep the full parser for execution.
+    let cli = Cli::command();
+    let mut public = clap::Command::new("ppvpn")
+        .disable_help_subcommand(cli.is_disable_help_subcommand_set())
+        .args(cli.get_arguments().cloned())
+        .subcommands(
+            cli.get_subcommands()
+                .filter(|cmd| !cmd.is_hide_set())
+                .cloned(),
+        );
+    // The shell generators can panic on a write error. Only the final
+    // write goes to the caller's fallible output stream.
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut public, "ppvpn", &mut script);
+    out.stdout.write_all(&script)
 }
 
 fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer) -> Result<()> {
     let paths = Paths::resolve(env)?;
-    let settings = Settings::load(&paths.settings)?;
     let io = |err: std::io::Error| CliError::new(Exit::Other, "OUTPUT_FAILED", err.to_string());
     let Some(mode) = mode.and_then(RoutingMode::parse) else {
-        let mode = settings.routing_mode.as_str();
+        let mode = Settings::load(&paths.settings)?.routing_mode.as_str();
         return out
             .success(
                 &json!({"ok": true, "routing_mode": mode}),
@@ -153,28 +166,31 @@ fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer)
             )
             .map_err(io);
     };
-    // A running instance takes the mode first; when it refuses, the saved
-    // mode stays what is live.
-    let applied = match queries::set_routing_mode(&paths, mode) {
+    let lock = Settings::lock(&paths.config_dir)?;
+    let mut settings = Settings::load(&paths.settings)?;
+    settings.routing_mode = mode;
+    let change = settings.save_after(&paths.settings, || queries::set_routing_mode(&paths, mode));
+    let mut warnings = Vec::new();
+    let applied = match change {
         // The profile the daemon holds is past its expiry: fetch a new one
         // and apply that with the new mode.
         Err(err) if err.code == "PROFILE_EXPIRED" => {
             let config = build_config(env, hooks)?;
-            let mut wanted = settings;
-            wanted.routing_mode = mode;
             runtime()?.block_on(async {
                 let profile = load_profile(env, hooks, &config).await?;
-                let request = apply_request(profile, &wanted, &config);
-                apply_and_start(&Client::new(&paths)?, request, &paths, out).await
-            })?;
-            true
+                let request = apply_request(profile, &settings, &config);
+                apply_and_start(&Client::new(&paths)?, request, &paths, &mut warnings).await?;
+                // The new profile may have cleared pins or reset a selection.
+                let mut refreshed = Settings::load(&paths.settings)?;
+                refreshed.routing_mode = mode;
+                refreshed.save(&paths.settings)?;
+                Ok(true)
+            })
         }
-        other => other?,
+        other => other,
     };
-    // Applying may have rewritten the settings (cleared pins, a reset selection).
-    let mut settings = Settings::load(&paths.settings)?;
-    settings.routing_mode = mode;
-    settings.save(&paths.settings)?;
+    unlock_and_warn(lock, warnings, out);
+    let applied = applied?;
     out.success(
         &json!({"ok": true, "routing_mode": mode.as_str(), "applied": applied}),
         &format!("Routing mode: {}", mode.as_str()),
@@ -257,7 +273,7 @@ pub(crate) fn output_error(err: std::io::Error) -> CliError {
 /// build only, read from the absolute path in `PPVPN_PROFILE_FILE`.
 async fn load_profile(env: &Env, hooks: &Hooks, config: &BuildConfig) -> Result<Vec<u8>> {
     if config.profile == Profile::Dev {
-        if let Some(path) = env.var("PPVPN_PROFILE_FILE") {
+        if let Some(path) = env.checked_var("PPVPN_PROFILE_FILE")? {
             if !path.starts_with('/') {
                 return Err(CliError::argument(
                     "PPVPN_PROFILE_FILE must be an absolute path",
@@ -298,12 +314,21 @@ fn apply_request(
     request
 }
 
+// A slow stderr pipe can block just like stdout. Defer even the first
+// warning until the live change and its saved choices are finished.
+fn unlock_and_warn(lock: SettingsLock, warnings: Vec<String>, out: &mut Printer<'_>) {
+    drop(lock);
+    for warning in warnings {
+        let _ = out.progress(&warning);
+    }
+}
+
 /// Applies and starts, then records what core cleared or reset.
 async fn apply_and_start(
     client: &Client,
     request: ppvpn_core::ApplyRequest,
     paths: &Paths,
-    out: &mut Printer<'_>,
+    warnings: &mut Vec<String>,
 ) -> Result<Value> {
     let result = client.call(Call::Apply(request)).await?;
     let mut settings = Settings::load(&paths.settings)?;
@@ -314,7 +339,7 @@ async fn apply_and_start(
             {
                 if settings.ingress_pins.remove(node).is_some() {
                     changed = true;
-                    let _ = out.progress(&format!(
+                    warnings.push(format!(
                         "Warning: ingress {key} of node {node} is no longer in the profile; the node is back to automatic failover."
                     ));
                 }
@@ -324,7 +349,7 @@ async fn apply_and_start(
     if result["selection_reset"].as_bool() == Some(true) {
         settings.selected_node_id = result["selected_node_id"].as_str().map(str::to_string);
         changed = true;
-        let _ = out.progress("Warning: the selected node is no longer in the profile; using the profile's default node.");
+        warnings.push("Warning: the selected node is no longer in the profile; using the profile's default node.".into());
     }
     if changed {
         settings.save(&paths.settings)?;
@@ -358,6 +383,23 @@ fn status_output(status: Value, pid: Option<u32>) -> (Value, String) {
             "\nNote: the local proxy credential was replaced when this instance started ({why}). Applications using the old one need the new one: ppvpn proxy credential"
         ));
     }
+    if let Some(node) = status["selected_node_id"].as_str() {
+        human.push_str(&format!("\nSelected node: {node}"));
+    }
+    let ingress = &status["selected_ingress"];
+    if let Some(key) = ingress["endpoint_key"].as_str() {
+        human.push_str(&format!("\nSelected ingress: {key}"));
+        if let Some(role) = ingress["role"].as_str().filter(|s| !s.is_empty()) {
+            human.push_str(&format!(" ({role})"));
+        }
+    }
+    if let Some(sets) = status["rule_sets"].as_array() {
+        for set in sets {
+            if let (Some(id), Some(state)) = (set["id"].as_str(), set["state"].as_str()) {
+                human.push_str(&format!("\nRule set {id}: {state}"));
+            }
+        }
+    }
     let mut value = json!({"ok": true, "daemon_running": pid.is_some()});
     if let Some(pid) = pid {
         value["pid"] = json!(pid);
@@ -384,46 +426,80 @@ fn start(
         // Fetch the profile before touching the daemon, so a missing login
         // or an unreachable backend never stops a running instance.
         let profile = load_profile(env, hooks, &config).await?;
+        let lock = Settings::lock(&paths.config_dir)?;
         let request = apply_request(profile, &Settings::load(&paths.settings)?, &config);
         if restart {
             stop_daemon(&paths).await?;
         }
         if foreground {
-            let (daemon, listener) = Daemon::bind(&paths, env.os).await?;
-            let pid = std::process::id();
-            let serve = tokio::spawn(daemon.serve(listener));
-            let client = Client::new(&paths)?;
-            match apply_and_start(&client, request, &paths, out).await {
-                Ok(status) => {
-                    let (value, human) = status_output(status, Some(pid));
-                    out.success(&value, &human).map_err(output_error)?;
-                }
-                Err(err) => {
-                    let _ = client.call(Call::Shutdown).await;
-                    let _ = serve.await;
-                    return Err(err);
-                }
-            }
-            return serve
-                .await
-                .map_err(|e| CliError::new(Exit::Other, "INTERNAL_ERROR", e.to_string()))?;
+            let bound = Daemon::bind(&paths, env.os).await?;
+            return start_foreground(bound, &paths, request, lock, out).await;
         }
         let (client, launched) = client::connect_or_launch(&paths).await?;
-        match apply_and_start(&client, request, &paths, out).await {
-            Ok(status) => {
-                let (value, human) =
-                    status_output(status, client::running_daemon(&paths).map(|r| r.pid));
-                out.success(&value, &human).map_err(output_error)
-            }
+        let mut warnings = Vec::new();
+        match apply_and_start(&client, request, &paths, &mut warnings).await {
+            Ok(status) => print_started(
+                status,
+                client::running_daemon(&paths).map(|r| r.pid),
+                lock,
+                warnings,
+                out,
+            ),
             Err(err) => {
                 // Do not leave a daemon behind that this call started.
                 if launched {
                     let _ = stop_daemon(&paths).await;
                 }
+                unlock_and_warn(lock, warnings, out);
                 Err(err)
             }
         }
     })
+}
+
+fn print_started(
+    status: Value,
+    pid: Option<u32>,
+    lock: SettingsLock,
+    warnings: Vec<String>,
+    out: &mut Printer<'_>,
+) -> Result<()> {
+    unlock_and_warn(lock, warnings, out);
+    let (value, human) = status_output(status, pid);
+    out.success(&value, &human).map_err(output_error)
+}
+
+async fn start_foreground(
+    (daemon, listener): (Daemon, tokio::net::UnixListener),
+    paths: &Paths,
+    request: ppvpn_core::ApplyRequest,
+    lock: SettingsLock,
+    out: &mut Printer<'_>,
+) -> Result<()> {
+    let serve = tokio::spawn(daemon.serve(listener));
+    let client = Client::new(paths)?;
+    let shutdown = |task| async {
+        let _ = client.call(Call::Shutdown).await;
+        let _ = task.await;
+    };
+    let mut warnings = Vec::new();
+    let status = match apply_and_start(&client, request, paths, &mut warnings).await {
+        Ok(status) => status,
+        Err(err) => {
+            shutdown(serve).await;
+            unlock_and_warn(lock, warnings, out);
+            return Err(err);
+        }
+    };
+    if let Err(err) = print_started(status, Some(std::process::id()), lock, warnings, out) {
+        // A failed result write also ends this foreground process. Let the
+        // daemon shut down and clean up before returning the original error.
+        shutdown(serve).await;
+        return Err(err);
+    }
+    serve
+        .await
+        .map_err(|e| CliError::new(Exit::Other, "INTERNAL_ERROR", e.to_string()))?
 }
 
 /// Stops the recorded daemon; returns whether one was running.
@@ -524,11 +600,21 @@ fn login(env: &Env, hooks: &Hooks, out: &mut Printer, no_browser: bool) -> Resul
             .await
             .map_err(|e| account::auth_error(&e))?;
         // The account password is only ever typed into the browser page.
-        let _ = out.progress(&format!(
+        let instructions = out.progress(&format!(
             "Authorize this device at:\n{}\n\nConfirmation code: {}",
             started.verification_url, started.user_code
         ));
-        if !no_browser {
+        if no_browser {
+            // With no browser, stderr is the only way to deliver the code.
+            // Keep stdout available for a structured error in JSON mode.
+            instructions.map_err(|_| {
+                CliError::new(
+                    Exit::Other,
+                    "LOGIN_INSTRUCTIONS_UNAVAILABLE",
+                    "could not write login instructions to stderr",
+                )
+            })?;
+        } else {
             open_browser(env.os, &started.verification_url);
         }
         let _ = out.progress("Waiting for authorization...");
@@ -699,6 +785,81 @@ fn logout(env: &Env, hooks: &Hooks, out: &mut Printer) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_foreground_output_releases_settings_and_cleans_up_the_daemon() {
+        struct ClosedPipe {
+            lock: std::fs::File,
+            unlocked: bool,
+        }
+        impl std::io::Write for ClosedPipe {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.unlocked = self.lock.try_lock().is_ok();
+                if self.unlocked {
+                    self.lock.unlock()?;
+                }
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let env = Env::with_vars(Os::current(), &[("HOME", home.path().to_str().unwrap())]);
+        let paths = Paths::resolve(&env).unwrap();
+        paths.ensure().unwrap();
+        let lock = Settings::lock(&paths.config_dir).unwrap();
+        let closed_pipe = || ClosedPipe {
+            lock: std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(paths.config_dir.join("settings.lock"))
+                .unwrap(),
+            unlocked: false,
+        };
+        let mut pipe = closed_pipe();
+        let mut warnings = closed_pipe();
+        let engine = ppvpn_core::internal::engine_on_fake_runtime(
+            ppvpn_core::EngineConfig::new(
+                ppvpn_core::Role::Standard,
+                ppvpn_core::Platform::Linux,
+                &paths.state_dir,
+            )
+            .with_local_proxy(ppvpn_core::LocalProxyConfig::new().with_preferred_port(0)),
+        );
+        let bound = Daemon::bind_engine(&paths, engine).unwrap();
+        let missing = "removed-node".to_string();
+        Settings {
+            selected_node_id: Some(missing.clone()),
+            ..Default::default()
+        }
+        .save(&paths.settings)
+        .unwrap();
+        let request = ppvpn_core::ApplyRequest::new(
+            include_bytes!("../../../testdata/profiles/multi-ingress.json").to_vec(),
+        )
+        .with_selected_node_id(missing);
+        let mut out = Printer {
+            json: true,
+            stdout: &mut pipe,
+            stderr: &mut warnings,
+        };
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            start_foreground(bound, &paths, request, lock, &mut out),
+        )
+        .await
+        .expect("foreground daemon did not exit after the output error")
+        .unwrap_err();
+        assert_eq!(error.code, "OUTPUT_FAILED");
+        assert_eq!(error.exit_code(), 1);
+        assert!(!paths.process_record.exists());
+        assert!(!paths.socket.exists());
+        assert!(pipe.unlocked, "settings lock still held during stdout");
+        assert!(warnings.unlocked, "settings lock still held during stderr");
+    }
+
     #[test]
     fn status_text_shows_the_local_proxy_and_a_credential_reset() {
         let (value, human) = status_output(
@@ -735,5 +896,29 @@ mod tests {
 
         let (_, human) = status_output(json!({"state": "stopped"}), None);
         assert_eq!(human, "Core: stopped");
+    }
+
+    #[test]
+    fn status_text_identifies_the_selected_ingress_and_rule_set_state() {
+        let data = json!({
+            "state": "degraded",
+            "selected_node_id": "east",
+            "selected_ingress": {"endpoint_key": "9002", "role": "backup", "label": "Edge"},
+            "rule_sets": [{"id": "local", "state": "ready"}, {"id": "remote", "state": "unavailable"}],
+            "reasons": [{"kind": "rule_set_unavailable", "rule_set_id": "remote"}]
+        });
+        let (value, text) = status_output(data.clone(), Some(7));
+        assert!(text.contains("Selected node: east"), "{text}");
+        assert!(text.contains("Selected ingress: 9002 (backup)"), "{text}");
+        assert!(text.contains("local: ready"), "{text}");
+        assert!(text.contains("remote: unavailable"), "{text}");
+        for key in [
+            "selected_node_id",
+            "selected_ingress",
+            "rule_sets",
+            "reasons",
+        ] {
+            assert_eq!(value[key], data[key]);
+        }
     }
 }

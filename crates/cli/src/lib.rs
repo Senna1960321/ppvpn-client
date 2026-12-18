@@ -23,7 +23,7 @@ use clap::Parser;
 
 use crate::cli::Cli;
 use crate::env::Env;
-use crate::error::CliError;
+use crate::error::{CliError, Exit};
 use crate::output::Printer;
 
 /// What an embedder or a test may replace: the compiled-in build
@@ -53,7 +53,12 @@ pub fn run_with(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    let json = args.iter().skip(1).any(|a| a == "--json");
+    // clap returns early for help and errors, before there is a parsed Cli.
+    let json = args
+        .iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--json");
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(err) => {
@@ -62,7 +67,25 @@ pub fn run_with(
                 err.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             ) {
-                let _ = write!(stdout, "{}", err.render());
+                let mut printer = Printer {
+                    json,
+                    stdout,
+                    stderr,
+                };
+                let result = if json {
+                    let value = match err.kind() {
+                        ErrorKind::DisplayHelp => {
+                            serde_json::json!({"ok": true, "help": err.render().to_string()})
+                        }
+                        _ => serde_json::json!({"ok": true, "cli_version": buildinfo::version()}),
+                    };
+                    printer.success(&value, "")
+                } else {
+                    write!(printer.stdout, "{}", err.render())
+                };
+                if let Err(err) = result {
+                    return report_error(&mut printer, commands::output_error(err));
+                }
                 return 0;
             }
             // clap renders "error: <message>" plus usage; keep the first line.
@@ -90,9 +113,16 @@ pub fn run_with(
     };
     match commands::run(&cli, env, hooks, &mut printer) {
         Ok(()) => 0,
-        Err(error) => {
-            let _ = printer.failure(&error);
-            error.exit_code()
-        }
+        Err(error) => report_error(&mut printer, error),
     }
+}
+
+fn report_error(printer: &mut Printer<'_>, error: CliError) -> i32 {
+    // A failed stdout write may already have emitted part of the result.
+    // Only a local output error precludes reporting an error as JSON.
+    let failed_write = error.exit == Exit::Other && error.code == "OUTPUT_FAILED";
+    if !printer.json || !failed_write {
+        let _ = printer.failure(&error);
+    }
+    error.exit_code()
 }

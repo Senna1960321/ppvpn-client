@@ -74,7 +74,17 @@ class FakeAPI(http.server.BaseHTTPRequestHandler):
     requests = []
 
     def reply(self, data):
-        body = json.dumps({"data": data}).encode()
+        page = {"data": data}
+        if self.command == "GET" and self.server.page_size:
+            url = urllib.parse.urlsplit(self.path)
+            query = dict(urllib.parse.parse_qsl(url.query))
+            start = int(query.get("cursor", 0))
+            end = start + self.server.page_size
+            page["data"] = data[start:end]
+            if end < len(data):
+                query["cursor"] = str(end)
+                page["links"] = {"next": f"{asc_profiles.API}{url.path}?{urllib.parse.urlencode(query)}"}
+        body = json.dumps(page).encode()
         self.send_response(201 if self.command == "POST" else 200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -110,6 +120,7 @@ class FakeAPI(http.server.BaseHTTPRequestHandler):
 class ProfileTest(unittest.TestCase):
     def setUp(self):
         self.server = http.server.HTTPServer(("127.0.0.1", 0), FakeAPI)
+        self.server.page_size = None
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.api, asc_profiles.API = asc_profiles.API, f"http://127.0.0.1:{self.server.server_port}"
         FakeAPI.requests = []
@@ -137,7 +148,16 @@ class ProfileTest(unittest.TestCase):
     def test_missing_profile_is_none(self):
         self.assertIsNone(asc_profiles.find_profile("PPVPN iOS Tunnel App Store", "token"))
 
+    def test_profile_on_later_page_and_duplicate_across_pages(self):
+        self.server.page_size = 1
+        FakeAPI.profiles.reverse()
+        self.assertEqual(asc_profiles.find_profile(PROFILE["name"], "token"), PROFILE)
+        FakeAPI.profiles.append(dict(PROFILE, uuid="another"))
+        with self.assertRaisesRegex(SystemExit, "2 active App Store profiles"):
+            asc_profiles.find_profile(PROFILE["name"], "token")
+
     def test_create_on_the_exact_bundle_and_certificate(self):
+        self.server.page_size = 1
         attributes = asc_profiles.create_profile("PPVPN iOS Tunnel App Store", "com.peakpassvpn.ppvpn",
                                                  "007f00beef", "token")
         self.assertEqual(attributes["uuid"], "NEW-1")
@@ -147,6 +167,7 @@ class ProfileTest(unittest.TestCase):
         # com.peakpassvpn.ppvpn's prefix match also returns .tunnel; the exact one is B1.
         self.assertEqual(body["data"]["relationships"]["bundleId"]["data"], {"type": "bundleIds", "id": "B1"})
         self.assertEqual(body["data"]["relationships"]["certificates"]["data"], [{"type": "certificates", "id": "C1"}])
+        self.assertEqual(sum(req[0] == "POST" for req in FakeAPI.requests), 1)
 
     def test_unknown_certificate_fails(self):
         with self.assertRaises(SystemExit):

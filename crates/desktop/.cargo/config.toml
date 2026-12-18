@@ -1,5 +1,4 @@
-# Pin the macOS deployment target for every build, not only build-apple.sh:
-# ring's build script does not rebuild when this variable changes, so one
-# unpinned build would leave objects for the host's macOS in the cache.
+# Cargo reads this when invoked inside crates/desktop. The Flutter release
+# build at the workspace root sets the same target explicitly for each slice.
 [env]
 MACOSX_DEPLOYMENT_TARGET = "13.0"

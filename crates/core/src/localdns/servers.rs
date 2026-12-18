@@ -130,18 +130,13 @@ impl Prefix {
     }
 }
 
-/// The core's own tunnel ranges, current and from before 0.5.7: a resolver
-/// in them is the tunnel's and querying it would loop.
+/// The core's own tunnel ranges: a resolver in them is the tunnel's and
+/// querying it would loop.
 pub fn tunnel_prefixes() -> Vec<Prefix> {
-    [
-        "10.60.159.88/30",
-        "fde2:ec40:9312:c7fd::/126",
-        "172.19.0.0/30",
-        "fdfe:dcba:9876::/126",
-    ]
-    .iter()
-    .map(|p| Prefix::parse(p).expect("tunnel prefix"))
-    .collect()
+    ["10.60.159.88/30", "fde2:ec40:9312:c7fd::/126"]
+        .iter()
+        .map(|p| Prefix::parse(p).expect("tunnel prefix"))
+        .collect()
 }
 
 fn is_link_local_v6(ip: &Ipv6Addr) -> bool {
@@ -219,10 +214,8 @@ mod tests {
         let got = usable(
             &servers(&[
                 "192.168.50.3",
-                "172.19.0.2",
                 "10.60.159.90",
                 "fde2:ec40:9312:c7fd::2",
-                "fdfe:dcba:9876::2",
                 "127.0.0.1",
                 "::1",
                 "0.0.0.0",

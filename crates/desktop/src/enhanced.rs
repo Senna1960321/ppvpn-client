@@ -113,9 +113,6 @@ const RELEASE_BUDGET: Duration = if cfg!(test) {
 /// Detail of the `Error` a disconnect ends in when the service never
 /// confirmed that the core stopped.
 const DISCONNECT_UNCONFIRMED: &str = "DISCONNECT_UNCONFIRMED";
-/// The backend's unauthenticated health route (retained for legacy control-health tests).
-#[cfg(test)]
-const HEALTH_PATH: &str = "/api/v1/health";
 /// Public connectivity endpoints probed through the TUN forwarding path.
 /// Plain HTTP verifies both TUN capture and node forwarding without TLS
 /// handshake overhead or first-party API coupling.
@@ -131,9 +128,6 @@ const CONNECTIVITY_PROBE_URLS_ENV: &str = "PPVPN_TEST_HEALTH_PROBE_URLS";
 /// response). With two endpoints, worst-case dual-source probing stays bounded
 /// to 10 s.
 const CONNECTIVITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Deadline for the legacy direct health test helper.
-#[cfg(test)]
-const HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// Budget of the pre-connect conflict check (it runs OS commands). It starts
 /// with the attempt, so it overlaps the service check; past it the connect
 /// goes ahead unchecked, as before the check existed.
@@ -212,13 +206,6 @@ pub(crate) enum HealthEndpoint {
 }
 #[cfg(test)]
 type EndpointResult = Result<HealthEndpoint, ClientErrorInfo>;
-
-#[cfg(test)]
-#[derive(Debug)]
-struct DirectHealth {
-    remote: Option<std::net::SocketAddr>,
-    endpoint: HealthEndpoint,
-}
 
 /// The official host's direct and proxied exchanges, scripted (tests).
 #[cfg(test)]
@@ -831,17 +818,11 @@ impl Enhanced {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = detector;
     }
 
-    /// Checks on the system whether the privileged service is installed
-    /// (an admin may have installed it outside the app) and updates the
-    /// snapshot when that changed.
-    pub(crate) async fn refresh_service_installed(&self) -> bool {
-        self.inner.refresh_installed().await
-    }
-
     /// The OS reported a network change (interface, address, default route):
     /// while on, the next health check runs after [`NETWORK_SETTLE`] instead
     /// of at the end of the interval; while reconnecting after a service
     /// failure, the pause ends now. Otherwise nothing (no check is pending).
+    #[cfg(test)]
     pub(crate) fn network_changed(&self) {
         let phase = self.inner.with_data(|data| data.machine.phase);
         if matches!(phase, ConnectionPhase::On | ConnectionPhase::Reconnecting) {
@@ -1212,26 +1193,6 @@ impl Enhanced {
             .map_err(|error| error.into_client_error(ErrorCode::ConnectFailed))
     }
 
-    /// Tells the enhanced-mode core, while it is on, that the system goes to
-    /// sleep (`asleep`) or woke. Best effort and without the operation lock:
-    /// the system does not wait. A service before 0.6.3 does not know it.
-    pub(crate) async fn tell_sleep(&self, asleep: bool) {
-        let machine = self.inner.with_data(|data| data.machine.clone());
-        if machine.phase != ConnectionPhase::On {
-            return;
-        }
-        let Some(session) = machine.session() else {
-            return;
-        };
-        let core = ServiceCoreTransport {
-            service: self.inner.service.clone(),
-            session,
-        };
-        if let Err(error) = core_ipc::tell_sleep(&core, asleep).await {
-            tracing::info!(asleep, "enhanced core: sleep not told ({})", error.detail());
-        }
-    }
-
     /// Pins (or unpins) one node on the enhanced-mode core while it is on.
     pub(crate) async fn pin_ingress_live(&self, node_id: &str, endpoint_key: Option<&str>) {
         let inner = &self.inner;
@@ -1301,6 +1262,7 @@ impl Enhanced {
     /// runs (admin prompt, service stop), enhanced mode is off and
     /// [`Enhanced::disable`] does not wait for it, so switching to
     /// compatible mode and connecting proceed at once.
+    #[cfg(test)]
     pub(crate) async fn uninstall_service(&self) -> Result<(), ClientError> {
         let inner = &self.inner;
         let _operation = inner.operation.lock().await;
@@ -2825,83 +2787,6 @@ async fn run_connectivity_probes(
     Err(last_error.unwrap_or_else(|| service_unreachable("HEALTH_DIRECT_PATH_FAILED")))
 }
 
-/// Legacy DIRECT health helper retained for `control_health` unit tests.
-#[cfg(test)]
-async fn direct_health_request(target: reqwest::Url) -> Result<DirectHealth, ClientErrorInfo> {
-    let client = reqwest::Client::builder()
-        .timeout(HEALTH_REQUEST_TIMEOUT)
-        .connect_timeout(HEALTH_REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
-        .map_err(|_| health_error("HEALTH_DIRECT_CLIENT_FAILED"))?;
-    let response = client
-        .get(target)
-        .header(reqwest::header::CACHE_CONTROL, "no-cache")
-        .header(reqwest::header::PRAGMA, "no-cache")
-        .send()
-        .await
-        .map_err(|_| service_unreachable("HEALTH_DIRECT_PATH_FAILED"))?;
-    let status = response.status();
-    if !status.is_success() && !status.is_server_error() {
-        return Err(service_unreachable(format!(
-            "HEALTH_DIRECT_STATUS_FAILED: {}",
-            status.as_u16()
-        )));
-    }
-    // Where the request went: what to look at when the capture check fails.
-    let remote = response.remote_addr();
-    let _ = response.bytes().await;
-    Ok(DirectHealth {
-        remote,
-        endpoint: if status.is_server_error() {
-            HealthEndpoint::Unavailable(status.as_u16())
-        } else {
-            HealthEndpoint::Healthy
-        },
-    })
-}
-
-#[cfg(test)]
-async fn checked_direct_health(
-    core: &dyn CoreTransport,
-    before: CoreTraffic,
-    target: reqwest::Url,
-    steps: &mut Steps,
-) -> Result<EndpointResult, ClientErrorInfo> {
-    checked_direct_health_with_traffic(core, before, target, steps)
-        .await
-        .map(|(endpoint, _)| endpoint)
-}
-
-#[cfg(test)]
-async fn checked_direct_health_with_traffic(
-    core: &dyn CoreTransport,
-    before: CoreTraffic,
-    target: reqwest::Url,
-    steps: &mut Steps,
-) -> Result<(EndpointResult, Option<u64>), ClientErrorInfo> {
-    let response = direct_health_request(target.clone()).await;
-    let done = SystemTime::now();
-    steps.done("direct request");
-    let response = match response {
-        Ok(response) => response,
-        Err(error) => return Ok((Err(error), None)),
-    };
-    // A 5xx exchanged real traffic and must satisfy the same capture check as
-    // a 2xx. A control-plane outage cannot hide a leak or stale counters.
-    let total = capture_verdict_total(
-        core,
-        before,
-        done,
-        response.remote,
-        target.host_str().unwrap_or(""),
-    )
-    .await?;
-    steps.done("capture check");
-    Ok((Ok(response.endpoint), Some(total)))
-}
-
 /// Detail of the health failure when the TUN core's traffic counters were
 /// not read late enough to judge the capture check. Neither a path failure
 /// nor a leak: the core is not doing its part, as when its traffic call
@@ -3985,34 +3870,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_health_request_is_bare_and_uncached() {
-        let backend = crate::test_backend::Backend::new();
-        let base = crate::test_backend::serve(backend.clone());
-        let target = reqwest::Url::parse(&format!("{base}{HEALTH_PATH}?ppvpn_probe=1")).unwrap();
-        direct_health_request(target).await.unwrap();
-        let heads = backend.health_heads.lock().unwrap().clone();
-        let head = heads.first().expect("health route was requested");
-        assert!(head.starts_with("get /api/v1/health?ppvpn_probe=1 "));
-        assert!(head.contains("cache-control: no-cache"));
-        assert!(!head.contains("cookie:"));
-        assert!(!head.contains("authorization:"));
-    }
-
-    #[tokio::test]
-    async fn direct_health_failures_report_the_service_unreachable() {
-        // A missing route (the old `/health` answered 404).
-        let backend = crate::test_backend::Backend::new();
-        let base = crate::test_backend::serve(backend);
-        let missing = reqwest::Url::parse(&format!("{base}/health")).unwrap();
-        let info = direct_health_request(missing).await.unwrap_err();
-        assert_eq!(
-            (info.code, info.detail.as_str()),
-            (
-                ErrorCode::ConnectHealthCheckFailed,
-                "HEALTH_DIRECT_STATUS_FAILED: 404"
-            )
-        );
-
+    async fn connectivity_probe_transport_failures_report_the_service_unreachable() {
         // Nothing listening (as with DNS or the route taken over).
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -4020,8 +3878,8 @@ mod tests {
             .unwrap()
             .port();
         let refused =
-            reqwest::Url::parse(&format!("http://127.0.0.1:{port}/api/v1/health")).unwrap();
-        let info = direct_health_request(refused).await.unwrap_err();
+            reqwest::Url::parse(&format!("http://127.0.0.1:{port}/generate_204")).unwrap();
+        let info = connectivity_probe_request(refused).await.unwrap_err();
         assert_eq!(
             (info.code, info.detail.as_str()),
             (
@@ -6376,7 +6234,7 @@ mod tests {
         assert_eq!(service_backoff(SERVICE_BACKOFF_ATTEMPTS), None);
         assert!(is_service_down(&ClientErrorInfo::new(
             ErrorCode::ServiceUnavailable,
-            "connect /run/ppvpn/service.sock: Connection refused"
+            "connect /Library/Application Support/PPVPN/run/service.sock: Connection refused"
         )));
         assert!(!is_service_down(&ClientErrorInfo::new(
             ErrorCode::ServiceUnavailable,

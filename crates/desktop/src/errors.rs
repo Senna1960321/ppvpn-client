@@ -7,7 +7,7 @@
 //! `detail` string and is meant for logs and bug reports, not for display.
 
 /// Why an action or a background task failed.
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ErrorCode {
     // --- network & backend ------------------------------------------------
     /// DNS, TCP or TLS failure reaching the backend; check the connection.
@@ -115,7 +115,7 @@ pub enum ErrorCode {
     /// The platform credential store (keychain, keyring) is locked
     /// ([`crate::PlatformError::Locked`]). The saved login is kept and read
     /// again in the background, so the session comes back once the store is
-    /// unlocked; `Client::retry_credential_restore` reads it again now.
+    /// unlocked.
     CredentialStoreLocked,
     /// Compatible mode: this desktop has no system proxy settings the app can
     /// write (Linux without `gsettings` or `kwriteconfig`, detail
@@ -130,7 +130,7 @@ pub enum ErrorCode {
 }
 
 /// A failure the UI shows until the next successful action clears it.
-#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientErrorInfo {
     pub code: ErrorCode,
     /// Upstream reason for logs, e.g. `GET /api/v1/me/proxy-profile -> HTTP 403 403012`
@@ -148,7 +148,7 @@ impl ClientErrorInfo {
 }
 
 /// Error returned by [`crate::Client`] methods.
-#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error("not signed in")]
     NotSignedIn,

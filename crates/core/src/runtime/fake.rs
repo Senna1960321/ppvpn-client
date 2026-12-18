@@ -3,6 +3,8 @@
 //! groups are the config's selectors and fallbacks (selection kept across a
 //! reload for the same tag, as sail does) unless a test sets them.
 
+#![cfg_attr(not(test), allow(dead_code))]
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -311,24 +313,6 @@ impl FakeRuntime {
             to: to.to_owned(),
             reason: reason.to_owned(),
         });
-    }
-
-    /// As if connections through `chain` failed.
-    #[allow(dead_code)] // for the Engine's tests
-    pub(crate) fn dial_failed(&self, failed: DialFailed) {
-        let _ = self.failures_seen.0.try_send(failed);
-    }
-
-    /// As if sail routed a connection.
-    #[allow(dead_code)] // for the Engine's tests once it follows them
-    pub(crate) fn routed(&self, routed: Routed) {
-        let _ = self.routes_seen.0.try_send(routed);
-    }
-
-    /// As if sail's DNS answered or failed a query.
-    #[allow(dead_code)] // for the Engine's tests once it follows them
-    pub(crate) fn dns_exchanged(&self, exchange: DnsExchange) {
-        let _ = self.dns_seen.0.try_send(exchange);
     }
 
     /// As if another program changed what sail set up for the TUN.

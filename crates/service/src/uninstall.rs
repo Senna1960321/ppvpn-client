@@ -1,9 +1,9 @@
 //! uninstall-service binary — removes the ppvpn-service installation.
 //! Must run with admin/root privileges (mirrors install.rs).
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
-    eprintln!("uninstall-service supports only Windows, macOS and Linux");
+    eprintln!("uninstall-service supports only Windows and macOS");
     std::process::exit(2);
 }
 
@@ -106,38 +106,5 @@ fn main() -> Result<(), anyhow::Error> {
     let _ = fs::remove_file("/Library/Logs/ppvpn-service.err.log");
 
     println!("uninstalled {SERVICE_LABEL}");
-    Ok(())
-}
-
-// ───────────────────────────── Linux ─────────────────────────────
-
-#[cfg(target_os = "linux")]
-fn main() -> Result<(), anyhow::Error> {
-    use anyhow::anyhow;
-    use std::fs;
-    use std::process::Command;
-
-    const SERVICE_UNIT: &str = "ppvpn-service.service";
-    const UNIT_PATH: &str = "/etc/systemd/system/ppvpn-service.service";
-    const INSTALL_DIR: &str = "/usr/lib/ppvpn-service";
-
-    if unsafe { libc::geteuid() } != 0 {
-        return Err(anyhow!("must run as root (invoke via `sudo` or `pkexec`)"));
-    }
-
-    // Best-effort: continue even when the unit is already gone.
-    let _ = Command::new("systemctl")
-        .args(["disable", "--now", SERVICE_UNIT])
-        .status();
-    let _ = fs::remove_file(UNIT_PATH);
-    let _ = Command::new("systemctl").arg("daemon-reload").status();
-
-    let _ = fs::remove_dir_all(INSTALL_DIR);
-    let _ = fs::remove_dir_all("/run/ppvpn");
-    let _ = fs::remove_dir_all("/var/lib/ppvpn");
-    // /var/log/ppvpn stays: the service and core logs must survive a
-    // reinstall.
-
-    println!("uninstalled {SERVICE_UNIT}");
     Ok(())
 }

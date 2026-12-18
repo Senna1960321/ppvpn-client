@@ -8,6 +8,7 @@
 //! newest state, and memory stays the same however long it waits. Traffic
 //! comes at most once a second (the client's own rate).
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ppvpn_client::{
@@ -49,6 +50,9 @@ pub(crate) struct Events {
     pub(crate) pending: Mutex<UiEvents>,
     pub(crate) ready: Notify,
     proxies: Mutex<ProxyGeneration>,
+    latest_probe: tokio::sync::watch::Sender<i64>,
+    probe_slot: tokio::sync::Mutex<()>,
+    active_probe: AtomicI64,
 }
 
 #[derive(Default)]
@@ -87,6 +91,38 @@ impl ProxyGeneration {
 }
 
 impl Events {
+    pub(crate) fn begin_probe(&self) -> i64 {
+        let mut batch = 0;
+        self.latest_probe.send_modify(|current| {
+            *current += 1;
+            batch = *current;
+        });
+        batch
+    }
+
+    /// Only one invocation owns the untagged ClientListener callbacks. The
+    /// caller delivers them while polling Client::probe, never from its worker
+    /// tasks. Drop that future (and its JoinSet) before admitting the next one.
+    pub(crate) async fn run_probe(
+        &self,
+        batch: i64,
+        probe: impl std::future::Future<Output = Result<(), ClientError>>,
+    ) -> Result<(), ClientError> {
+        // Calls can reach the runtime in a different order from the taps.
+        let mut latest = self.latest_probe.subscribe();
+        let _slot = self.probe_slot.lock().await;
+        if *latest.borrow_and_update() != batch {
+            return Ok(());
+        }
+        self.active_probe.store(batch, Ordering::Relaxed);
+        self.pending.lock().unwrap().probes.clear();
+        tokio::select! {
+            biased;
+            _ = latest.changed() => Ok(()),
+            result = probe => result,
+        }
+    }
+
     pub(crate) fn initial_snapshot(&self, read: impl FnOnce() -> ClientSnapshot) -> UiSnapshot {
         // Serialize the initial read with the listener. If an update already
         // arrived, use its token instead of rewinding the tracker with an
@@ -101,7 +137,16 @@ impl Events {
     fn snapshot(&self, snapshot: &ClientSnapshot) -> UiSnapshot {
         // Track every transition before pending events are coalesced. A core
         // restart can otherwise look like Ready(R1) -> Ready(R1) to Dart.
-        let generation = self.proxies.lock().unwrap().update(snapshot);
+        let generation = {
+            let mut proxies = self.proxies.lock().unwrap();
+            let before = proxies.current();
+            let current = proxies.update(snapshot);
+            if before.is_some() && current != before {
+                // Cancel work on the previous core, even if no new test starts.
+                self.begin_probe();
+            }
+            current
+        };
         ui_snapshot(snapshot, generation)
     }
 
@@ -119,6 +164,11 @@ struct Listener(Arc<Events>);
 impl ClientListener for Listener {
     fn on_snapshot(&self, snapshot: ClientSnapshot) {
         let mut pending = self.0.pending.lock().unwrap();
+        // Snapshots coalesce, so a quick login can hide the logout from Dart.
+        if !matches!(snapshot.auth, AuthState::SignedIn) {
+            pending.traffic = None;
+            pending.reset_traffic = true;
+        }
         pending.snapshot = Some(self.0.snapshot(&snapshot));
         drop(pending);
         self.0.ready.notify_one();
@@ -126,6 +176,7 @@ impl ClientListener for Listener {
 
     fn on_probe_result(&self, result: ProbeResult) {
         let probe = UiProbe {
+            batch: self.0.active_probe.load(Ordering::Relaxed),
             timed_out: result
                 .error
                 .as_ref()
@@ -225,11 +276,6 @@ pub(crate) fn start() -> Result<&'static Bridge, String> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    if crate::dirs::TEST_ENV_ALLOWED
-        && std::env::var("PPVPN_FLUTTER_SYNTHETIC_TRAFFIC").is_ok_and(|value| value == "1")
-    {
-        runtime.spawn(synthetic_traffic(events.clone()));
-    }
     // Two first calls at once: the loser's client is dropped unused.
     let agent_client = client.clone();
     if BRIDGE
@@ -240,26 +286,9 @@ pub(crate) fn start() -> Result<&'static Bridge, String> {
         })
         .is_ok()
     {
-        crate::push_agent::start(&agent_client, &data_dir);
+        crate::wns::start(&agent_client, &data_dir);
     }
     get()
-}
-
-/// compare.py's memory curve (#387): a traffic sample every second, through
-/// the listener's path, as a signed-in client's would come. Measurement
-/// only; off unless `PPVPN_FLUTTER_SYNTHETIC_TRAFFIC=1`.
-async fn synthetic_traffic(events: Arc<Events>) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-    let mut n: i64 = 0;
-    loop {
-        tick.tick().await;
-        n += 1;
-        events.pending.lock().unwrap().traffic = Some(UiTraffic {
-            up: 200_000 + (n * 7_919) % 1_000_000,
-            down: 2_000_000 + (n * 104_729) % 8_000_000,
-        });
-        events.ready.notify_one();
-    }
 }
 
 impl Bridge {
@@ -419,7 +448,11 @@ fn ui_snapshot(snapshot: &ClientSnapshot, local_proxy_generation: Option<u32>) -
             ProfileStatus::Invalid { previous: true, .. }
         ),
         profile_revision: snapshot.profile.as_ref().map(|p| p.revision.clone()),
-        expires_at: snapshot.profile.as_ref().map(|p| p.expires_at.clone()),
+        expires_at: match &snapshot.profile_status {
+            // An expired subscription clears the active profile.
+            ProfileStatus::SubscriptionExpired { expired_at } => expired_at.clone(),
+            _ => snapshot.profile.as_ref().map(|p| p.expires_at.clone()),
+        },
         phase: match connection.phase {
             ConnectionPhase::Off => UiPhase::Off,
             ConnectionPhase::Preparing => UiPhase::Preparing,
@@ -508,6 +541,161 @@ mod tests {
             },
             ..ClientSnapshot::default()
         }
+    }
+
+    fn latency(node: &str, ms: u32) -> ProbeResult {
+        ProbeResult {
+            node_id: node.into(),
+            method: ProbeMethod::Tcp,
+            success: true,
+            latency_ms: Some(ms),
+            endpoint_key: None,
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn new_probe_retires_old_work_and_only_replaces_pending_probes() {
+        let events = Arc::new(Events::default());
+        let listener = Listener(events.clone());
+        listener.on_snapshot(ready("r1"));
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (guard, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let old = events.run_probe(events.begin_probe(), async {
+            let _guard = guard;
+            listener.on_probe_result(latency("removed", 456));
+            started.send(()).unwrap();
+            std::future::pending().await
+        });
+        let new = async {
+            running.await.unwrap();
+            events
+                .run_probe(events.begin_probe(), async {
+                    // The listener belongs to a single invocation at a time.
+                    assert!(cancelled.await.is_err());
+                    listener.on_probe_result(latency("a", 20));
+                    listener.on_probe_result(latency("b", 42));
+                    listener.on_probe_result(latency("a", 18));
+                    Ok(())
+                })
+                .await
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::try_join!(old, new)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let pending = events.pending.lock().unwrap();
+        assert!(pending.snapshot.is_some());
+        assert_eq!(pending.probes.len(), 2);
+        assert!(pending.probes.iter().all(|p| p.batch == 2));
+        assert_eq!(pending.probes[0].node_id, "b");
+        assert_eq!(pending.probes[1].latency_ms, Some(18));
+    }
+
+    #[tokio::test]
+    async fn an_older_call_reaching_the_runtime_last_never_starts() {
+        let events = Arc::new(Events::default());
+        let listener = Listener(events.clone());
+        let oldest = events.begin_probe();
+        let old = events.begin_probe();
+        let current = events.begin_probe();
+        events
+            .run_probe(current, async {
+                listener.on_probe_result(latency("a", 18));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        events
+            .run_probe(old, async { panic!("stale invocation") })
+            .await
+            .unwrap();
+        let drained = std::mem::take(&mut *events.pending.lock().unwrap());
+        assert_eq!(drained.probes[0].batch, current);
+        assert_eq!(drained.probes[0].latency_ms, Some(18));
+        events
+            .run_probe(oldest, async { panic!("stale after drain") })
+            .await
+            .unwrap();
+        assert!(events.pending.lock().unwrap().probes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn coalesced_core_restart_cancels_the_in_flight_batch() {
+        let events = Arc::new(Events::default());
+        let listener = Listener(events.clone());
+        let mut snapshot = ready("same");
+        listener.on_snapshot(snapshot.clone());
+        let batch = events.begin_probe();
+        let probe = events.run_probe(batch, async {
+            listener.on_snapshot(snapshot.clone());
+            assert_eq!(*events.latest_probe.borrow(), batch);
+            snapshot.standard = StandardState::Stopped;
+            listener.on_snapshot(snapshot);
+            listener.on_snapshot(ready("same"));
+            std::future::pending().await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), probe)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(*events.latest_probe.borrow(), batch);
+    }
+
+    #[test]
+    fn coalesced_logout_discards_pending_traffic() {
+        let events = Arc::new(Events::default());
+        let listener = Listener(events.clone());
+        let mut snapshot = ready("r1");
+        let sample = || TrafficSample {
+            up_bps: 12,
+            down_bps: 76,
+            up_total: 1200,
+            down_total: 7600,
+        };
+        listener.on_snapshot(snapshot.clone());
+        listener.on_traffic(sample());
+        listener.on_snapshot(snapshot.clone());
+        assert!(events.pending.lock().unwrap().traffic.is_some());
+        assert!(!events.pending.lock().unwrap().reset_traffic);
+
+        // Dart only sees the last snapshot of the batch.
+        snapshot.auth = AuthState::SignedOut;
+        listener.on_snapshot(snapshot.clone());
+        snapshot.auth = AuthState::SignedIn;
+        listener.on_snapshot(snapshot);
+        let batch = std::mem::take(&mut *events.pending.lock().unwrap());
+        assert!(batch.traffic.is_none());
+        assert!(batch.reset_traffic);
+        listener.on_traffic(sample());
+        assert!(events.pending.lock().unwrap().traffic.is_some());
+    }
+
+    #[test]
+    fn subscription_expiry_survives_profile_removal() {
+        let mut snapshot = ready("r1");
+        let paid_until = "2026-09-01T00:00:00Z";
+        snapshot.profile_status = ProfileStatus::Ready;
+        snapshot.profile.as_mut().unwrap().expires_at = paid_until.into();
+        assert_eq!(
+            ui_snapshot(&snapshot, None).expires_at.as_deref(),
+            Some(paid_until)
+        );
+
+        // A blocking SUBSCRIPTION_EXPIRED response removes the profile.
+        snapshot.profile = None;
+        snapshot.profile_status = ProfileStatus::SubscriptionExpired {
+            expired_at: Some(paid_until.into()),
+        };
+        let expired = ui_snapshot(&snapshot, None);
+        assert_eq!(expired.profile, UiProfile::SubscriptionExpired);
+        assert_eq!(expired.expires_at.as_deref(), Some(paid_until));
+        assert!(expired.profile_revision.is_none());
+
+        snapshot.profile_status = ProfileStatus::SubscriptionExpired { expired_at: None };
+        assert!(ui_snapshot(&snapshot, None).expires_at.is_none());
     }
 
     #[test]

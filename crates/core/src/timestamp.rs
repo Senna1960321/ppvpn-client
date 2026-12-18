@@ -56,9 +56,10 @@ impl Timestamp {
     }
 
     pub(crate) fn duration_since(self, earlier: Self) -> Option<Duration> {
-        SystemTime::from(self)
-            .duration_since(SystemTime::from(earlier))
-            .ok()
+        // Saturated schedules can exceed the Windows SystemTime range.
+        // Fold leap seconds exactly as the SystemTime conversion does.
+        let leap = i64::from(self.leap) - i64::from(earlier.leap);
+        Duration::try_from((self.value - earlier.value) + time::Duration::seconds(leap)).ok()
     }
 
     fn key(self) -> (i64, bool, u32) {
@@ -439,6 +440,28 @@ mod tests {
             assert_eq!(SystemTime::from(at), system);
             assert_eq!(at.to_string().parse::<Timestamp>().unwrap(), at);
         }
+    }
+
+    #[test]
+    fn schedule_intervals_do_not_require_platform_clock_conversion() {
+        let max = Timestamp::MAX_UTC;
+        let epoch = Timestamp::UNIX_EPOCH;
+        assert_eq!(
+            max.duration_since(epoch),
+            Some(Duration::new(
+                max.value.unix_timestamp() as u64,
+                999_999_999
+            ))
+        );
+        assert_eq!(epoch.duration_since(max), None);
+        assert_eq!(max.duration_since(max), Some(Duration::ZERO));
+
+        let before: Timestamp = "2016-12-31T23:59:59.999999999Z".parse().unwrap();
+        let leap: Timestamp = "2016-12-31T23:59:60Z".parse().unwrap();
+        let after: Timestamp = "2017-01-01T00:00:00Z".parse().unwrap();
+        assert_eq!(leap.duration_since(before), Some(Duration::from_nanos(1)));
+        assert_eq!(before.duration_since(leap), None);
+        assert_eq!(after.duration_since(leap), Some(Duration::ZERO));
     }
 
     #[test]

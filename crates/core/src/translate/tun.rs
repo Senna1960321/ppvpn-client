@@ -69,8 +69,6 @@ pub(crate) const TUN_DNS_ADDRESS: &str = "10.60.159.90";
 pub(crate) const TUN_MTU: u16 = 9000;
 pub(crate) const TUN_INET6_ADDRESS: &str = "fde2:ec40:9312:c7fd::1/126";
 const TUN_PREFIXES: &[&str] = &["10.60.159.88/30", "fde2:ec40:9312:c7fd::/126"];
-/// The tunnel networks before 0.5.7; a host may still list them as DNS.
-const TUN_LEGACY_PREFIXES: &[&str] = &["172.19.0.0/30", "fdfe:dcba:9876::/126"];
 /// Never into the desktop tunnel: multicast, broadcast and link-local
 /// traffic stays on the LAN.
 const TUN_ROUTE_EXCLUDED: &[&str] = &[
@@ -230,10 +228,7 @@ fn local_dns_server(entry: &str) -> Option<Server> {
 }
 
 pub(crate) fn in_tunnel(ip: IpAddr) -> bool {
-    TUN_PREFIXES
-        .iter()
-        .chain(TUN_LEGACY_PREFIXES)
-        .any(|prefix| contains(prefix, ip))
+    TUN_PREFIXES.iter().any(|prefix| contains(prefix, ip))
 }
 
 /// `prefix` less every one of `holes` inside it, as the fewest prefixes:

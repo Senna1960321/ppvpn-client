@@ -4,7 +4,15 @@
 //! net.ipv4.ping_group_range); the IP Helper API (IcmpSendEcho2) on Windows.
 //! When the host refuses, the probe reports ICMP_UNSUPPORTED.
 
+#[cfg(any(
+    test,
+    not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+))]
 use std::net::IpAddr;
+#[cfg(any(
+    test,
+    not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+))]
 use std::time::Duration;
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]

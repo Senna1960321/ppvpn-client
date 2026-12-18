@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # What a pull request or a main push changes: prints `name=true|false` lines
-# for $GITHUB_OUTPUT.
+# for $GITHUB_OUTPUT. The Flutter matrix passes its runner OS as argument 1.
+# The simulator job passes ios to include its XCFramework and header inputs.
 #   code  anything outside docs/ and Markdown. ci.yml's jobs skip their
 #         build and test steps when it is false (the jobs still run and
 #         report, so a docs-only pull request passes quickly).
@@ -10,13 +11,16 @@
 #         (crates/service), what its macOS packaging takes from apps/macos
 #         (the scripts, the push agent and what it builds from, the
 #         LaunchAgent, the .pkg's postinstall), the dependencies or the
-#         workflows. ci.yml's flutter job builds only when it is true.
+#         workflows. For the Windows matrix leg this also includes the
+#         WinSparkle build inputs and window_manager layout hook.
 #         Outside apps/flutter/rust/ it does not set code: a
 #         change to the Flutter app's Dart, scripts or assets runs only the
 #         flutter job (and lint's sensitive check, which always runs). Its
 #         Rust bridge (apps/flutter/rust/) and push agent
 #         (apps/flutter/push-agent/) are workspace members, so they still
-#         set code for the workspace's clippy and tests.
+#         set code for the workspace's clippy and tests. macOS and Windows
+#         also build test/fakenode from test/go.mod for Flutter's end-to-end
+#         checks. Those inputs alone do not affect Android or packaging.
 #   deps  Cargo.toml, Cargo.lock, rust-toolchain.toml, the shared actions or
 #         the two workflows: what the build caches are keyed on or built by.
 #         ci.yml's advisories job fails on an advisory only when it is true.
@@ -56,6 +60,7 @@ set -euo pipefail
 
 all() { printf '%s=true\n' code flutter deps lock macpkg memory tunnel android; exit 0; }
 
+desktop_fixture=false
 case "${GITHUB_EVENT_NAME:-}" in
   pull_request) base=${PR_BASE_SHA:-} ;;
   push) base=${PUSH_BEFORE:-} ;;
@@ -63,17 +68,19 @@ case "${GITHUB_EVENT_NAME:-}" in
 esac
 [[ -n $base && $base != 0000000000000000000000000000000000000000 ]] || all
 
+# A rename removes a build input at the old path as well as adding one at
+# the new path. Check the compare limit before expanding each change to paths.
 files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" \
-          --jq '.files[].filename') || all
-n=$(grep -c . <<<"$files" || true)
-(( n > 0 && n < 300 )) || all
+          --jq '.files | select(length < 300) | .[] | .filename, (.previous_filename // empty)') || all
+[[ -n $files ]] || all
 
-code=false flutter=false deps=false lock=false macpkg=false memory=false tunnel=false android=false
+code=false flutter=false deps=false lock=false macpkg=false memory=false tunnel=false android=false windows_flutter=false
 while IFS= read -r f; do
   case $f in
     *.md) ;;
     Cargo.toml | Cargo.lock | rust-toolchain.toml | .github/actions/* | .github/workflows/ci.yml | \
-    apps/macos/* | apps/flutter/scripts/* | apps/flutter/runner/macos/* | apps/flutter/pubspec.* | \
+    apps/macos/* | apps/flutter/scripts/* | apps/flutter/packaging/macos/* | \
+    apps/flutter/runner/macos/* | apps/flutter/pubspec.* | \
     crates/desktop/* | crates/service/* | tools/desktop/*) macpkg=true ;;
   esac
   case $f in
@@ -87,35 +94,52 @@ while IFS= read -r f; do
     *.md) ;;
     Cargo.toml | Cargo.lock | rust-toolchain.toml | .github/workflows/ci.yml | crates/core/Cargo.toml | \
     crates/core/src/hostipv6/mod.rs | crates/core/src/localdns/source.rs | \
-    crates/engine-host/* | crates/tunnel-host/*) tunnel=true ;;
+    crates/engine-host/* | crates/tunnel-host/* | tools/desktop/cargo-target-dir.sh) tunnel=true ;;
   esac
   case $f in
     docs/* | *.md) ;;
     Cargo.toml | Cargo.lock | rust-toolchain.toml | .github/actions/* | \
     .github/workflows/ci.yml | .github/workflows/release.yml)
       deps=true flutter=true code=true ;;
-    apps/flutter/rust/* | apps/flutter/push-agent/*) flutter=true code=true ;;
+    test/fakenode/*.go | test/go.mod | test/go.sum)
+      code=true
+      case ${RUNNER_OS:-} in
+        macOS | Windows) desktop_fixture=true ;;
+      esac
+      ;;
+    # The device-only job does not link the simulator slice or check
+    # the tunnel header against the extension's exported symbols.
+    crates/tunnel-host/include/ppvpn_tunnel.h | crates/tunnel-host/scripts/build-xcframework.sh)
+      code=true
+      if [[ ${1:-} == ios ]]; then flutter=true; fi
+      ;;
+    apps/flutter/rust/*) flutter=true code=true ;;
     apps/flutter/*) flutter=true ;;
     tools/desktop/ci/android-update-tests/*) android=true code=true ;;
-    crates/desktop/* | crates/engine-host/* | crates/service/*) flutter=true code=true ;;
+    crates/desktop/* | crates/engine-host/* | crates/service/* | tools/desktop/cargo-target-dir.sh) flutter=true code=true ;;
     crates/account/* | crates/core/*) flutter=true code=true ;;
-    apps/macos/scripts/* | apps/macos/PPVPNAgent/* | apps/macos/AppLogic/* | \
-    apps/macos/LaunchAgents/* | apps/macos/packaging/* | apps/macos/project.yml)
+    apps/macos/scripts/* | apps/macos/LaunchAgents/* | apps/macos/packaging/*)
       flutter=true code=true ;;
     tools/desktop/macos/*) flutter=true code=true ;;
+    tools/desktop/windows/build-winsparkle.ps1 | tools/desktop/windows/winsparkle-*.patch | \
+    tools/desktop/windows/update_fullscreen.h | tools/desktop/windows/window-manager-hidden-layout.cmake)
+      windows_flutter=true code=true ;;
     apps/* | tools/desktop/*) code=true ;;
     *) code=true ;;
   esac
 done <<<"$files"
+if [[ $flutter == true || $tunnel == true ]]; then android=true; fi
+if [[ ${1:-} == Windows && $windows_flutter == true ]]; then flutter=true; fi
 echo "code=$code"
-echo "flutter=$flutter"
+# Keep the desktop-only fixture out of the Android decision below.
+if [[ $desktop_fixture == true ]]; then
+  echo "flutter=true"
+else
+  echo "flutter=$flutter"
+fi
 echo "deps=$deps"
 echo "lock=$lock"
 echo "macpkg=$macpkg"
 echo "memory=$memory"
 echo "tunnel=$tunnel"
-if [ "$android" = true ] || [ "$flutter" = true ] || [ "$tunnel" = true ]; then
-  echo "android=true"
-else
-  echo "android=false"
-fi
+echo "android=$android"

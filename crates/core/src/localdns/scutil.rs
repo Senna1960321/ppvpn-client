@@ -3,6 +3,8 @@
 //! SystemConfiguration bindings: scutil prints what SystemConfiguration holds,
 //! manual servers included, which DHCP-only sources miss on static networks.
 
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};

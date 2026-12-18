@@ -28,6 +28,7 @@ import 'theme.dart';
 class Pressable extends StatefulWidget {
   const Pressable({
     super.key,
+    this.gestureKey,
     required this.onPress,
     required this.builder,
     this.label,
@@ -37,6 +38,8 @@ class Pressable extends StatefulWidget {
     this.radius = Tokens.controlRadius,
   });
 
+  /// Replacing the pointer target cancels a press without moving keyboard focus.
+  final Key? gestureKey;
   final VoidCallback? onPress;
   final VoidCallback? onDoublePress;
   final VoidCallback? onLongPress;
@@ -86,6 +89,12 @@ class _PressableState extends State<Pressable> {
   }
 
   @override
+  void didUpdateWidget(Pressable oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.gestureKey != widget.gestureKey) _pressed = false;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final enabled = widget.onPress != null;
     final t = Tokens.of(context);
@@ -108,6 +117,7 @@ class _PressableState extends State<Pressable> {
           ),
         },
         child: GestureDetector(
+          key: widget.gestureKey,
           onTap: enabled ? _activate : null,
           onLongPress: enabled && widget.onLongPress != null
               ? _longPress
@@ -205,6 +215,7 @@ enum ButtonKind {
 class Button extends StatelessWidget {
   const Button({
     super.key,
+    this.gestureKey,
     required this.kind,
     required this.onPress,
     this.label,
@@ -214,6 +225,7 @@ class Button extends StatelessWidget {
     this.fontSize = 13,
   });
 
+  final Key? gestureKey;
   final ButtonKind kind;
   final VoidCallback? onPress;
   final String? label;
@@ -237,6 +249,7 @@ class Button extends StatelessWidget {
       ButtonKind.icon => t.t2,
     };
     return Pressable(
+      gestureKey: gestureKey,
       onPress: onPress,
       label: semanticsLabel ?? label,
       builder: (context, hovered) => AnimatedContainer(
@@ -377,7 +390,7 @@ class Segmented<T> extends StatelessWidget {
   }
 }
 
-/// A 58-high row of a card: the icon tile, title and a one-line
+/// A card row at least 58 high: the icon tile, title and a one-line
 /// description, the control at its end; [divider] draws the hair above.
 class SettingRow extends StatelessWidget {
   const SettingRow({
@@ -399,33 +412,37 @@ class SettingRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
     return Container(
-      height: Tokens.rowHeight,
-      padding: const EdgeInsets.symmetric(horizontal: 20),
+      constraints: const BoxConstraints(minHeight: Tokens.rowHeight),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+      alignment: Alignment.center,
       decoration: BoxDecoration(
         border: divider ? Border(top: BorderSide(color: t.hair)) : null,
       ),
-      child: Row(
+      child: OverflowBar(
+        alignment: MainAxisAlignment.spaceBetween,
+        overflowSpacing: 6,
+        spacing: 8,
         children: [
-          RowIcon(icon: icon),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: t.rowTitle),
-                if (description case final text?)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 1),
-                    child: Text(
-                      text,
-                      style: t.note,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-              ],
-            ),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              RowIcon(icon: icon),
+              const SizedBox(width: 14),
+              Flexible(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: t.rowTitle),
+                    if (description case final text?)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 1),
+                        child: Text(text, style: t.note),
+                      ),
+                  ],
+                ),
+              ),
+            ],
           ),
           trailing,
         ],
@@ -465,6 +482,7 @@ class TextInput extends StatefulWidget {
     required this.label,
     required this.initial,
     required this.onSubmit,
+    this.onChanged,
     this.placeholder,
     this.invalid = false,
   });
@@ -473,6 +491,7 @@ class TextInput extends StatefulWidget {
   final String initial;
   final String? placeholder;
   final ValueChanged<String> onSubmit;
+  final ValueChanged<String>? onChanged;
 
   /// Outlined in the error colour.
   final bool invalid;
@@ -571,7 +590,9 @@ class _TextInputState extends State<TextInput>
                     keyboardType: TextInputType.url,
                     textInputAction: TextInputAction.done,
                     rendererIgnoresPointer: true,
-                    onSubmitted: widget.onSubmit,
+                    onChanged: widget.onChanged,
+                    // Done also releases focus. Commit only in _onFocus.
+                    onSubmitted: (_) => _focus.unfocus(),
                   ),
                 ],
               ),
@@ -789,6 +810,17 @@ class CopyButton extends StatefulWidget {
 
 class _CopyButtonState extends State<CopyButton> {
   Timer? _reset;
+  int _request = 0;
+  bool _failed = false;
+
+  @override
+  void didUpdateWidget(CopyButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) {
+      _request++;
+      _reset?.cancel();
+    }
+  }
 
   @override
   void dispose() {
@@ -796,26 +828,33 @@ class _CopyButtonState extends State<CopyButton> {
     super.dispose();
   }
 
+  Future<void> _copy() async {
+    final request = ++_request;
+    var failed = false;
+    try {
+      await Clipboard.setData(ClipboardData(text: widget.text));
+    } on Exception {
+      failed = true;
+    }
+    if (!mounted || request != _request) return;
+    _reset?.cancel();
+    setState(() {
+      _failed = failed;
+      _reset = Timer(const Duration(milliseconds: 1600), () => setState(() {}));
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
-    final copied = _reset?.isActive ?? false;
+    final feedback = _reset?.isActive ?? false;
     return Button(
       kind: widget.kind,
       height: widget.height,
       fontSize: 12,
-      label: copied
-          ? '✓ ${S.current('copied')}'
+      label: feedback
+          ? (_failed ? S.current('failed') : '✓ ${S.current('copied')}')
           : widget.label ?? S.current('copy'),
-      onPress: () async {
-        await Clipboard.setData(ClipboardData(text: widget.text));
-        _reset?.cancel();
-        setState(
-          () => _reset = Timer(
-            const Duration(milliseconds: 1600),
-            () => setState(() {}),
-          ),
-        );
-      },
+      onPress: _copy,
     );
   }
 }

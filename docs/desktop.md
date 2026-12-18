@@ -22,7 +22,7 @@ service 不另行改写；TUN 内部的 DNS 由 core 负责（见上）。Profil
 `DIRECT`、`REJECT`、selected/fixed-node `PROXY` 语义只由 core 判定。
 
 增强模式（TUN）下 DNS 由 core 接管：TUN 同时持有 IPv4 与 IPv6 地址，IPv6 也进入隧道；TUN 通告的 DNS
-（`10.60.159.90`、`fde2:ec40:9312:c7fd::2`，0.5.7 之前为 `172.19.0.2`、`fdfe:dcba:9876::2`）以及隧道内任何 53 端口查询（不分 IPv4/IPv6）都被
+（`10.60.159.90`、`fde2:ec40:9312:c7fd::2`）以及隧道内任何 53 端口查询（不分 IPv4/IPv6）都被
 劫持到 core，按 Profile 路由分流到系统解析器或经节点的 DoT。service 不要另行改写系统 DNS，也不要
 把 TUN 接口的 DNS 指向其他地址。详见 [安全模型](security.md#增强模式tun的-dns-与防泄漏)。
 
@@ -39,10 +39,10 @@ universal 可执行文件；core 打开 utun 设备作为 TUN。系统 DNS 由 c
 DNS 地址（`State:/Network/Service/<id>/DNS`，supplemental，匹配全部域名），停止时撤掉，进程被强杀时
 由系统删除；隧道内的 DNS 劫持与解析也由 core 负责。service 不写系统 DNS，只在启动和卸载时删除旧版本
 service 用 `scutil` 写下、可能残留的 `State:/Network/Service/com.peakpassvpn.ppvpn.tun/DNS`。
-Desktop 不使用 Network Extension 或 System Extension（没有 Developer ID 与 NE entitlement）。
+Desktop 不使用 Network Extension 或 System Extension，也不需要 NE entitlement。发布应用使用 Developer ID
+签名；APNs 使用自己的 production entitlement 和 provisioning profile，见 [发布配置](release.md#macos-apns-签名与配置)。
 
-Desktop 仓库里的 XCFramework 是 `PPVPNClientFFI`（Desktop 自己 crate 的 UniFFI 绑定），不是
-core 的产物。
+macOS Flutter 应用直接接收 APNs，旧推送代理与 UniFFI 绑定已退役（#940），构建和迁移说明见 [macOS 打包](../apps/flutter/README.md#macos-packaging)。
 
 ### Flow adapter（`PPVPNCore.xcframework`，目前没有宿主使用）
 
