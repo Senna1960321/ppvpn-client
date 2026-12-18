@@ -229,29 +229,36 @@ macos)
 *) fail "unknown os $os" ;;
 esac
 
-# pack <directory under $stage>: dist/cli/<directory>.tar.gz
+# pack <directory under $stage>: prepare and verify its archive in staging.
 pack() {
 	if [ "$os" = linux ]; then
 		# GNU tar: sorted names, no owner, the commit's time.
 		tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
-			-cf - "$1" | gzip -n >"dist/cli/$1.tar.gz"
+			-cf - "$1" | gzip -n >"$stage/$1.tar.gz"
 	else
 		# bsdtar: no AppleDouble (._*) files.
 		COPYFILE_DISABLE=1 tar -C "$stage" --uid 0 --gid 0 --uname root --gname root -cf - "$1" |
-			gzip -n >"dist/cli/$1.tar.gz"
+			gzip -n >"$stage/$1.tar.gz"
 	fi
-	tar -tzvf "dist/cli/$1.tar.gz" | head -20
+	tar -tzvf "$stage/$1.tar.gz" | sed -n '1,20p'
 }
 
 name=ppvpn-cli-$name_version-$platform
-stage=$(mktemp -d)
-mkdir -p dist/cli "$stage/$name" "$stage/$name.symbols"
-cp "$bin" "$stage/$name/ppvpn"
-chmod 755 "$stage/$name/ppvpn"
-cp crates/cli/README.md "$stage/$name/README.md"
-cp LICENSE "$stage/$name/LICENSE"
-cp -R "$symbols" "$stage/$name.symbols/"
-pack "$name"
-pack "$name.symbols"
-rm -rf "$stage" "$work"
+# Stage on the destination filesystem. A failed compression or listing
+# must leave both prior archives alone. Scope the trap to this subshell
+# so the macOS signing cleanup still runs in the parent.
+mkdir -p dist/cli
+(
+	stage=$(mktemp -d dist/cli/.pack.XXXXXXXX)
+	trap 'rm -rf "$stage" "$work"' EXIT
+	mkdir -p "$stage/$name" "$stage/$name.symbols"
+	cp "$bin" "$stage/$name/ppvpn"
+	chmod 755 "$stage/$name/ppvpn"
+	cp crates/cli/README.md "$stage/$name/README.md"
+	cp LICENSE "$stage/$name/LICENSE"
+	cp -R "$symbols" "$stage/$name.symbols/"
+	pack "$name"
+	pack "$name.symbols"
+	mv "$stage/$name.tar.gz" "$stage/$name.symbols.tar.gz" dist/cli/
+)
 ls -l dist/cli
