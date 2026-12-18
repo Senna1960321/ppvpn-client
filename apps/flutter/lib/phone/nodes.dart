@@ -107,6 +107,16 @@ class _PhoneNodesState extends State<PhoneNodes> {
   Widget _body(BuildContext context, rust.UiSnapshot snapshot) {
     final limited = LimitedAccess.of(snapshot);
     if (limited != null) return limited;
+    final session = app.teamSession.value;
+    // A pointer can be released after a refresh but before the next frame.
+    rust.UiNode? currentNode(String id) {
+      if (session != app.teamSession.value ||
+          snapshot.teamId != app.snapshot.value.teamId) {
+        return null;
+      }
+      return app.nodeById(id);
+    }
+
     return ValueListenableBuilder(
       valueListenable: app.nodes,
       builder: (context, nodes, _) {
@@ -203,16 +213,24 @@ class _PhoneNodesState extends State<PhoneNodes> {
                             ),
                           )
                         : ValueListenableBuilder(
+                            key: ValueKey((session, snapshot.teamId)),
                             valueListenable: app.latency,
                             builder: (context, latency, _) {
                               Widget rowOf(rust.UiNode node) => _NodeRow(
                                 node: node,
                                 current: node.id == snapshot.selectedNodeId,
                                 latency: latency[node.id],
-                                onPress: () =>
-                                    unawaited(app.selectNode(node.id)),
-                                onLongPress: () =>
-                                    openNodeLines(context, app, node),
+                                onPress: () {
+                                  if (currentNode(node.id) != null) {
+                                    unawaited(app.selectNode(node.id));
+                                  }
+                                },
+                                onLongPress: () {
+                                  final latest = currentNode(node.id);
+                                  if (latest != null) {
+                                    openNodeLines(context, app, latest);
+                                  }
+                                },
                               );
                               return SliverList.list(
                                 children: [
