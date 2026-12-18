@@ -25,11 +25,14 @@ class FakeApi implements RustLibApi {
   Completer<UiMessagePage>? delayed;
   bool failLoad = false;
   bool refreshed = false;
+  bool openResult = true;
+  void Function()? onOpen;
 
   @override
   bool crateApiOpenUrl({required String url}) {
     links.add(url);
-    return true;
+    onOpen?.call();
+    return openResult;
   }
 
   @override
@@ -275,6 +278,58 @@ void main() {
     },
   );
 
+  for (final throws in [false, true]) {
+    test('failed View Details leaves the unread row intact (throws=$throws)', () async {
+      await messages.reload();
+      api.openResult = false;
+      if (throws) api.onOpen = () => throw StateError('browser unavailable');
+      final original = messages.view.value.items.first;
+      await messages.openLink(original);
+      expect(api.links, [original.deepLink]);
+      expect(api.single, isEmpty);
+      expect(messages.view.value.items.first.read, isFalse);
+    });
+  }
+
+  test('View Details cannot mark an ID reused by another account', () async {
+    await messages.reload();
+    final original = messages.view.value.items.first;
+    api.onOpen = () {
+      messages.reset();
+      messages.view.value = MessagesView(
+        items: [message(original.id, title: 'new account')],
+        loaded: true,
+        total: 1,
+      );
+    };
+    await messages.openLink(original);
+    expect(api.single, isEmpty);
+    expect(messages.view.value.items.single.read, isFalse);
+  });
+
+  test('a later manual unread wins during View Details', () async {
+    final original = message(10, read: true);
+    messages.view.value = MessagesView(items: [original], loaded: true, total: 1);
+    late Future<void> unread;
+    api.onOpen = () => unread = messages.setRead(original, false);
+    await messages.openLink(original);
+    expect(api.single.single.read, isFalse);
+    await succeed(api.single.single.response, unread);
+    expect(messages.view.value.items.single.read, isFalse);
+  });
+
+  test('successful View Details marks the current unread row only once', () async {
+    await messages.reload();
+    final original = messages.view.value.items.first;
+    await messages.openLink(original, readOnly: true);
+    expect(api.single, isEmpty);
+    final action = messages.openLink(original);
+    await Future<void>.delayed(Duration.zero);
+    expect(api.single.single.id, original.id);
+    expect(messages.view.value.items.first.read, isTrue);
+    await succeed(api.single.single.response, action);
+  });
+
   test(
     'opening a link after reading the message sends no duplicate read',
     () async {
@@ -282,7 +337,7 @@ void main() {
       final original = messages.view.value.items.first;
       final reading = messages.setRead(original, true);
       await succeed(api.single.single.response, reading);
-      messages.openLink(original);
+      await messages.openLink(original);
       expect(api.links, [original.deepLink]);
       expect(api.single, hasLength(1));
     },

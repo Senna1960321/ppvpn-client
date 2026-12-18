@@ -299,13 +299,23 @@ class MessagesState {
 
   /// 「查看详情」 opens the displayed link. A pushed detail can outlive the
   /// original message's read state, so mark the current inbox item read.
-  void openLink(rust.UiMessage message, {bool readOnly = false}) {
+  Future<void> openLink(rust.UiMessage message, {bool readOnly = false}) async {
     final link = message.deepLink;
-    if (link == null || !canOpenUrl(link)) return;
-    if (!fixed) unawaited(openUrl(link));
-    if (readOnly) return;
+    if (link == null) return;
+    final account = session.value;
     final current = view.value.items.where((item) => item.id == message.id).firstOrNull;
-    if (current != null) unawaited(setRead(current, true));
+    try {
+      final opened = fixed ? canOpenUrl(link) : await openUrl(link);
+      if (!opened) return;
+    } catch (_) {
+      // A platform launcher may throw instead of declining the request.
+      return;
+    }
+    if (readOnly || account != session.value || current == null) return;
+    // A newer manual unread or a replacement row wins during launch.
+    if (view.value.items.any((item) => identical(item, current))) {
+      await setRead(current, true);
+    }
   }
 
   int _beginRead(bool read, {int? id}) {
