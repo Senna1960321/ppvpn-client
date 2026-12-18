@@ -370,6 +370,8 @@ class _MessageDetailState extends State<_MessageDetail> {
                 const SizedBox(height: 8),
                 if (_present)
                   Button(
+                    // A refresh can reverse the action while a finger is down.
+                    key: ValueKey(message.read),
                     kind: ButtonKind.text,
                     height: Tokens.phoneControl,
                     label: s(message.read ? 'markUnread' : 'markRead'),

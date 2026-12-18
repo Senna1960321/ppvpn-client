@@ -8,18 +8,63 @@ import 'package:ppvpn_flutter/src/rust/api.dart';
 import 'package:ppvpn_flutter/phone/phone.dart';
 import 'package:ppvpn_flutter/strings.dart';
 
-UiMessage _message(String text, {String? link}) => UiMessage(
+UiMessage _message(String text, {String? link, bool read = true}) => UiMessage(
   id: 42,
   title: text,
   content: 'Body $text',
   category: UiMessageCategory.other,
   severity: UiMessageSeverity.normal,
-  read: true,
+  read: read,
   createdAt: '2026-12-10T00:00:00Z',
   deepLink: link,
 );
 
 void main() {
+  for (final read in [true, false]) {
+    testWidgets('a read action cannot reverse during a press (read: $read)', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
+      samplePage = 'settings';
+      addTearDown(() => samplePage = null);
+      final app = sampleState();
+      final view = app.messages.view;
+      view.value = view.value.copyWith(
+        items: [_message('Original')],
+        loaded: true,
+        total: 1,
+      );
+      await tester.pumpWidget(PrototypeApp(app: app));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(PhoneBell));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Original'));
+      await tester.pumpAndSettle();
+      if (!read) {
+        await tester.tap(find.text(S.current('markUnread')));
+        await tester.pumpAndSettle();
+      }
+      expect(view.value.items.single.read, read);
+      String action(bool read) => S.current(read ? 'markUnread' : 'markRead');
+      final tap = await tester.startGesture(
+        tester.getCenter(find.text(action(read))),
+      );
+      await tester.pump(const Duration(milliseconds: 110));
+      view.value = view.value.copyWith(
+        items: [_message('Original', read: !read)],
+      );
+      await tester.pump();
+      await tap.up();
+      await tester.pumpAndSettle();
+      expect(view.value.items.single.read, !read);
+      await tester.tap(find.text(action(!read)));
+      await tester.pumpAndSettle();
+      expect(view.value.items.single.read, read);
+    });
+  }
+
   for (final readOnly in [false, true]) {
     testWidgets(
       'phone details follow inbox content only for inbox messages (push: $readOnly)',
