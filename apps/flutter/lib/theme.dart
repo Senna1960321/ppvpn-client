@@ -459,25 +459,33 @@ class Tokens {
   /// Rates, 22/28 · 600.
   TextStyle get rate => monoText(22, weight: FontWeight.w600, height: 28).copyWith(letterSpacing: -0.44);
 
-  /// forui's neutral theme on our colours.
+  /// forui's neutral theme on our colours, with CJK fallback matching [Tokens].
   FThemeData get forui {
     final base = brightness == Brightness.light ? FColors.neutralLight : FColors.neutralDark;
+    final colors = base.copyWith(
+      primary: accent,
+      primaryForeground: onAccent,
+      background: bg,
+      foreground: t1,
+      border: line,
+      card: card,
+      secondary: accentSoft,
+      secondaryForeground: accent,
+      muted: sunk,
+      mutedForeground: t3,
+      destructive: bad,
+      error: bad,
+    );
+    final typeface = FTypeface.inherit(
+      colors: colors,
+      touch: false,
+      fontFamily: sans,
+      fontFamilyFallback: cjk,
+    );
     return FThemeData(
       touch: false,
-      colors: base.copyWith(
-        primary: accent,
-        primaryForeground: onAccent,
-        background: bg,
-        foreground: t1,
-        border: line,
-        card: card,
-        secondary: accentSoft,
-        secondaryForeground: accent,
-        muted: sunk,
-        mutedForeground: t3,
-        destructive: bad,
-        error: bad,
-      ),
+      colors: colors,
+      typography: FTypography(display: typeface, body: typeface),
     );
   }
 

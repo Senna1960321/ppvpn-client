@@ -11,26 +11,19 @@ pub mod error;
 pub mod event;
 mod fdlimit;
 mod hostipv6;
-// dns-local is wired up by the runtime; until then only its tests use it.
-#[allow(dead_code, unused_imports)]
 pub(crate) mod localdns;
 mod localproxy;
 mod logfmt;
 pub mod mobile;
-#[allow(dead_code, unused_imports)] // until the Engine calls it (engine.rs)
 mod probe;
 pub(crate) mod profile;
 pub mod request;
-// Rule sets are wired up by the engine; until then only their tests use them.
-#[allow(dead_code, unused_imports)]
 mod rulesets;
 mod runtime;
 mod state_dir;
 pub mod status;
 mod tls;
 mod translate;
-// The Engine starts it with the TUN; until then only its tests use it.
-#[allow(dead_code, unused_imports)]
 mod tunrules;
 pub mod types;
 

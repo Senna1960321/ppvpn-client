@@ -18,7 +18,7 @@ ppvpn-desktop = { path = "../../../crates/desktop" }
 flutter_rust_bridge = "=2.13.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing = "0.1"
 
 # The saved sign-in in the app's Keychain (credentials.rs, #473).
@@ -35,10 +35,13 @@ jni.workspace = true
 # `--set-shortcut-aumid` (aumid.rs), as the push agent's WinRT toasts use
 # the same crate.
 windows = { version = "0.61", features = [
+    "Foundation",
+    "Networking_PushNotifications",
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
@@ -55,6 +58,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
@@ -65,11 +69,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# The native app's sign-in in the Secret Service (credentials.rs), on the
-# zbus the CLI and the push agent already lock.
-zbus = { version = "4.4", default-features = false, features = ["tokio"] }
 
 # flutter_rust_bridge's #[frb] expands to code under `cfg(frb_expand)`.
 [lints.rust]

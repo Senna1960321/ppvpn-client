@@ -3,6 +3,8 @@
 //! over the adapter list; reading the list (GetAdaptersAddresses) comes with
 //! the Windows build, once sail and this crate build for x86_64-pc-windows-msvc.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::net::IpAddr;
 
 use super::servers::{Interface, Server};

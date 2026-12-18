@@ -155,6 +155,10 @@ mod tests {
                     r#"{{"anytls": {{"password": {{"{secret}": 1}}}}}}"#
                 )),
             ),
+            (
+                "object for a sail token",
+                ingress(&format!(r#"{{"sail": {{"token": {{"{secret}": 1}}}}}}"#)),
+            ),
             ("broken JSON", format!(r#"{{"nodes": [{{"id": "{secret}" "#)),
             ("bare value", format!(r#"{{"nodes": {secret}}}"#)),
         ];

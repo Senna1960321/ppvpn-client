@@ -19,7 +19,7 @@ shift
 slices=("$@")
 [ ${#slices[@]} -gt 0 ] || slices=(ios simulator)
 cd "$(dirname "$0")/../../.."
-root=$(pwd)
+target_dir=$(tools/desktop/cargo-target-dir.sh)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
@@ -56,7 +56,7 @@ for slice in "${slices[@]}"; do
 	native=$(sed -n 's/.*native-static-libs: //p' "$log" | tail -1)
 	[ -n "$native" ] || { tail -50 "$log" >&2; echo "rustc printed no native-static-libs" >&2; exit 1; }
 	ldflags=$native
-	lib="$root/target/$triple/mobile/libppvpn_tunnel.a"
+	lib="$target_dir/$triple/mobile/libppvpn_tunnel.a"
 	[ -f "$lib" ] || { echo "no $lib" >&2; exit 1; }
 	# Every C function of the header is in the library. nm's list is read
 	# from a file: grep -q ending a pipe early fails the pipe (pipefail).

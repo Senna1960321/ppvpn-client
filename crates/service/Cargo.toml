@@ -35,7 +35,6 @@ parking_lot = "0.12"
 # The TUN instance runs in this process (src/core.rs).
 ppvpn-core = { path = "../core" }
 ppvpn-engine-host = { path = "../engine-host" }
-sysinfo = "0.32"
 uuid = { version = "1", features = ["v4"] }
 # Silent updates (src/update.rs): the update feed's Ed25519 signature, as
 # Sparkle and WinSparkle check it. Both are already in the tree (rustls).

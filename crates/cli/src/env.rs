@@ -2,6 +2,9 @@
 //! values without mutating process-wide state.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+
+use crate::error::{CliError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -22,14 +25,16 @@ impl Os {
 #[derive(Debug, Clone)]
 pub struct Env {
     pub os: Os,
-    vars: HashMap<String, String>,
+    vars: HashMap<OsString, OsString>,
 }
 
 impl Env {
     pub fn from_process() -> Env {
         Env {
             os: Os::current(),
-            vars: std::env::vars().collect(),
+            // Unix permits arbitrary bytes in both names and values. Only
+            // decode the variables a particular command actually uses.
+            vars: std::env::vars_os().collect(),
         }
     }
 
@@ -39,16 +44,35 @@ impl Env {
             os,
             vars: vars
                 .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .map(|&(k, v)| (OsString::from(k), OsString::from(v)))
                 .collect(),
         }
     }
 
-    /// A variable's value, or `None` when it is unset or empty.
+    /// Best-effort text, for optional hints such as the user's locale.
     pub fn var(&self, name: &str) -> Option<&str> {
+        self.var_os(name)?.to_str()
+    }
+
+    pub(crate) fn var_os(&self, name: &str) -> Option<&OsStr> {
         self.vars
-            .get(name)
-            .map(String::as_str)
+            .get(OsStr::new(name))
+            .map(OsString::as_os_str)
             .filter(|v| !v.is_empty())
+    }
+
+    /// A supplied override that cannot be decoded must not silently choose
+    /// a different settings directory, profile or backend.
+    pub(crate) fn checked_var(&self, name: &str) -> Result<Option<&str>> {
+        self.var_os(name)
+            .map(|v| {
+                v.to_str().ok_or_else(|| {
+                    CliError::environment(
+                        "ENVIRONMENT_INVALID",
+                        format!("{name} must be valid UTF-8"),
+                    )
+                })
+            })
+            .transpose()
     }
 }

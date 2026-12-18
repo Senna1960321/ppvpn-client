@@ -8,6 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::runtime::{AsyncReadWrite, Datagram, Runtime, Target};
@@ -54,11 +55,14 @@ impl Dial for RuntimeDial {
     }
 }
 
-/// Unbound sockets.
+/// Unbound sockets (for unit tests).
+#[cfg(test)]
 pub(crate) struct PlainDial;
 
+#[cfg(test)]
 struct Connected(UdpSocket);
 
+#[cfg(test)]
 #[async_trait]
 impl Datagram for Connected {
     async fn send(&self, data: &[u8]) -> io::Result<()> {
@@ -69,6 +73,7 @@ impl Datagram for Connected {
     }
 }
 
+#[cfg(test)]
 #[async_trait]
 impl Dial for PlainDial {
     async fn udp(&self, server: SocketAddr) -> io::Result<Box<dyn Datagram>> {

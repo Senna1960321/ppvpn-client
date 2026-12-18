@@ -10,12 +10,12 @@ and current device-validation scope are described in
 
 - `rust/`: the bridge crate `ppvpn-flutter` (a workspace member). `api.rs` is
   everything Dart can call; `bridge.rs` holds the one `Client`, its listener
-  and the conversions; `hooks.rs` holds the platform hooks; `push_agent.rs`
-  starts the push agent.
-- `push-agent/`: `ppvpn-push-agent` (a workspace member), which shows
-  backend pushes as notifications while the app is closed, on Windows and
-  Linux (macOS keeps the Swift agent). It replaces the .NET agents and
-  reads the app's data directory (`rust/src/dirs.rs`, compiled into both).
+  and the conversions; `hooks.rs` holds the platform hooks; `wns.rs` acquires
+  and refreshes the Windows WNS push channel.
+- `lib/app_state.dart` consumes the bridge's event stream. Each Test All
+  action reserves a batch number in Rust before starting the async work.
+  A new test or a change of the running core cancels the previous batch.
+  The UI checks that number again when applying queued latency results.
 - `lib/theme.dart`: every design token in one place: the unified design
   signed off on #387 (2026-10-20). It covers colours for light and dark,
   shadows, type, sizes and radii, with pixel values from the design sources.
@@ -43,14 +43,16 @@ and current device-validation scope are described in
   instance and exits; the running one shows its window. On Linux the lock
   and socket are `instance.lock` and `instance.sock` in the data
   directory. On Windows it is a named pipe, plus the toast's COM activator
-  (`--toast-activated`, registered by the push agent). On macOS the push
-  agent opens `ppvpn://push/<id>`. A click opens the message's link in the
-  browser, or the message center on that message.
+  (`--toast-activated`, registered by the push agent). macOS retains
+  `ppvpn://push/<id>` for legacy links; new APNs taps go through the push
+  channel and open the current account's message center (see below).
 - `runner/<os>/`: our files over the generated runner (`flutter create`).
-  On macOS that is `MainFlutterWindow.swift`, for the `ppvpn://` links and
-  reopens; `scripts/ci-build.sh` also registers the scheme in its
-  Info.plist. The app icons are the native apps' (`AppIcon.appiconset`
-  from `apps/macos`, `app_icon.ico` from `apps/windows`).
+  On macOS, `MainFlutterWindow.swift` handles `ppvpn://` links and reopens;
+  `Runner/AppDelegate.swift` and `PushInbox.swift` receive APNs callbacks
+  before Dart is ready. `scripts/ci-build.sh` registers the URL scheme and
+  appends the mailbox to the generated AppDelegate source. `runner/macos`
+  carries `AppIcon.appiconset` and `runner/windows` carries
+  `resources/app_icon.ico`.
 - The native apps' identity (#401 step 5), set by `scripts/ci-build.sh` in
   the generated runner:
   - macOS: `PPVPN.app`, bundle id `com.peakpassvpn.ppvpn.desktop`, macOS
@@ -66,10 +68,11 @@ and current device-validation scope are described in
   release.yml gives the installer jobs. macOS's `CFBundleVersion` is
   `<version>.<build>`, as the native app's. The Dart package stays
   `ppvpn_flutter`, and so does the bridge library (`libppvpn_flutter`).
-- `assets/tray/`: the shipped tray icons, copied from the native apps: the
-  macOS template images (`menubar-*`, from `apps/macos` `MenuBar-*`) and
-  the Windows and Linux colour icons (`tray-*`, from `apps/assets/icons`)
-  for not connected, in progress, connected and error.
+  Native desktop builds take the bridge and locally built Windows push agent
+  from Cargo's artifact records, including when `build.target` names the host.
+- `assets/tray/`: the shipped tray icons: the macOS template images
+  (`menubar-*`) and the Windows colour icons (`tray-*`) for not connected,
+  in progress, connected and error.
 
 ## What it does and does not do
 
@@ -158,8 +161,9 @@ repositories are retired, #677), and mobile apps in `android` and `ios`.
 `tools/ci-changes.sh` selects the affected jobs, including the Android job when
 its updater test harness changes. `scripts/ci-build.sh` does the following:
 
-1. for platform builds, generates the platform runner (`flutter create`),
-   copies `runner/<os>/` over it, gives it the native apps' identity (above),
+1. for platform builds, generates a fresh runner template in a temporary
+   directory on each build. It copies the selected platform into the app,
+   overlays `runner/<os>/`, gives it the native apps' identity (above),
    and keeps the window hidden until `main.dart` shows it on Windows;
 2. generates the bridge glue (`flutter_rust_bridge_codegen generate`);
 3. analyses the Dart code and, when `FLUTTER_TARGET=checks`, runs the host
@@ -177,8 +181,10 @@ artifact `flutter-<os>` holds the screenshot. Nothing generated is committed
 
 `e2e/run.sh` runs the signed-in flow end to end on macOS and Windows (#401
 step 1). It covers device sign-in, choosing a node, connecting in standard
-mode, a request through the node, disconnecting and signing out. The
-setup is:
+mode, a request through the node, disconnecting and signing out. Pass the
+release bundle from `scripts/ci-build.sh` as the first argument, or omit it
+to use the standard release bundle for this platform. The test loads the
+bridge packaged with that app. The setup is:
 
 - the real client and core, against `e2e/mock_backend.py` (Python standard
   library, on loopback) and `test/fakenode` as the node;
@@ -247,39 +253,82 @@ distribution explicitly.
 (#401 step 5; #522 removed it), into the same artifacts in `dist/macos`. Into a
 copy of the bundle, at the native app's paths, it puts:
 
-- the Swift push agent (`apps/macos`, target `PPVPNAgent`, built with the
-  app's version) at `Contents/Library/LoginItems/PPVPN Agent.app`;
-- its launchd job at `Contents/Library/LaunchAgents`;
-- the client framework the agent links at `Contents/Frameworks`;
+- the old agent's plist at `Contents/Library/LaunchAgents`, only so
+  `SMAppService` can unregister an existing job; neither `PPVPN Agent.app`
+  nor `PPVPNClientFFI.framework` is bundled;
 - the service helpers in `Contents/MacOS`, where `rust/src/hooks.rs` looks
   for them;
-- Sparkle (resolved by the agent's build, `apps/macos/project.yml`) at
+- Sparkle (resolved independently by `packaging/macos/SparkleArtifacts`,
+  pinned by its `Package.resolved`) at
   `Contents/Frameworks`, and the Info.plist keys the native build set: the appcast (`PPVPN_UPDATE_FEED_URL`,
   else the channel's feed from `PPVPN_UPDATE_SITE` and
   `PPVPN_RELEASE_CHANNEL`) and the EdDSA key (`PPVPN_SPARKLE_PUBLIC_KEY`).
 
 Then `apps/macos/scripts/package-app.sh` does the rest. It thins the bundle
 to the one architecture and signs it inside out with the hardened runtime
-and `packaging/macos/PPVPN.entitlements`. It signs with the fixed certificate the service
-pins when `PPVPN_CODESIGN_IDENTITY` is set, ad-hoc otherwise. It then writes
+and the entitlements prepared from `packaging/macos/PPVPN.entitlements`.
+Developer ID builds set `PPVPN_CODESIGN_IDENTITY` and `PPVPN_CODESIGN_TEAM`
+and must provide `PPVPN_MACOS_APNS_PROFILE` for
+`com.peakpassvpn.ppvpn.desktop`. `scripts/macos-push-profile.py` checks its
+expiry, Developer ID distribution, app ID, team, production APNs entitlement
+and signing certificate, embeds it at `Contents/embedded.provisionprofile`,
+and adds the three required app/team/APNs entitlements before signing.
+Without a team, packaging removes those entitlements and any stale profile,
+sets `PPVPNAPNsEnabled=false`, and signs ad-hoc or with the supplied test
+identity. It then writes
 `PPVPN-<version>-<platform>.dmg` (with the Sparkle signature when
 `SPARKLE_PRIVATE_KEY_FILE` is set), the `.pkg` (id
 `com.peakpassvpn.ppvpn.desktop.pkg`, with the native postinstall, and the
 same signature for the service's silent updates, #548) and
 `release-meta-<platform>.json`.
 
-An installed app keeps the agent registered as the native app does
-(`runner/macos/Runner/MainFlutterWindow.swift`, `PushAgentService`): it
-uses `SMAppService.agent` from `/Applications`, registers again once per
-build, and checks the heartbeat every five minutes, with `launchctl
-kickstart` and a rate-limited re-registration.
+Sparkle resolution uses `swift package --disable-keychain resolve` and a
+scratch directory under `build/macos-package-<arch>/SourcePackages`; it
+does not build the old agent or its generated client. The local package
+directory is named `SparkleArtifacts` to avoid colliding with the remote
+dependency's SwiftPM identity, `sparkle`.
 
-CI (job `flutter`, macOS) packages the arm64 slice ad-hoc with the client
-and the helpers in debug. It checks the bundle, the signatures, the DMG,
-the expanded `.pkg` and release-meta. release.yml's `macos` job builds the
-app universal (`MACOS_ARCHS="arm64 x86_64"`) and packages both
-architectures through `tools/desktop/ci/build-macos-native.sh`
-(`PPVPN_FLUTTER_BUNDLE`), with the release's signing and Sparkle keys.
+CI (job `flutter`, macOS) packages the arm64 slice with a throwaway
+self-signed identity and debug service helpers. It checks the bundle,
+signatures, DMG, expanded `.pkg` and release-meta. release.yml builds and
+packages each requested architecture in its own job chain through
+`tools/desktop/ci/build-macos-native.sh` (`PPVPN_FLUTTER_BUNDLE`), with the
+release's signing and Sparkle keys. The APNs profile secret belongs to the
+protected packaging job; see [release prerequisites](../../docs/release.md#macos-apns-签名与配置).
+
+## macOS push notifications
+
+The macOS runner registers with APNs when packaging enabled it, and asks
+for notification permission after sign-in. Native callbacks retain the
+latest token and a pending tap until Dart starts listening. The shared
+push bridge passes the hex token, desktop bundle ID and signed APNs
+environment (`sandbox` / `production`) to Rust, which binds a private
+32-byte installation proof (`apple-push-installation.json`) through
+`GET /api/v1/devices/apple/config`, `POST /api/v1/devices/apple/installations`,
+`.../bindings` and `.../registrations` (`platform=macos`), instead of the
+legacy `/api/v1/devices` endpoint. The OS token is kept in `push-token.json`
+across sign-outs; token rotation updates the active binding, and sign-out
+calls `DELETE .../bindings/{binding_id}` while preserving the installation
+proof. All five 409 conflict codes follow the `#539` contract (in particular,
+`DEVICE_TOKEN_OWNERSHIP_CONFLICT` logs and defers without retrying or
+prompting the user to sign in again).
+
+A tap exchanges `delivery_id` (`push:<id>`) for the signed-in account's
+authorized inbox message via `GET /api/v1/messages/deliveries/{delivery_id}`.
+Payload account IDs, text and URLs are never used as trusted identity or
+message content, and a 404 never falls back to payload `message_id`; an
+unavailable message leaves the inbox list open. Repeated taps and cold-launch
+taps received before session restoration are handled. Unread polling pauses
+with Flutter's background lifecycle state and refreshes on return.
+
+At launch, `AppDelegate.swift` unregisters the legacy `SMAppService` job,
+and the Rust client removes local legacy agent files (`push-agent.json`,
+cursor and shown cache) while preserving the user's sign-in and installation
+identity. Same-account registrations from the legacy push-agent era are taken
+over directly on the backend, so no authenticated delete of the old backend
+device is needed first. Real signed delivery and an upgrade from an installed
+agent still require the
+[manual macOS checks](../../docs/desktop/qa-checklist.md#macos).
 
 ## Windows installer
 
@@ -298,7 +347,11 @@ it installs, so an upgrade from the native app removes the native app's
 files, and the next upgrade this app's. Authenticode signing and the
 update feed's EdDSA signature take the native build's environment
 (`WINDOWS_SIGN_COMMAND`, `PPVPN_WINDOWS_PUBLISHER_EKU`, `SPARKLE_PRIVATE_KEY`);
-the version is `PPVPN_VERSION` and `PPVPN_BUILD_NUMBER`, as for
+when signing is enabled, `scripts/sign-staged-pe.ps1` signs our own binaries and
+every unsigned staged `.exe`/`.dll` (while preserving valid third-party
+signatures such as `wintun.dll` and the Visual C++ runtime) and verifies that
+every staged PE file has a valid Authenticode signature before building the
+installer. The version is `PPVPN_VERSION` and `PPVPN_BUILD_NUMBER`, as for
 `ci-build.sh`, and the bundle's `ppvpn.exe` must carry it.
 
 What the installer expects of the app, as of the native one:
@@ -324,10 +377,10 @@ reopening the app in its original user's session. The request and result
 contract is in [host integration, section 16](../../docs/host-integration.md#16-桌面特权服务静默更新548).
 
 In CI (`ci.yml`, job `flutter` on Windows) the installer is built
-unsigned, then `scripts/smoke-installer.ps1` installs it over the native
-app of the latest release, checks the installation, sets the quit event,
-and uninstalls with `/PURGE`. The artifact `flutter-installer-windows`
-holds the installer.
+unsigned, then `scripts/smoke-installer.ps1` installs it, checks the
+installation and held-file handling, sets the quit event, and uninstalls
+with `/PURGE`. The artifact `flutter-installer-windows` holds the
+installer.
 
 ## Updates
 
@@ -335,7 +388,7 @@ From the native apps' feeds, as they update (`lib/updates.dart`):
 
 - macOS: Sparkle, which the runner loads from `Contents/Frameworks` when
   `scripts/package-macos.sh` bundled it (`MainFlutterWindow.swift`,
-  `Updater`). It unregisters the push agent before it replaces the app.
+  `Updater`). The retired macOS push agent is no longer part of updates.
 - Windows: WinSparkle (`rust/src/update.rs`) with the feed and key baked
   into the bridge when it is built (`PPVPN_UPDATE_FEED_URL`, else
   `PPVPN_UPDATE_SITE` and `PPVPN_RELEASE_CHANNEL`; `PPVPN_SPARKLE_PUBLIC_KEY`),
@@ -345,7 +398,9 @@ From the native apps' feeds, as they update (`lib/updates.dart`):
   quits on its own after 30 s.
 - Website Android APK: initialized before the phone UI starts, including
   while signed out. It checks after 15 seconds and every 24 hours, or from
-  Check for Updates. Download and Install opens Android's install permission
+  Check for Updates. A new check clears the previous update offer and
+  installation prompts. If the check fails, retry Check for Updates.
+  Download and Install opens Android's install permission
   settings when needed; return and tap again after granting permission.
   The native plugin checks the HTTPS origin, bytes, package/version and
   installed signer before sharing a private-cache file with Android's
@@ -356,9 +411,9 @@ Builds without a feed have updates off and no
 
 ## Linux platform status (#677)
 
-Linux desktop GUI `.deb`/`.rpm` packages, APT/DNF repositories and Linux GUI
-release builds are retired; Linux distribution is converged onto the static
-`ppvpn-cli` (`ppvpn`) command-line archives built by
-`tools/cli/build-release.sh`. Privileged Linux TUN/routing integration coverage
-remains in `crates/desktop/src/e2e_linux.rs` and `make test-system` (`ci.yml`
-job `linux`).
+Linux desktop GUI `.deb`/`.rpm` packages, APT/DNF repositories, Linux GUI
+release builds and the Linux desktop privileged service (`ppvpn-service`) are
+retired; Linux distribution is converged onto the static `ppvpn-cli` (`ppvpn`)
+command-line archives built by `tools/cli/build-release.sh`. Linux engine TUN
+and routing integration coverage runs in `make test-system` (`ci.yml` job
+`linux`).

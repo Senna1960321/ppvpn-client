@@ -327,14 +327,6 @@ impl StandardCore {
             .await
             .map_err(|error| error.into_client_error(ErrorCode::StandardCoreFailed))
     }
-
-    /// The routed local-proxy user (Profile rules, then the selected node).
-    pub(crate) async fn routed_local_proxy(&self) -> Result<Option<LocalProxy>, ClientError> {
-        let transport = self.transport()?;
-        core_ipc::routed_local_proxy(transport.as_ref())
-            .await
-            .map_err(|error| error.into_client_error(ErrorCode::StandardCoreFailed))
-    }
 }
 
 impl Inner {
@@ -661,33 +653,6 @@ mod tests {
                 })
             })
         }
-    }
-
-    #[tokio::test]
-    async fn the_routed_proxy_comes_from_the_ready_core() {
-        let core = crate::core_ipc::tests::FakeCore::new(|path, _| {
-            let value = match path {
-                "/v1/get-local-proxy-credential" => serde_json::json!({
-                    "kind": "routed", "node_id": "", "listen": "127.0.0.1", "port": 7890,
-                    "username": "abc", "password": "secret"
-                }),
-                _ => serde_json::json!({"applied": true}),
-            };
-            (Duration::ZERO, Ok(value))
-        });
-        let standard =
-            StandardCore::with_launcher(CrashyLauncher::new(core.clone()), Arc::new(|_| {}));
-        assert!(matches!(
-            standard.routed_local_proxy().await,
-            Err(ClientError::StandardNotReady)
-        ));
-        standard
-            .apply_profile(br#"{"revision":"r1"}"#, "r1")
-            .await
-            .unwrap();
-        let routed = standard.routed_local_proxy().await.unwrap().unwrap();
-        assert_eq!((routed.username.as_str(), routed.port), ("abc", 7890));
-        standard.stop().await;
     }
 
     #[tokio::test]

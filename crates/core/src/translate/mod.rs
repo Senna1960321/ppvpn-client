@@ -17,8 +17,6 @@
 //! rejected. What a rule cannot know (the selected node, an ingress of a
 //! failover group) is the Engine's.
 
-#![allow(dead_code)] // the Engine is wired to it with the runtime
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::IpAddr;
@@ -33,7 +31,6 @@ use crate::profile::{
 use crate::request::RoutingMode;
 
 mod tun;
-#[allow(unused_imports)] // the Engine's, once it is wired to the runtime
 pub(crate) use tun::{
     in_tunnel, interface_name, local_dns_servers, LocalDns, Tun, DNS_LOCAL_TAG,
     IPROUTE2_DNS_TABLE_INDEX, IPROUTE2_RULE_INDEX, IPROUTE2_TABLE_INDEX, TUN_DNS_ADDRESS,
@@ -878,6 +875,11 @@ fn outbound(ingress: &Ingress, tag: &str) -> Result<Value, String> {
             out["type"] = "anytls".into();
             out["password"] = anytls.password.clone().into();
         }
+        "sail" => {
+            let sail = c.sail.as_ref().ok_or("missing sail credentials")?;
+            out["type"] = "sail".into();
+            out["token"] = sail.token.clone().into();
+        }
         other => return Err(format!("unsupported protocol {other:?}")),
     }
     if let Some(t) = &ingress.tls {
@@ -911,13 +913,36 @@ fn tls(t: &Tls) -> Value {
     if !t.alpn.is_empty() {
         out["alpn"] = json!(t.alpn);
     }
+    if t.record_fragment {
+        out["record_fragment"] = true.into();
+    }
+    if !t.certificate_public_key_sha256.is_empty() {
+        out["certificate_public_key_sha256"] = json!(t.certificate_public_key_sha256);
+    }
+    if !t.certificate_sha256.is_empty() {
+        out["certificate_sha256"] = json!(t.certificate_sha256);
+    }
+    if let Some(utls) = &t.utls {
+        if utls.enabled {
+            let fp = if utls.fingerprint.is_empty() {
+                "chrome"
+            } else {
+                utls.fingerprint.as_str()
+            };
+            out["utls"] = json!({ "enabled": true, "fingerprint": fp });
+        } else {
+            out["utls"] = json!({ "enabled": false });
+        }
+    }
     if let Some(reality) = &t.reality {
         out["reality"] = json!({
             "enabled": true,
             "public_key": reality.public_key,
             "short_id": reality.short_id,
         });
-        out["utls"] = json!({ "enabled": true, "fingerprint": "chrome" });
+        if t.utls.is_none() {
+            out["utls"] = json!({ "enabled": true, "fingerprint": "chrome" });
+        }
     }
     out
 }

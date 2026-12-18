@@ -20,10 +20,6 @@
 pub const DNS_KEY: &str = "State:/Network/Service/com.peakpassvpn.ppvpn.tun/DNS";
 /// The TUN resolver those entries pointed at.
 const TUN_DNS_V4: &str = "10.60.159.90";
-/// The TUN resolver before ppvpn-core 0.5.7 (172.19.0.2, the sing-box
-/// default other tunnels use too): an override an older service left behind
-/// is still recognised as ours and removed.
-const OLD_TUN_DNS_V4: &str = "172.19.0.2";
 
 /// Runs a system command, feeding `stdin`; `Some(stdout)` when it exited
 /// successfully.
@@ -74,7 +70,7 @@ fn show_script() -> String {
 fn present(runner: &dyn Runner) -> bool {
     runner
         .run("scutil", &[], Some(&show_script()))
-        .is_some_and(|shown| shown.contains(TUN_DNS_V4) || shown.contains(OLD_TUN_DNS_V4))
+        .is_some_and(|shown| shown.contains(TUN_DNS_V4))
 }
 
 /// Removes a leftover override, then flushes the resolver caches; true when
@@ -181,15 +177,6 @@ mod tests {
         let system = FakeSystem::default();
         assert!(!remove_leftover_with(&system, "test"));
         assert_eq!(system.calls().len(), 1, "only the lookup");
-    }
-
-    #[test]
-    fn an_override_from_before_the_new_tun_addresses_is_still_ours() {
-        let system = FakeSystem::holding(
-            "<dictionary> {\n  ServerAddresses : <array> {\n    0 : 172.19.0.2\n  }\n}\n",
-        );
-        assert!(remove_leftover_with(&system, "test"));
-        assert!(!system.holds_an_entry(), "removed");
     }
 
     #[test]

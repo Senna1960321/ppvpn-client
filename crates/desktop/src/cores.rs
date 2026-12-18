@@ -206,15 +206,10 @@ impl Client {
         });
     }
 
-    /// A new standard core rebuilt the local proxy credentials: shown
-    /// until dismissed, whatever later cores report.
+    /// A new standard core rebuilt the local proxy credentials.
     fn on_local_proxy_credentials_reset(&self) {
         tracing::info!("local proxy credentials reset: telling the user");
         self.update(|snapshot| snapshot.local_proxy_credentials_reset = true);
-    }
-
-    pub(crate) fn clear_local_proxy_credentials_reset(&self) {
-        self.update(|snapshot| snapshot.local_proxy_credentials_reset = false);
     }
 
     /// A failure of background work: shown until the next success.
@@ -437,21 +432,6 @@ impl Client {
         if let Err(error) = crate::core_ipc::select_node(transport.as_ref(), node_id).await {
             tracing::info!("standard core: select node failed ({})", error.detail());
         }
-    }
-
-    /// Tells both cores that the system goes to sleep (`asleep`) or woke,
-    /// best effort: the standard core when it runs, the enhanced-mode core
-    /// while it is on.
-    pub(crate) async fn tell_cores_sleep(&self, asleep: bool) {
-        let standard = async {
-            let Ok(transport) = self.standard.transport() else {
-                return;
-            };
-            if let Err(error) = crate::core_ipc::tell_sleep(transport.as_ref(), asleep).await {
-                tracing::info!(asleep, "standard core: sleep not told ({})", error.detail());
-            }
-        };
-        tokio::join!(standard, self.enhanced.tell_sleep(asleep));
     }
 
     /// Synchronous app-exit stop: releases the enhanced session and stops the
@@ -788,7 +768,7 @@ pub(crate) mod test_support {
 
     fn unavailable<T>() -> Result<T, ServiceError> {
         Err(ServiceError::Unavailable(
-            "connect /run/ppvpn/service.sock: not installed".into(),
+            "connect /Library/Application Support/PPVPN/run/service.sock: not installed".into(),
         ))
     }
 
@@ -1032,7 +1012,6 @@ mod tests {
         assert!(snapshot.last_error.is_none(), "{:?}", snapshot.last_error);
         assert!(matches!(snapshot.standard, StandardState::Stopped));
         assert_eq!(*launcher.launches.lock().unwrap(), 0);
-        assert!(client.purchase_url().ends_with("/dashboard/products"));
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -1402,6 +1381,83 @@ mod tests {
     }
 
     #[test]
+    fn refresh_can_recover_the_core_while_a_mode_switch_waits_for_it() {
+        use crate::ConnectionMode;
+
+        let launcher = FakeLauncher::new();
+        launcher.fail_apply.store(true, Ordering::SeqCst);
+        let (client, _, launcher, data_dir) =
+            signed_in_client_with(vec![("200 OK", FIXTURE.to_string())], launcher);
+        wait_for(&client, |s| {
+            matches!(s.standard, StandardState::Failed { .. })
+        });
+        // With no enhanced service the next mode change will reconnect.
+        assert!(block_on(client.connect()).is_err());
+        assert_ne!(client.snapshot().connection.phase, ConnectionPhase::Off);
+
+        std::thread::scope(|scope| {
+            let switch =
+                scope.spawn(|| block_on(client.set_connection_mode(ConnectionMode::Compatible)));
+            wait_for(&client, |s| {
+                s.connection_mode == ConnectionMode::Compatible
+                    && s.connection.phase == ConnectionPhase::Connecting
+            });
+            // Only the refresh can retry the failed standard core.
+            launcher.fail_apply.store(false, Ordering::SeqCst);
+            block_on(client.refresh_profile()).unwrap();
+            switch.join().unwrap().unwrap();
+        });
+        assert_eq!(client.snapshot().connection.phase, ConnectionPhase::On);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn simultaneous_line_choices_and_mode_survive_together() {
+        use crate::ConnectionMode;
+
+        let (client, _, launcher, dir) = signed_in_client();
+        wait_for(&client, |s| {
+            matches!(s.standard, StandardState::Ready { .. })
+        });
+        let first = "7d7c34e4-7f38-4c0c-9a53-1f0c0c9e2b11-101";
+        let second = "7d7c34e4-7f38-4c0c-9a53-1f0c0c9e2b11-102";
+
+        // Exercise both creation and replacement of the settings file.
+        for (a, b, mode) in [
+            ("12", "22", ConnectionMode::Compatible),
+            ("11", "21", ConnectionMode::Enhanced),
+        ] {
+            let ready = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| {
+                for (node, key) in [(first, a), (second, b)] {
+                    let (ready, client) = (&ready, &client);
+                    scope.spawn(move || {
+                        ready.wait();
+                        block_on(client.pin_ingress(node.into(), Some(key.into()))).unwrap();
+                    });
+                }
+                ready.wait();
+                block_on(client.set_connection_mode(mode)).unwrap();
+            });
+            let pins = crate::ingress::Pins::from([
+                (first.to_owned(), a.to_owned()),
+                (second.to_owned(), b.to_owned()),
+            ]);
+            assert_eq!(crate::ingress::load(&dir), pins);
+            assert_eq!(crate::connection::load_mode(&dir), mode);
+            assert_eq!(
+                client.snapshot().ingress_pins,
+                crate::ingress::records(&pins)
+            );
+            assert_eq!(client.snapshot().connection_mode, mode);
+            assert_eq!(*launcher.pins.lock().unwrap(), pins);
+        }
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_ingress_pin_reaches_the_core_persists_and_is_restored() {
         let node = "7d7c34e4-7f38-4c0c-9a53-1f0c0c9e2b11-101".to_string();
         // The next profile no longer has ingress 12.
@@ -1504,15 +1560,13 @@ mod tests {
             live_pins,
             "no pin-ingress after an apply"
         );
-        client.dismiss_cleared_ingress_pins();
-        assert!(client.snapshot().cleared_ingress_pins.is_empty());
 
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]
-    fn rebuilt_local_proxy_credentials_show_until_dismissed() {
+    fn rebuilt_local_proxy_credentials_are_reported_in_snapshot() {
         let launcher = FakeLauncher::new();
         launcher.credentials_reset.store(true, Ordering::SeqCst);
         let (client, _, _launcher, data_dir) =
@@ -1522,9 +1576,6 @@ mod tests {
             s.local_proxy_credentials_reset && matches!(s.standard, StandardState::Ready { .. })
         });
         assert!(snapshot.local_proxy_credentials_reset);
-
-        client.dismiss_local_proxy_credentials_reset();
-        assert!(!client.snapshot().local_proxy_credentials_reset);
 
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
@@ -1718,43 +1769,6 @@ mod tests {
             .calls()
             .iter()
             .any(|call| call.starts_with("restore")));
-        client.shutdown();
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn compatible_mode_does_not_wait_for_a_service_uninstall() {
-        let platform = MemoryPlatform::with_blob(r#"{"version":1,"active_refresh":"jyr_old"}"#);
-        // The admin prompt and the service's stop take a while.
-        *platform.uninstall_delay.lock().unwrap() = Some(Duration::from_secs(3));
-        let (client, _, _launcher, data_dir) = signed_in_client_on(
-            vec![("200 OK", r#"{"revoked":true}"#.into())],
-            FakeLauncher::new(),
-            platform,
-        );
-        wait_for(&client, |s| {
-            matches!(s.standard, StandardState::Ready { .. })
-        });
-        let uninstalling = {
-            let client = client.clone();
-            std::thread::spawn(move || block_on(client.service_uninstall()))
-        };
-        std::thread::sleep(Duration::from_millis(300));
-
-        let started = Instant::now();
-        block_on(client.set_connection_mode(crate::ConnectionMode::Compatible)).unwrap();
-        block_on(client.connect()).unwrap();
-        let took = started.elapsed();
-        // Well under the uninstall's 3 s, with room for a slow runner.
-        assert!(took < Duration::from_secs(2), "waited {took:?}");
-        assert_eq!(client.snapshot().connection.phase, ConnectionPhase::On);
-        assert!(
-            !uninstalling.is_finished(),
-            "the uninstall is still running"
-        );
-
-        uninstalling.join().unwrap().unwrap();
-        block_on(client.disconnect()).unwrap();
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -2141,370 +2155,5 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(*launcher.launches.lock().unwrap(), 1);
         let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    /// The real Linux writer against gsettings (dconf) and, when installed,
-    /// kwriteconfig6/5. Off unless `PPVPN_SYSPROXY_IT=1`: the tests rewrite the
-    /// desktop's proxy settings, so run them only in a throwaway session, e.g.
-    ///
-    /// ```sh
-    /// HOME=$(mktemp -d) PPVPN_SYSPROXY_IT=1 dbus-run-session -- \
-    ///     cargo test --lib linux_os_proxy -- --test-threads=1
-    /// ```
-    ///
-    /// Needs gsettings with a dconf backend (dconf-gsettings-backend and
-    /// dconf-service) and the org.gnome.system.proxy schemas.
-    #[cfg(target_os = "linux")]
-    mod linux_os_proxy {
-        use super::*;
-        use std::process::Command;
-
-        const G: &[(&str, &str)] = &[
-            ("org.gnome.system.proxy", "mode"),
-            ("org.gnome.system.proxy", "ignore-hosts"),
-            ("org.gnome.system.proxy.http", "host"),
-            ("org.gnome.system.proxy.http", "port"),
-            ("org.gnome.system.proxy.https", "host"),
-            ("org.gnome.system.proxy.https", "port"),
-            ("org.gnome.system.proxy.socks", "host"),
-            ("org.gnome.system.proxy.socks", "port"),
-        ];
-        const K: &[&str] = &[
-            "ProxyType",
-            "httpProxy",
-            "httpsProxy",
-            "socksProxy",
-            "NoProxyFor",
-        ];
-        /// A non-default user value that has to survive the round trip verbatim.
-        const WEIRD: &str = r#"['weird host', "it's", 'a,b', '*.corp.example', '10.1.0.0/16', 'ü.example', 'back\\slash', 'semi;colon']"#;
-        const CHILD_DIR: &str = "PPVPN_SYSPROXY_IT_CHILD_DIR";
-
-        /// They share the desktop settings: one at a time.
-        static SERIAL: Mutex<()> = Mutex::new(());
-
-        fn enabled() -> bool {
-            std::env::var("PPVPN_SYSPROXY_IT").as_deref() == Ok("1")
-        }
-
-        fn out(program: &str, args: &[&str]) -> String {
-            let output = Command::new(program).args(args).output().unwrap();
-            assert!(
-                output.status.success(),
-                "{program} {args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        }
-
-        /// kreadconfig/kwriteconfig as the writer picks them (6 before 5).
-        fn kde() -> Option<(&'static str, &'static str)> {
-            [
-                ("kreadconfig6", "kwriteconfig6"),
-                ("kreadconfig5", "kwriteconfig5"),
-            ]
-            .into_iter()
-            .find(|(_, write)| Command::new(write).arg("--help").output().is_ok())
-        }
-
-        fn kde_args(key: &str) -> Vec<&str> {
-            vec![
-                "--file",
-                "kioslaverc",
-                "--group",
-                "Proxy Settings",
-                "--key",
-                key,
-            ]
-        }
-
-        fn state() -> Vec<(String, String)> {
-            let mut all: Vec<(String, String)> = G
-                .iter()
-                .map(|(schema, key)| {
-                    (
-                        format!("{schema} {key}"),
-                        out("gsettings", &["get", schema, key]),
-                    )
-                })
-                .collect();
-            if let Some((read, _)) = kde() {
-                all.extend(
-                    K.iter()
-                        .map(|key| (format!("kde {key}"), out(read, &kde_args(key)))),
-                );
-            }
-            all
-        }
-
-        fn get(state: &[(String, String)], key: &str) -> String {
-            state
-                .iter()
-                .find(|(name, _)| name == key)
-                .unwrap()
-                .1
-                .clone()
-        }
-
-        fn print(label: &str, state: &[(String, String)]) {
-            eprintln!("--- {label}");
-            for (key, value) in state {
-                eprintln!("  {key} = {value}");
-            }
-        }
-
-        /// Non-default values (and some left at their defaults / unset).
-        fn preset() -> Vec<(String, String)> {
-            let gset = |schema: &str, key: &str, value: &str| {
-                out("gsettings", &["set", schema, key, value]);
-            };
-            gset("org.gnome.system.proxy", "mode", "'auto'");
-            gset("org.gnome.system.proxy", "ignore-hosts", WEIRD);
-            gset("org.gnome.system.proxy.http", "host", "'orig.example'");
-            gset("org.gnome.system.proxy.http", "port", "3128");
-            gset("org.gnome.system.proxy.socks", "host", "'socks.orig'");
-            gset("org.gnome.system.proxy.socks", "port", "1080");
-            // https: host unset, port a user value equal to the default.
-            out(
-                "gsettings",
-                &["reset", "org.gnome.system.proxy.https", "host"],
-            );
-            gset("org.gnome.system.proxy.https", "port", "0");
-            if let Some((_, write)) = kde() {
-                for (key, value) in [
-                    ("ProxyType", "2"),
-                    ("httpProxy", "http://orig.example 3128"),
-                    ("NoProxyFor", "weird host,it's"),
-                ] {
-                    let mut args = kde_args(key);
-                    args.push(value);
-                    out(write, &args);
-                }
-            }
-            let before = state();
-            print("before", &before);
-            before
-        }
-
-        fn assert_applied(state: &[(String, String)]) {
-            assert_eq!(get(state, "org.gnome.system.proxy mode"), "'manual'");
-            // Both desktops bypass the same hosts and private ranges.
-            let hosts: Vec<&str> = crate::sysproxy::BYPASS
-                .iter()
-                .chain(crate::sysproxy::PRIVATE_RANGES)
-                .copied()
-                .collect();
-            let quoted: Vec<String> = hosts.iter().map(|host| format!("'{host}'")).collect();
-            assert_eq!(
-                get(state, "org.gnome.system.proxy ignore-hosts"),
-                format!("[{}]", quoted.join(", "))
-            );
-            for scheme in ["http", "https", "socks"] {
-                assert_eq!(
-                    get(state, &format!("org.gnome.system.proxy.{scheme} host")),
-                    "'127.0.0.1'"
-                );
-                assert_eq!(
-                    get(state, &format!("org.gnome.system.proxy.{scheme} port")),
-                    "7891"
-                );
-            }
-            if kde().is_some() {
-                assert_eq!(get(state, "kde ProxyType"), "1");
-                assert_eq!(get(state, "kde httpProxy"), "http://127.0.0.1 7891");
-                assert_eq!(get(state, "kde httpsProxy"), "http://127.0.0.1 7891");
-                assert_eq!(get(state, "kde socksProxy"), "socks://127.0.0.1 7891");
-                assert_eq!(get(state, "kde NoProxyFor"), hosts.join(","));
-            }
-        }
-
-        /// After a restore the https keys (default in `preset`) are back
-        /// to the schema default, not user values equal to it. Needs the
-        /// `dconf` CLI (dconf-cli); skipped without it.
-        fn assert_defaults_not_written() {
-            if Command::new("dconf").arg("help").output().is_err() {
-                eprintln!("dconf not installed: user-value check skipped");
-                return;
-            }
-            for path in ["/system/proxy/https/host", "/system/proxy/https/port"] {
-                assert_eq!(out("dconf", &["read", path]), "", "{path} left in dconf");
-            }
-        }
-
-        fn has_backup(data_dir: &str) -> bool {
-            std::path::Path::new(data_dir)
-                .join("system-proxy-backup.json")
-                .is_file()
-        }
-
-        fn new_dir() -> String {
-            let dir =
-                std::env::temp_dir().join(format!("ppvpn-sysproxy-it-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            dir.to_string_lossy().into_owned()
-        }
-
-        fn config(api_base: String, data_dir: &str) -> ClientConfig {
-            ClientConfig {
-                api_base,
-                data_dir: data_dir.into(),
-                log_dir: data_dir.into(),
-                platform: "linux".into(),
-                app_version: "0.0.0-test".into(),
-            }
-        }
-
-        /// Signed in against a scripted backend, standard core ready.
-        fn signed_in(data_dir: &str) -> Arc<Client> {
-            let (base, _) = serve(vec![
-                ("200 OK", r#"{"refresh_token":"jyr_prepared"}"#.to_string()),
-                ("200 OK", token_set("jyr_active")),
-                ("200 OK", r#"{"id":"u1","name":"Jerry","avatar":""}"#.into()),
-                (
-                    "200 OK",
-                    r#"{"items":[{"id":"t1","name":"Personal","is_personal":true,"is_default":true}]}"#.into(),
-                ),
-                ("200 OK", FIXTURE.into()),
-                ("200 OK", r#"{"revoked":true}"#.into()),
-            ]);
-            let client = Client::with_parts(
-                config(base, data_dir),
-                MemoryPlatform::with_blob(r#"{"version":1,"active_refresh":"jyr_old"}"#),
-                Arc::new(Recorder::default()),
-                Arc::new(NoService),
-                FakeLauncher::new(),
-                crate::sysproxy::platform_writer(),
-            );
-            wait_for(&client, |s| {
-                matches!(s.standard, StandardState::Ready { .. })
-            });
-            client
-        }
-
-        fn connect_compatible(client: &Client) {
-            block_on(client.set_connection_mode(crate::ConnectionMode::Compatible)).unwrap();
-            block_on(client.connect()).unwrap();
-        }
-
-        #[test]
-        fn linux_os_proxy_round_trip() {
-            if !enabled() {
-                return;
-            }
-            let _serial = SERIAL
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let before = preset();
-            let data_dir = new_dir();
-            let client = signed_in(&data_dir);
-            connect_compatible(&client);
-            let applied = state();
-            print("connected (compatible)", &applied);
-            assert_applied(&applied);
-            assert!(has_backup(&data_dir));
-
-            block_on(client.disconnect()).unwrap();
-            let after = state();
-            print("disconnected", &after);
-            assert_eq!(after, before);
-            assert!(!has_backup(&data_dir));
-            assert_defaults_not_written();
-            client.shutdown();
-            let _ = std::fs::remove_dir_all(data_dir);
-        }
-
-        /// The process `linux_os_proxy_restored_after_a_kill` spawns: connects
-        /// in compatible mode, then dies without any cleanup.
-        #[test]
-        fn linux_os_proxy_killed_child() {
-            let Ok(data_dir) = std::env::var(CHILD_DIR) else {
-                return;
-            };
-            let client = signed_in(&data_dir);
-            connect_compatible(&client);
-            std::process::abort();
-        }
-
-        #[test]
-        fn linux_os_proxy_restored_after_a_kill() {
-            if !enabled() {
-                return;
-            }
-            let _serial = SERIAL
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let before = preset();
-            let data_dir = new_dir();
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "cores::tests::linux_os_proxy::linux_os_proxy_killed_child",
-                    "--nocapture",
-                ])
-                .env(CHILD_DIR, &data_dir)
-                .status()
-                .unwrap();
-            assert!(!status.success(), "the child was meant to die");
-            let left = state();
-            print("after the kill", &left);
-            assert_applied(&left);
-            assert!(has_backup(&data_dir));
-
-            // The next launch restores the leftovers, signed in or not.
-            let client = Client::with_parts(
-                config("http://127.0.0.1:9".into(), &data_dir),
-                Arc::new(MemoryPlatform::default()),
-                Arc::new(Recorder::default()),
-                Arc::new(NoService),
-                FakeLauncher::new(),
-                crate::sysproxy::platform_writer(),
-            );
-            wait_for(&client, |s| matches!(s.auth, AuthState::SignedOut));
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while has_backup(&data_dir) {
-                assert!(Instant::now() < deadline, "the backup was not restored");
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let after = state();
-            print("after the next launch", &after);
-            assert_eq!(after, before);
-            assert_defaults_not_written();
-            client.shutdown();
-            let _ = std::fs::remove_dir_all(data_dir);
-        }
-
-        #[test]
-        fn linux_os_proxy_switching_methods_while_connected() {
-            if !enabled() {
-                return;
-            }
-            let _serial = SERIAL
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let before = preset();
-            let data_dir = new_dir();
-            let client = signed_in(&data_dir);
-            connect_compatible(&client);
-            assert_applied(&state());
-
-            // To enhanced: there is no service here, so enhanced fails, but
-            // compatible is torn down and the settings come back.
-            let enhanced = block_on(client.set_connection_mode(crate::ConnectionMode::Enhanced));
-            eprintln!("switch to enhanced: {:?}", enhanced.map(|_| ()));
-            let after_switch = state();
-            print("switched to enhanced", &after_switch);
-            assert_eq!(after_switch, before);
-            assert!(!has_backup(&data_dir));
-
-            // Back to compatible while not off: it reconnects there.
-            block_on(client.set_connection_mode(crate::ConnectionMode::Compatible)).unwrap();
-            assert_eq!(client.snapshot().connection.phase, ConnectionPhase::On);
-            assert_applied(&state());
-            block_on(client.disconnect()).unwrap();
-            assert_eq!(state(), before);
-            assert_defaults_not_written();
-            client.shutdown();
-            let _ = std::fs::remove_dir_all(data_dir);
-        }
     }
 }

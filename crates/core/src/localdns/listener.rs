@@ -56,12 +56,6 @@ impl Queries {
     fn abort_all(&self) {
         self.set().abort_all();
     }
-
-    fn len(&self) -> usize {
-        let mut set = self.set();
-        while set.try_join_next().is_some() {}
-        set.len()
-    }
 }
 
 impl Listener {
@@ -80,12 +74,6 @@ impl Listener {
     /// clients ask again; new queries are served as before.
     pub(crate) fn cancel_queries(&self) {
         self.queries.abort_all();
-    }
-
-    /// How many queries (and TCP connections) are under way (tests).
-    #[allow(dead_code)]
-    pub(crate) fn queries_under_way(&self) -> usize {
-        self.queries.len()
     }
 }
 

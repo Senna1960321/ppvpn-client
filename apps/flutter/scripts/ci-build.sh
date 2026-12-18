@@ -61,16 +61,10 @@
 #   PPVPN_SKIP_ANALYZE   1: skip analysis and Dart checks (ci.yml runs both on Linux)
 #   and what rust/src/update.rs and bridge.rs bake into the library:
 #   PPVPN_UPDATE_SITE, PPVPN_RELEASE_CHANNEL, PPVPN_SPARKLE_PUBLIC_KEY,
-#   PPVPN_API_BASE_DEFAULT (required: the backend, an https origin; ci.yml
-#   and release.yml pass the GitHub variable PPVPN_API_BASE, a dev release
-#   the secret of that name, #517)
+#   PPVPN_API_BASE_DEFAULT (the backend, an https origin, required for app
+#   builds; ci.yml and release.yml pass the GitHub variable PPVPN_API_BASE,
+#   a dev release the secret of that name, #517)
 set -euo pipefail
-
-if [ -z "${PPVPN_API_BASE_DEFAULT:-}" ]; then
-  echo "ci-build: PPVPN_API_BASE_DEFAULT (the backend) is empty: see docs/release.md (后端地址)" >&2
-  exit 1
-fi
-export PPVPN_API_BASE_DEFAULT
 
 app=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "$app/../.." && pwd)
@@ -84,6 +78,12 @@ case "${FLUTTER_TARGET:-}-$(uname -s)" in
   -MINGW* | -MSYS*) os=windows ;;
   *) echo "unsupported: ${FLUTTER_TARGET:-} on $(uname -s)" >&2; exit 1 ;;
 esac
+
+if [ "$os" != checks ] && [ -z "${PPVPN_API_BASE_DEFAULT:-}" ]; then
+  echo "ci-build: PPVPN_API_BASE_DEFAULT (the backend) is empty: see docs/release.md (后端地址)" >&2
+  exit 1
+fi
+export PPVPN_API_BASE_DEFAULT
 
 version=${PPVPN_VERSION:-$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml")}
 build=${PPVPN_BUILD_NUMBER:-0}
@@ -110,14 +110,16 @@ replace() {
 }
 
 if [ "$os" != checks ]; then
-  # The runner for this platform, then without the counter sample's test.
-  # flutter create overwrites pubspec.lock with its template's: preserve the
-  # committed lockfile across --no-pub so --enforce-lockfile below enforces it.
-  lock_backup=$(mktemp)
-  cp pubspec.lock "$lock_backup"
-  flutter create --no-pub --platforms="$os" --org com.peakpassvpn --project-name ppvpn_flutter . >/dev/null
-  mv "$lock_backup" pubspec.lock
-  rm -rf test
+  # flutter create preserves existing runner files, including our previous
+  # template edits. Generate a fresh template away from the app and its lockfile.
+  (
+    template=$(mktemp -d)
+    trap 'rm -rf "$template"' EXIT
+    flutter create --no-pub --platforms="$os" --org com.peakpassvpn --project-name ppvpn_flutter "$template" >/dev/null
+    mkdir -p "$os"
+    cp -R "$template/$os/." "$os/"
+    cp "$template/.metadata" .
+  )
   # The native app's icon replaces the template's (other file names).
   if [ "$os" = macos ]; then
     rm -rf macos/Runner/Assets.xcassets/AppIcon.appiconset
@@ -145,6 +147,9 @@ flutter pub get --enforce-lockfile
 # the service, login items and the push agent know the app by.
 case $os in
   macos)
+    # The generated Xcode target already compiles AppDelegate.swift. Append
+    # the maintained native mailbox without modifying its project file.
+    cat runner/macos/PushInbox.swift >> macos/Runner/AppDelegate.swift
     # PPVPN.app, as apps/macos/project.yml (target PPVPN).
     f=macos/Runner/Configs/AppInfo.xcconfig
     replace "$f" '^PRODUCT_NAME = .*' 'PRODUCT_NAME = PPVPN'
@@ -159,9 +164,11 @@ case $os in
     sed -i.orig -e '/title=/s/APP_NAME/PPVPN/g' -e '/title=/s/ppvpn_flutter/PPVPN/g' "$xib"
     rm "$xib.orig"
     plist=macos/Runner/Info.plist
-    for key in CFBundleDisplayName LSApplicationCategoryType LSUIElement CFBundleLocalizations; do
+    for key in CFBundleDisplayName LSApplicationCategoryType LSUIElement CFBundleLocalizations FLTEnableImpeller; do
       /usr/libexec/PlistBuddy -c "Delete :$key" "$plist" 2>/dev/null || true
     done
+    # Disable Impeller on macOS (Flutter 3.47.7) and fall back to Skia to avoid
+    # Metal glyph-atlas missing glyphs and page-switch stutter.
     /usr/libexec/PlistBuddy \
       -c 'Add :CFBundleDisplayName string PPVPN' \
       -c 'Add :LSApplicationCategoryType string public.app-category.utilities' \
@@ -169,6 +176,7 @@ case $os in
       -c 'Add :CFBundleLocalizations array' \
       -c 'Add :CFBundleLocalizations:0 string zh-Hans' \
       -c 'Add :CFBundleLocalizations:1 string en' \
+      -c 'Add :FLTEnableImpeller bool false' \
       -c 'Set :CFBundleVersion $(FLUTTER_BUILD_NAME).$(FLUTTER_BUILD_NUMBER)' \
       "$plist"
     # The prototype writes the system proxy and its own files: no App Sandbox
@@ -239,22 +247,9 @@ text, targets = re.subn(r"IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;", "IPHONEOS_DEPL
 if not targets:
     raise SystemExit(f"{path}: no deployment target")
 open(path, "w").write(text)
-
-delegate = "ios/Runner/AppDelegate.swift"
-code = open(delegate).read()
-plugin = "\n".join(open("runner/ios/Runner/" + name).read() for name in ["../Shared/NetworkState.swift", "PPVPNPlugin.swift", "NativeChrome.swift"])
-imports = [line for line in plugin.splitlines() if line.startswith("import ")]
-body = "\n".join(line for line in plugin.splitlines() if not line.startswith("import "))
-code, registered = re.subn(
-    r"^([ \t]*)GeneratedPluginRegistrant\.register\(with: ([^)]+)\)\n",
-    lambda m: m.group(0) + f'{m.group(1)}PPVPNPlugin.register(with: {m.group(2)}.registrar(forPlugin: "PPVPNPlugin")!)\n',
-    code, count=1, flags=re.M)
-if not registered:
-    raise SystemExit(f"{delegate}: no GeneratedPluginRegistrant.register to follow")
-missing = [line for line in imports if line not in code.splitlines()]
-open(delegate, "w").write("\n".join(missing) + "\n" + code + "\n" + body + "\n")
 PY
-    rm ios/Runner/PPVPNPlugin.swift ios/Runner/NativeChrome.swift
+    python3 scripts/install-ios-plugin.py ios/Runner/AppDelegate.swift
+    rm ios/Runner/PPVPNPlugin.swift ios/Runner/PushInbox.swift ios/Runner/NativeChrome.swift
     plist=ios/Runner/Info.plist
     # The export compliance answer (#470): only the system's and standard
     # encryption, so no question per TestFlight build.
@@ -320,11 +315,9 @@ if [ "${PPVPN_SKIP_ANALYZE:-}" != 1 ]; then
   if [ "$os" = checks ]; then
     flutter test checks/vpn_connection_test.dart --no-pub
     flutter test checks/team_cache_test.dart --no-pub
-    flutter test checks/probe_batch_test.dart --no-pub
+    flutter test checks/probe_batch_test.dart checks/inbox_session_test.dart --no-pub
     flutter test checks/phone_region_test.dart --no-pub
     flutter test checks/messages_read_test.dart --no-pub
-    # Loopback update-feed checks need neither native bindings nor a GUI.
-    flutter test checks/update_feed_test.dart --no-pub
     flutter test checks/local_proxies_test.dart --no-pub
   fi
   flutter analyze --no-fatal-infos
@@ -345,7 +338,7 @@ if [ "$os" = checks ]; then
   exit 0
 fi
 
-lib="$root/target/release"
+target_dir=$("$root/tools/desktop/cargo-target-dir.sh")
 if [ "$os" = android ]; then
   # The bridge for the APK's two ABIs (arm64 phones, x86_64 emulators),
   # linked by the NDK's clang for API 26, in jniLibs.
@@ -359,13 +352,20 @@ if [ "$os" = android ]; then
       "CC_${triple//-/_}=$bin/${triple}26-clang" "AR_${triple//-/_}=$bin/llvm-ar" \
       "BINDGEN_EXTRA_CLANG_ARGS_${triple//-/_}=--target=${triple}26" \
       cargo build --release --locked -p ppvpn-flutter --target "$triple")
-    so=$root/target/$triple/release/libppvpn_flutter.so
+    so=$target_dir/$triple/release/libppvpn_flutter.so
     mkdir -p "android/app/src/main/jniLibs/$abi"
-    cp "$so" "android/app/src/main/jniLibs/$abi/"
-    # A C++ dependency linked against the shared libc++ needs it beside.
-    if "$bin/llvm-readelf" -d "$so" | grep -qF 'libc++_shared.so'; then
-      cp "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc++_shared.so" \
-        "android/app/src/main/jniLibs/$abi/"
+    jni=android/app/src/main/jniLibs/$abi
+    if [[ -n ${PPVPN_TUNNEL_ANDROID:-} && $PPVPN_TUNNEL_ANDROID/$abi -ef $jni ]]; then
+      echo "prebuilt host and generated jniLibs must be separate ($abi)" >&2
+      exit 1
+    fi
+    # Older builds staged every *.so from the prebuilt host. Gradle also
+    # packages those leftovers, so rebuild the generated ABI's library set.
+    rm -f "$jni"/*.so
+    cp "$so" "$jni/"
+    dynamic=$("$bin/llvm-readelf" -d "$so")
+    if [[ $dynamic == *libc++_shared.so* ]]; then
+      cp "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc++_shared.so" "$jni/"
     fi
   done
   # The tunnel host for TunnelService (runner/android, the :tunnel
@@ -378,7 +378,13 @@ if [ "$os" = android ]; then
   fi
   for abi in arm64-v8a x86_64; do
     test -f "$tunnel/$abi/libppvpn_tunnel.so" || { echo "no $tunnel/$abi/libppvpn_tunnel.so" >&2; exit 1; }
-    cp "$tunnel/$abi/"*.so "android/app/src/main/jniLibs/$abi/"
+    # A prebuilt host directory can contain unrelated or obsolete libraries.
+    jni=android/app/src/main/jniLibs/$abi
+    cp "$tunnel/$abi/libppvpn_tunnel.so" "$jni/"
+    dynamic=$("$bin/llvm-readelf" -d "$tunnel/$abi/libppvpn_tunnel.so")
+    if [[ $dynamic == *libc++_shared.so* && ! -f "$jni/libc++_shared.so" ]]; then
+      cp "$tunnel/$abi/libc++_shared.so" "$jni/"
+    fi
   done
 elif [ "$os" = ios ]; then
   python3 scripts/check-ios-exports.py
@@ -402,7 +408,7 @@ elif [ "$os" = ios ]; then
   [ -n "$native" ] || { cat build/ios-rustc.log >&2; echo "rustc printed no native-static-libs" >&2; exit 1; }
   echo "native-static-libs: $native"
   mkdir -p ios/rust
-  cp "$root/target/$triple/release/libppvpn_flutter.a" ios/rust/
+  cp "$target_dir/$triple/release/libppvpn_flutter.a" ios/rust/
   python3 scripts/check-ios-staticlib.py ios/rust/libppvpn_flutter.a runner/ios/Runner/Bridge.exports
   NATIVE="$native" python3 - <<'PY'
 import json, os
@@ -428,7 +434,7 @@ PY
     [ "${IOS_SDK:-device}" = device ] || { echo "IOS_TEAM_ID signs device builds only" >&2; exit 1; }
     [ "$build" -gt 0 ] || { echo "an App Store build needs PPVPN_BUILD_NUMBER" >&2; exit 1; }
     # Manual signing of the Runner target (its three configurations), with
-    # the entitlements from runner/ios: the system VPN and the App Group.
+    # the entitlements from runner/ios: VPN, App Group and production APNs.
     python3 - <<'PY'
 import json, os
 path = "ios/Runner.xcodeproj/project.pbxproj"
@@ -481,6 +487,8 @@ PY
   ruby -e 'require "xcodeproj"' 2>/dev/null || gem install --user-install --no-document xcodeproj -v 1.27.0
   ruby scripts/ios-tunnel-target.rb ios/Runner.xcodeproj "$version" "$build"
 elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
+  # Match the Runner project's minimum macOS deployment target.
+  export MACOSX_DEPLOYMENT_TARGET=13.0
   # Flutter's release app is universal; package-app.sh thins each DMG's copy.
   slices=()
   for arch in $MACOS_ARCHS; do
@@ -490,9 +498,9 @@ elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
       *) echo "unsupported arch in MACOS_ARCHS: $arch" >&2; exit 1 ;;
     esac
     (cd "$root" && cargo build --release --locked -p ppvpn-flutter --target "$triple")
-    slices+=("$root/target/$triple/release/libppvpn_flutter.dylib")
+    slices+=("$target_dir/$triple/release/libppvpn_flutter.dylib")
   done
-  lib="$root/target/universal-apple-darwin/release"
+  lib="$target_dir/universal-apple-darwin/release"
   mkdir -p "$lib"
   if [ ${#slices[@]} = 1 ]; then
     cp "${slices[0]}" "$lib/libppvpn_flutter.dylib"
@@ -500,13 +508,25 @@ elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
     lipo -create "${slices[@]}" -output "$lib/libppvpn_flutter.dylib"
   fi
 else
-  # Windows ships the push agent: built in the same invocation, its
-  # features unify with the bridge's (tokio's signal, the windows crate's),
-  # so the dependencies they share compile once, and package-windows.ps1's
-  # build, the same command, finds them built.
-  agent=()
-  case $os in windows) agent=(-p ppvpn-push-agent) ;; esac
-  (cd "$root" && cargo build --release --locked -p ppvpn-flutter ${agent[@]+"${agent[@]}"})
+  python=python3
+  case $os in windows) python=python ;; esac
+  # Cargo's build.target adds a triple below target_directory even when
+  # building for the host. Use this invocation's artifact, never a guess.
+  lib=$(
+    cd "$root"
+    cargo build --release --locked --message-format=json-render-diagnostics \
+      -p ppvpn-flutter | "$python" -c '
+import json, sys
+from pathlib import Path
+name = "ppvpn_flutter.dll" if sys.argv[1] == "windows" else "libppvpn_flutter.dylib"
+paths = [Path(file) for event in map(json.loads, sys.stdin)
+         if event["reason"] == "compiler-artifact" and event["target"]["name"] == "ppvpn_flutter"
+         for file in event["filenames"] if Path(file).name == name]
+if len(paths) != 1 or not paths[0].is_file():
+    sys.exit(f"expected exactly one Cargo artifact for {name}")
+sys.stdout.write(paths[0].parent.as_posix())
+' "$os"
+  )
 fi
 if [ "$os" = android ]; then
   # versionCode must be positive.
@@ -528,6 +548,9 @@ elif [ "$os" = ios ]; then
   if [ "${IOS_SDK:-device}" = simulator ]; then
     flutter build ios --simulator --debug --build-name "$version" --build-number "$build"
   elif [ -n "${IOS_EXPORT_OPTIONS:-}" ]; then
+    # Flutter can return success for the archive when export failed.
+    # Do not let an earlier export satisfy this build's checks.
+    rm -f build/ios/ipa/*.ipa
     flutter build ipa --release --export-options-plist="$IOS_EXPORT_OPTIONS" \
       --build-name "$version" --build-number "$build"
   else
@@ -585,8 +608,12 @@ case $os in
       test -x "$bundle/Runner"
       runner=$bundle/Runner
     elif [ -n "${IOS_EXPORT_OPTIONS:-}" ]; then
-      bundle=$(ls build/ios/ipa/*.ipa)
-      test -f "$bundle"
+      ipas=(build/ios/ipa/*.ipa)
+      if [ "${#ipas[@]}" -ne 1 ] || [ ! -s "${ipas[0]}" ]; then
+        echo "expected exactly one new IPA in build/ios/ipa" >&2
+        exit 1
+      fi
+      bundle=${ipas[0]}
       # The Runner that ships, after the export's own processing.
       runner=build/ios/Runner.shipped
       unzip -p "$bundle" Payload/Runner.app/Runner >"$runner"
@@ -626,7 +653,8 @@ case $os in
     test -x "$bundle/Contents/MacOS/PPVPN"
     # What the edits above should have given the bundle.
     for kv in CFBundleIdentifier=com.peakpassvpn.ppvpn.desktop LSMinimumSystemVersion=13.0 \
-        CFBundleShortVersionString="$version" CFBundleVersion="$version.$build"; do
+        CFBundleShortVersionString="$version" CFBundleVersion="$version.$build" \
+        FLTEnableImpeller=false; do
       got=$(/usr/libexec/PlistBuddy -c "Print :${kv%%=*}" "$bundle/Contents/Info.plist")
       [ "$got" = "${kv#*=}" ] || { echo "${kv%%=*} is '$got', not '${kv#*=}'" >&2; exit 1; }
     done

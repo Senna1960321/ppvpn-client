@@ -7,9 +7,11 @@
 //! stale background task can never overwrite a newer attempt. While on,
 //! per-generation loops run: lease renewal (15 s; the service stops the core
 //! 45 s after the last renewal), the data-plane health monitor (30 s local
-//! core/entrance checks, with `/api/v1/health` HTTP checks backing off across
-//! consecutive healthy rounds from 30 s → 120 s → 300 s active / 600 s idle
-//! and snapping back immediately on any anomaly or network change), and
+//! core/entrance checks, with dual public `generate_204` HTTP + TUN-capture
+//! probes backing off across consecutive healthy rounds from 30 s → 120 s →
+//! 300 s active / 600 s idle, skipping steady-state HTTP probes when TUN
+//! traffic counters already grew by [`ACTIVE_TRAFFIC_DELTA_BYTES`], and
+//! snapping back immediately on any anomaly or network change), and
 //! the service watch, a long-lived connection over which the service reports
 //! at once that it is stopping or that the core stopped (and whose EOF means
 //! the service is gone). A failed renewal or health check, or such a watch
@@ -111,13 +113,21 @@ const RELEASE_BUDGET: Duration = if cfg!(test) {
 /// Detail of the `Error` a disconnect ends in when the service never
 /// confirmed that the core stopped.
 const DISCONNECT_UNCONFIRMED: &str = "DISCONNECT_UNCONFIRMED";
-/// The backend's unauthenticated health route.
-const HEALTH_PATH: &str = "/api/v1/health";
-/// Deadline for the direct health request (connect and whole response).
-/// Right after the TUN starts its DNS and the node connection are cold
-/// (a lookup through the node, then TLS to a CDN far away): 5 s timed out
-/// where the repeat passed in 4 s. As the proxied-path probe: 8 s.
-const HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// Public connectivity endpoints probed through the TUN forwarding path.
+/// Plain HTTP verifies both TUN capture and node forwarding without TLS
+/// handshake overhead or first-party API coupling.
+const CONNECTIVITY_PROBE_URLS: [&str; 2] = [
+    "http://cp.cloudflare.com/generate_204",
+    "http://www.gstatic.com/generate_204",
+];
+/// Test-only environment override for [`CONNECTIVITY_PROBE_URLS`]
+/// (comma-separated URLs). Ignored at compile time in shipping release builds
+/// via [`crate::testmode::TEST_ENV_ALLOWED`].
+const CONNECTIVITY_PROBE_URLS_ENV: &str = "PPVPN_TEST_HEALTH_PROBE_URLS";
+/// Per-endpoint deadline for a connectivity probe request (connect and whole
+/// response). With two endpoints, worst-case dual-source probing stays bounded
+/// to 10 s.
+const CONNECTIVITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Budget of the pre-connect conflict check (it runs OS commands). It starts
 /// with the attempt, so it overlaps the service check; past it the connect
 /// goes ahead unchecked, as before the check existed.
@@ -181,20 +191,21 @@ const PREFLIGHT_BUDGET: Duration = if cfg!(test) {
     Duration::from_millis(1_500)
 };
 
+#[derive(Debug)]
+struct ConnectivityProbeResponse {
+    remote: Option<std::net::SocketAddr>,
+}
+
 /// A valid HTTP exchange can prove the path even when the control service
 /// cannot serve requests. Keep that separate from dial/TLS/transport failure.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HealthEndpoint {
     Healthy,
     Unavailable(u16),
 }
+#[cfg(test)]
 type EndpointResult = Result<HealthEndpoint, ClientErrorInfo>;
-
-#[derive(Debug)]
-struct DirectHealth {
-    remote: Option<std::net::SocketAddr>,
-    endpoint: HealthEndpoint,
-}
 
 /// The official host's direct and proxied exchanges, scripted (tests).
 #[cfg(test)]
@@ -696,7 +707,6 @@ struct Inner {
     config: EnhancedConfig,
     service: Arc<dyn ServiceApi>,
     hooks: Arc<dyn PlatformHooks>,
-    standard: Option<StandardCore>,
     on_state: StateSink,
     on_error: ErrorSink,
     detector: Mutex<Detector>,
@@ -709,6 +719,9 @@ struct Inner {
     /// Replaces the official host's direct and proxied steps (tests).
     #[cfg(test)]
     official_steps: Mutex<Option<OfficialSteps>>,
+    /// Replaces the connectivity probe URLs (tests).
+    #[cfg(test)]
+    probe_targets: Mutex<Option<Vec<reqwest::Url>>>,
     /// For [`RoutingReconnects`].
     clock: Mutex<Clock>,
     /// Woken by [`Enhanced::network_changed`]: brings the next health check
@@ -732,12 +745,11 @@ pub(crate) struct Enhanced {
 }
 
 impl Enhanced {
-    /// `standard` serves the proxied-path step of the health check.
     pub(crate) fn new(
         config: EnhancedConfig,
         service: Arc<dyn ServiceApi>,
         hooks: Arc<dyn PlatformHooks>,
-        standard: Option<StandardCore>,
+        _standard: Option<StandardCore>,
         on_state: StateSink,
         on_error: ErrorSink,
     ) -> Self {
@@ -746,7 +758,6 @@ impl Enhanced {
                 config,
                 service,
                 hooks,
-                standard,
                 on_state,
                 on_error,
                 detector: Mutex::new(default_detector()),
@@ -755,6 +766,8 @@ impl Enhanced {
                 health_interval: Mutex::new(HEALTH_INTERVAL),
                 #[cfg(test)]
                 official_steps: Mutex::new(None),
+                #[cfg(test)]
+                probe_targets: Mutex::new(None),
                 clock: Mutex::new(system_clock()),
                 network_changed: tokio::sync::Notify::new(),
                 loops_cancelled: tokio::sync::Notify::new(),
@@ -763,6 +776,16 @@ impl Enhanced {
                 data: Mutex::new(Data::default()),
             }),
         }
+    }
+
+    /// Replaces the connectivity probe endpoints (tests).
+    #[cfg(test)]
+    pub(crate) fn set_probe_targets(&self, targets: Vec<reqwest::Url>) {
+        *self
+            .inner
+            .probe_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(targets);
     }
 
     /// Replaces the pause between lease renewals (tests).
@@ -795,17 +818,11 @@ impl Enhanced {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = detector;
     }
 
-    /// Checks on the system whether the privileged service is installed
-    /// (an admin may have installed it outside the app) and updates the
-    /// snapshot when that changed.
-    pub(crate) async fn refresh_service_installed(&self) -> bool {
-        self.inner.refresh_installed().await
-    }
-
     /// The OS reported a network change (interface, address, default route):
     /// while on, the next health check runs after [`NETWORK_SETTLE`] instead
     /// of at the end of the interval; while reconnecting after a service
     /// failure, the pause ends now. Otherwise nothing (no check is pending).
+    #[cfg(test)]
     pub(crate) fn network_changed(&self) {
         let phase = self.inner.with_data(|data| data.machine.phase);
         if matches!(phase, ConnectionPhase::On | ConnectionPhase::Reconnecting) {
@@ -1176,26 +1193,6 @@ impl Enhanced {
             .map_err(|error| error.into_client_error(ErrorCode::ConnectFailed))
     }
 
-    /// Tells the enhanced-mode core, while it is on, that the system goes to
-    /// sleep (`asleep`) or woke. Best effort and without the operation lock:
-    /// the system does not wait. A service before 0.6.3 does not know it.
-    pub(crate) async fn tell_sleep(&self, asleep: bool) {
-        let machine = self.inner.with_data(|data| data.machine.clone());
-        if machine.phase != ConnectionPhase::On {
-            return;
-        }
-        let Some(session) = machine.session() else {
-            return;
-        };
-        let core = ServiceCoreTransport {
-            service: self.inner.service.clone(),
-            session,
-        };
-        if let Err(error) = core_ipc::tell_sleep(&core, asleep).await {
-            tracing::info!(asleep, "enhanced core: sleep not told ({})", error.detail());
-        }
-    }
-
     /// Pins (or unpins) one node on the enhanced-mode core while it is on.
     pub(crate) async fn pin_ingress_live(&self, node_id: &str, endpoint_key: Option<&str>) {
         let inner = &self.inner;
@@ -1265,6 +1262,7 @@ impl Enhanced {
     /// runs (admin prompt, service stop), enhanced mode is off and
     /// [`Enhanced::disable`] does not wait for it, so switching to
     /// compatible mode and connecting proceed at once.
+    #[cfg(test)]
     pub(crate) async fn uninstall_service(&self) -> Result<(), ClientError> {
         let inner = &self.inner;
         let _operation = inner.operation.lock().await;
@@ -2082,9 +2080,9 @@ impl Inner {
     }
 
     /// Data-plane health: core running the expected revision with a selected
-    /// node whose entrance answers; for official API hosts additionally a
-    /// DIRECT request that must be captured by TUN and a proxied request
-    /// through the standard core's local proxy for the same node.
+    /// node whose entrance answers; for public deployments additionally a
+    /// bare HTTP `generate_204` probe through TUN (dual-source fallback) whose
+    /// bytes must appear in the TUN core's traffic counters.
     /// `first`: the check of a connect attempt, whose step durations are
     /// logged at info level (debug for the periodic checks).
     async fn run_health(
@@ -2094,22 +2092,48 @@ impl Inner {
         first: bool,
         entrance_timeout_ms: u64,
     ) -> Result<(), ClientErrorInfo> {
-        self.run_health_step(core, expected_revision, first, entrance_timeout_ms, true)
-            .await
-            .map(|_| ())
+        self.run_health_step(
+            core,
+            expected_revision,
+            first,
+            entrance_timeout_ms,
+            true,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
-    /// Runs one periodic or initial health step. `include_control`: whether
-    /// to run the `/api/v1/health` direct + proxied HTTP transaction in
-    /// addition to the local core status and node entrance probe. Returns the
-    /// fresh TUN byte total when read by the capture check.
+    fn resolve_probe_targets(&self) -> Vec<reqwest::Url> {
+        #[cfg(test)]
+        {
+            if let Some(targets) = self
+                .probe_targets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            {
+                return targets;
+            }
+        }
+        connectivity_probe_urls(&self.config.api_base)
+    }
+
+    /// Runs one periodic or initial health step. `include_probe`: whether
+    /// to run the connectivity / TUN-capture probe in addition to the local
+    /// core status and node entrance probe. `active_traffic_baseline`: when
+    /// `Some(prev)` in steady state (`!first`), a TUN counter growth of at
+    /// least [`ACTIVE_TRAFFIC_DELTA_BYTES`] proves active forwarding and
+    /// skips issuing an HTTP probe for this tick. Returns the fresh TUN byte
+    /// total when read.
     async fn run_health_step(
         &self,
         core: &ServiceCoreTransport<dyn ServiceApi>,
         expected_revision: &str,
         first: bool,
         entrance_timeout_ms: u64,
-        include_control: bool,
+        include_probe: bool,
+        active_traffic_baseline: Option<u64>,
     ) -> Result<Option<u64>, ClientErrorInfo> {
         let mut steps = Steps::new("enhanced health", core.session.generation, first);
         // The capture check needs traffic counters read after this (the
@@ -2156,8 +2180,24 @@ impl Inner {
         {
             return Err(health_error("HEALTH_ENTRANCE_FAILED"));
         }
-        if !include_control {
+        if !include_probe {
             return Ok(None);
+        }
+
+        if !first {
+            if let Some(previous_bytes) = active_traffic_baseline {
+                if let Ok(sample) = core_ipc::get_traffic(core).await {
+                    let current = sample.total();
+                    if has_active_traffic_delta(previous_bytes, current) {
+                        tracing::debug!(
+                            generation = core.session.generation,
+                            delta = current - previous_bytes,
+                            "enhanced health: active TUN traffic proves data plane; skipping HTTP probe"
+                        );
+                        return Ok(Some(current));
+                    }
+                }
+            }
         }
 
         #[cfg(test)]
@@ -2172,37 +2212,13 @@ impl Inner {
                 return official_verdict(direct, proxied).map(|()| None);
             }
         }
-        let Some(target) = health_url(&self.config.api_base) else {
+
+        let targets = self.resolve_probe_targets();
+        if targets.is_empty() {
             return Ok(None);
-        };
+        }
 
-        let host = target.host_str().unwrap_or("");
-        let before = capture_baseline(core, started, host).await?;
-        let (direct, traffic_total) =
-            checked_direct_health_with_traffic(core, before, target.clone(), &mut steps).await?;
-        let proxied = self.proxied_path(&node_id, &target).await;
-        steps.done("proxied-path probe");
-        official_verdict(direct, proxied).map(|()| traffic_total)
-    }
-
-    /// The proxied-path step: the selected node reached through the standard
-    /// core's local proxy. The privileged core runs TUN only
-    /// (`--local-proxy=false`), so the path is exercised through the
-    /// standard core.
-    async fn proxied_path(&self, node_id: &str, target: &reqwest::Url) -> EndpointResult {
-        let standard = self
-            .standard
-            .as_ref()
-            .ok_or_else(|| health_error("HEALTH_PROXY_PATH_FAILED: STANDARD_CORE_MISSING"))?
-            .transport()
-            .map_err(|_| health_error("HEALTH_PROXY_PATH_FAILED: STANDARD_NOT_READY"))?;
-        let availability =
-            core_ipc::probe_availability(standard.as_ref(), node_id, target.as_str(), 8_000)
-                .await
-                .map_err(|error| {
-                    health_error(format!("HEALTH_PROXY_PATH_FAILED: {}", error.detail()))
-                })?;
-        proxied_health_verdict(&availability)
+        run_connectivity_probes(core, &targets, started, &mut steps).await
     }
 
     /// While on: `On` carries [`API_UNREACHABLE`] while the control endpoint
@@ -2557,6 +2573,7 @@ fn is_path_cause(info: &ClientErrorInfo) -> bool {
 /// HTTP 5xx through the proxy still proves the forwarding path; restarting the
 /// instance cannot repair that service. Direct responses have already passed
 /// capture validation. A failed proxy transport retains the recovery policy.
+#[cfg(test)]
 fn official_verdict(
     direct: EndpointResult,
     proxied: EndpointResult,
@@ -2580,6 +2597,7 @@ fn official_verdict(
     }
 }
 
+#[cfg(test)]
 fn proxied_health_verdict(availability: &Value) -> EndpointResult {
     if availability.get("success").and_then(Value::as_bool) == Some(true) {
         return Ok(HealthEndpoint::Healthy);
@@ -2628,48 +2646,79 @@ fn health_round(result: &Result<(), ClientErrorInfo>) -> Round {
     }
 }
 
-/// `Some(url)` when the full health transaction (the direct request, the
-/// capture check, the proxied path) applies to `api_base`: a backend on the
-/// internet, its https API host a domain name, which is first-party by
-/// definition (#517: the host comes from the build, none is written here).
-/// The direct request proves that TUN captures the app's own traffic (the
-/// core's counters grow), whichever outbound the profile routes it to
-/// (DIRECT once the profile carries the first-party rule, the node until
-/// then). Not for a local or test backend: an IP address, `localhost` or
-/// plain http, which the tunnel does not carry.
-fn health_target(api_base: &str) -> Option<reqwest::Url> {
-    let url = reqwest::Url::parse(api_base).ok()?;
-    let host = url
-        .host_str()?
+/// Whether `api_base` names a public HTTPS deployment (domain name, not an IP
+/// address, `localhost`, or plain `http`). External connectivity probes only
+/// run for public deployments so offline and loopback test harnesses never
+/// require public internet access.
+fn is_public_api_base(api_base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(api_base) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host
         .trim_matches(['[', ']'])
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    let public = url.scheme() == "https"
+    url.scheme() == "https"
         && host.parse::<std::net::IpAddr>().is_err()
         && host.contains('.')
-        && !host.ends_with(".localhost");
-    public.then_some(url)
+        && !host.ends_with(".localhost")
 }
 
-/// The backend's health endpoint (`GET /api/v1/health`: 200, `no-store`, no
-/// auth) with a unique probe query, when the health transaction applies.
-fn health_url(api_base: &str) -> Option<reqwest::Url> {
-    let mut url = health_target(api_base)?;
-    url.set_path(HEALTH_PATH);
-    url.set_query(Some(&format!(
-        "ppvpn_probe={}",
-        uuid::Uuid::new_v4().simple()
-    )));
-    Some(url)
+/// Resolves the connectivity probe endpoints. In shipping release builds
+/// (`test_env_allowed == false`), any environment override is ignored and
+/// public deployments strictly use [`CONNECTIVITY_PROBE_URLS`].
+fn resolve_connectivity_probe_urls(
+    api_base: &str,
+    test_env_allowed: bool,
+    env_override: Option<&str>,
+) -> Vec<reqwest::Url> {
+    if test_env_allowed {
+        if let Some(raw) = env_override {
+            let parsed: Vec<reqwest::Url> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .filter_map(|item| reqwest::Url::parse(item).ok())
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    if !is_public_api_base(api_base) {
+        return Vec::new();
+    }
+    CONNECTIVITY_PROBE_URLS
+        .iter()
+        .filter_map(|raw| reqwest::Url::parse(raw).ok())
+        .collect()
 }
 
-/// The DIRECT step of the health transaction: a bare GET (no cookies, no
-/// credentials, no proxy, no redirects, no caches). A completed 5xx is a
-/// control-service failure with a working transport; its capture is still checked.
-async fn direct_health_request(target: reqwest::Url) -> Result<DirectHealth, ClientErrorInfo> {
+fn connectivity_probe_urls(api_base: &str) -> Vec<reqwest::Url> {
+    let env_override = if crate::testmode::TEST_ENV_ALLOWED {
+        std::env::var(CONNECTIVITY_PROBE_URLS_ENV).ok()
+    } else {
+        None
+    };
+    resolve_connectivity_probe_urls(
+        api_base,
+        crate::testmode::TEST_ENV_ALLOWED,
+        env_override.as_deref(),
+    )
+}
+
+/// Bare OS-stack GET against a public `generate_204` endpoint (no cookies, no
+/// credentials, no proxy, no redirects, no caches). Strictly requires HTTP 204
+/// so captive portals or HTTP error pages cannot masquerade as healthy.
+async fn connectivity_probe_request(
+    target: reqwest::Url,
+) -> Result<ConnectivityProbeResponse, ClientErrorInfo> {
     let client = reqwest::Client::builder()
-        .timeout(HEALTH_REQUEST_TIMEOUT)
-        .connect_timeout(HEALTH_REQUEST_TIMEOUT)
+        .timeout(CONNECTIVITY_PROBE_TIMEOUT)
+        .connect_timeout(CONNECTIVITY_PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
@@ -2682,62 +2731,60 @@ async fn direct_health_request(target: reqwest::Url) -> Result<DirectHealth, Cli
         .await
         .map_err(|_| service_unreachable("HEALTH_DIRECT_PATH_FAILED"))?;
     let status = response.status();
-    if !status.is_success() && !status.is_server_error() {
+    if status != reqwest::StatusCode::NO_CONTENT {
         return Err(service_unreachable(format!(
             "HEALTH_DIRECT_STATUS_FAILED: {}",
             status.as_u16()
         )));
     }
-    // Where the request went: what to look at when the capture check fails.
     let remote = response.remote_addr();
     let _ = response.bytes().await;
-    Ok(DirectHealth {
-        remote,
-        endpoint: if status.is_server_error() {
-            HealthEndpoint::Unavailable(status.as_u16())
+    Ok(ConnectivityProbeResponse { remote })
+}
+
+/// Probes `targets` in order through the OS stack and verifies TUN counter
+/// growth on the first HTTP 204 response. Falls back to the next target on
+/// transport errors, timeouts, or non-204 responses; a TUN capture failure
+/// (`HEALTH_CAPTURE_PATH_FAILED`) or stale counters (`HEALTH_TRAFFIC_STALE`)
+/// fails immediately without masking a leak via fallback.
+async fn run_connectivity_probes(
+    core: &dyn CoreTransport,
+    targets: &[reqwest::Url],
+    initial_started: SystemTime,
+    steps: &mut Steps,
+) -> Result<Option<u64>, ClientErrorInfo> {
+    let mut last_error = None;
+    for (index, target) in targets.iter().enumerate() {
+        let host = target.host_str().unwrap_or("");
+        let started = if index == 0 {
+            initial_started
         } else {
-            HealthEndpoint::Healthy
-        },
-    })
-}
-
-#[cfg(test)]
-async fn checked_direct_health(
-    core: &dyn CoreTransport,
-    before: CoreTraffic,
-    target: reqwest::Url,
-    steps: &mut Steps,
-) -> Result<EndpointResult, ClientErrorInfo> {
-    checked_direct_health_with_traffic(core, before, target, steps)
-        .await
-        .map(|(endpoint, _)| endpoint)
-}
-
-async fn checked_direct_health_with_traffic(
-    core: &dyn CoreTransport,
-    before: CoreTraffic,
-    target: reqwest::Url,
-    steps: &mut Steps,
-) -> Result<(EndpointResult, Option<u64>), ClientErrorInfo> {
-    let response = direct_health_request(target.clone()).await;
-    let done = SystemTime::now();
-    steps.done("direct request");
-    let response = match response {
-        Ok(response) => response,
-        Err(error) => return Ok((Err(error), None)),
-    };
-    // A 5xx exchanged real traffic and must satisfy the same capture check as
-    // a 2xx. A control-plane outage cannot hide a leak or stale counters.
-    let total = capture_verdict_total(
-        core,
-        before,
-        done,
-        response.remote,
-        target.host_str().unwrap_or(""),
-    )
-    .await?;
-    steps.done("capture check");
-    Ok((Ok(response.endpoint), Some(total)))
+            SystemTime::now()
+        };
+        let before = capture_baseline(core, started, host).await?;
+        let response = connectivity_probe_request(target.clone()).await;
+        let done = SystemTime::now();
+        steps.done("connectivity probe");
+        match response {
+            Ok(response) => {
+                let total =
+                    capture_verdict_total(core, before, done, response.remote, host).await?;
+                steps.done("capture check");
+                return Ok(Some(total));
+            }
+            Err(error) => {
+                if index + 1 < targets.len() {
+                    tracing::debug!(
+                        host,
+                        detail = %error.detail,
+                        "enhanced health: connectivity probe failed; falling back to next source"
+                    );
+                }
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| service_unreachable("HEALTH_DIRECT_PATH_FAILED")))
 }
 
 /// Detail of the health failure when the TUN core's traffic counters were
@@ -3087,26 +3134,32 @@ async fn watch_loop(inner: Arc<Inner>, session: SessionRef) {
     }
 }
 
-/// Minimum TUN counter growth between two full `/api/v1/health` checks above
-/// which the tunnel counts as carrying active user traffic (a single direct +
-/// proxied probe pair exchanges only a few kilobytes).
+/// Minimum TUN counter growth between two steady-state connectivity checks at
+/// or above which the tunnel counts as carrying active user traffic (a single
+/// `generate_204` probe exchanges only a few hundred bytes).
 const ACTIVE_TRAFFIC_DELTA_BYTES: u64 = 64 * 1024;
 /// Periodic loop ticks (`base`, 30 s in production) before the warmup
-/// `/api/v1/health` check that follows the initial `1x` (30 s) post-connect
+/// connectivity check that follows the initial `1x` (30 s) post-connect
 /// confirmation (`4` ticks = 120 s).
 const CONTROL_HEALTH_WARMUP_TICKS: u32 = 4;
-/// Steady-state periodic loop ticks between `/api/v1/health` HTTP checks while
-/// the tunnel carries active user traffic (`10` ticks = 300 s = 5 min).
+/// Steady-state periodic loop ticks between connectivity checks while the
+/// tunnel carries active user traffic (`10` ticks = 300 s = 5 min).
 const CONTROL_HEALTH_ACTIVE_STEADY_TICKS: u32 = 10;
-/// Steady-state periodic loop ticks between `/api/v1/health` HTTP checks while
-/// the tunnel sits idle (`20` ticks = 600 s = 10 min).
+/// Steady-state periodic loop ticks between connectivity checks while the
+/// tunnel sits idle (`20` ticks = 600 s = 10 min).
 const CONTROL_HEALTH_IDLE_STEADY_TICKS: u32 = 20;
 
-/// Steady-state throttle for the `/api/v1/health` HTTP transaction, counted in
-/// periodic loop ticks (`base`, 30 s in production). Local `get_status` and
-/// `probe_entrances` still run every tick; `/api/v1/health` steps from `1`
-/// tick (30 s) → `4` (120 s) → `10` (300 s active) / `20` (600 s idle), and
-/// resets immediately on any non-healthy check, network change or live update.
+fn has_active_traffic_delta(previous: u64, current: u64) -> bool {
+    current >= previous && current.saturating_sub(previous) >= ACTIVE_TRAFFIC_DELTA_BYTES
+}
+
+/// Steady-state throttle for the HTTP connectivity probe, counted in periodic
+/// loop ticks (`base`, 30 s in production). Local `get_status` and
+/// `probe_entrances` still run every tick; connectivity probes step from `1`
+/// tick (30 s) → `4` (120 s) → `10` (300 s active) / `20` (600 s idle), skip
+/// redundant steady-state HTTP requests when TUN traffic already grew by at
+/// least [`ACTIVE_TRAFFIC_DELTA_BYTES`], and reset immediately on any
+/// non-healthy check, network change or live update.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct ControlHealthCadence {
     healthy_checks: u32,
@@ -3129,10 +3182,21 @@ impl ControlHealthCadence {
         }
     }
 
+    /// Returns the steady-state TUN byte baseline when active user traffic may
+    /// self-prove the data plane instead of sending an HTTP probe. Returns
+    /// `None` until at least one post-connect periodic check has completed
+    /// with a real probe (so the initial 1x `RecoveryEpisode` confirmation
+    /// always probes).
+    fn active_skip_baseline(&self) -> Option<u64> {
+        (self.healthy_checks >= 1)
+            .then_some(self.last_traffic_bytes)
+            .flatten()
+    }
+
     fn note_healthy(&mut self, traffic_bytes: Option<u64>) {
         let active = match (self.last_traffic_bytes, traffic_bytes) {
             (Some(previous), Some(current)) => {
-                current < previous || current.saturating_sub(previous) > ACTIVE_TRAFFIC_DELTA_BYTES
+                current < previous || has_active_traffic_delta(previous, current)
             }
             // Without counter samples (scripted tests or local targets), keep
             // the tighter active ceiling (10x = 300 s).
@@ -3211,13 +3275,26 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
         } else {
             ENTRANCE_PROBE_TIMEOUT_MS
         };
-        let include_control = if settling || awaiting_verdict || in_alert {
-            true
+        let (include_probe, active_traffic_baseline) = if settling || awaiting_verdict || in_alert {
+            (true, None)
         } else {
-            cadence.due_on_tick()
+            let due = cadence.due_on_tick();
+            let baseline = if due {
+                cadence.active_skip_baseline()
+            } else {
+                None
+            };
+            (due, baseline)
         };
         let step = inner
-            .run_health_step(&core, &revision, false, timeout, include_control)
+            .run_health_step(
+                &core,
+                &revision,
+                false,
+                timeout,
+                include_probe,
+                active_traffic_baseline,
+            )
             .await;
         let traffic_bytes = match &step {
             Ok(bytes) => *bytes,
@@ -3257,9 +3334,9 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
             );
             continue;
         }
-        if !include_control && result.is_ok() {
+        if !include_probe && result.is_ok() {
             // Lightweight tick (status + entrance probe) passed while the
-            // steady-state `/api/v1/health` schedule counts down.
+            // steady-state connectivity probe schedule counts down.
             continue;
         }
         if result.is_err() {
@@ -3522,62 +3599,278 @@ mod tests {
     }
 
     #[test]
-    fn health_transaction_only_for_a_backend_on_the_internet() {
-        // Whatever backend the build names (#517).
-        assert!(health_target("https://www.example.com").is_some());
-        assert!(health_target("https://example.com").is_some());
-        assert!(health_target("https://staging.example.net/").is_some());
-        // A local or test backend.
-        assert!(health_target("http://www.example.com").is_none());
-        assert!(health_target("http://localhost:8080").is_none());
-        assert!(health_target("https://localhost").is_none());
-        assert!(health_target("https://api.localhost").is_none());
-        assert!(health_target("http://127.0.0.1").is_none());
-        assert!(health_target("https://127.0.0.1").is_none());
-        assert!(health_target("https://[::1]").is_none());
-        assert!(health_target("not a url").is_none());
+    fn connectivity_probe_urls_respect_public_base_and_release_gate() {
+        // Public HTTPS deployments always get the dual generate_204 endpoints.
+        for base in [
+            "https://www.example.com",
+            "https://example.com",
+            "https://staging.example.net/",
+        ] {
+            let urls = resolve_connectivity_probe_urls(base, false, None);
+            let strs: Vec<&str> = urls.iter().map(reqwest::Url::as_str).collect();
+            assert_eq!(
+                strs,
+                vec![
+                    "http://cp.cloudflare.com/generate_204",
+                    "http://www.gstatic.com/generate_204",
+                ],
+                "{base}"
+            );
+        }
+
+        // Local or test backends get no external connectivity probes so offline
+        // and loopback E2E suites never depend on public internet access.
+        for base in [
+            "http://www.example.com",
+            "http://localhost:8080",
+            "https://localhost",
+            "https://api.localhost",
+            "http://127.0.0.1",
+            "https://127.0.0.1",
+            "https://[::1]",
+            "not a url",
+        ] {
+            assert!(
+                resolve_connectivity_probe_urls(base, false, None).is_empty(),
+                "{base}"
+            );
+        }
+
+        // Shipping release builds (`test_env_allowed == false`) ignore any
+        // environment override even on public or local API bases.
+        let prod_urls = resolve_connectivity_probe_urls(
+            "https://www.example.com",
+            false,
+            Some("http://127.0.0.1:19999/generate_204"),
+        );
+        assert_eq!(
+            prod_urls
+                .iter()
+                .map(reqwest::Url::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "http://cp.cloudflare.com/generate_204",
+                "http://www.gstatic.com/generate_204",
+            ]
+        );
+        assert!(resolve_connectivity_probe_urls(
+            "http://127.0.0.1:8080",
+            false,
+            Some("http://127.0.0.1:19999/generate_204"),
+        )
+        .is_empty());
+
+        // Test builds (`test_env_allowed == true`) accept comma-separated
+        // overrides and ignore invalid/empty entries.
+        let test_urls = resolve_connectivity_probe_urls(
+            "http://127.0.0.1:8080",
+            true,
+            Some(" http://127.0.0.1:18081/generate_204 , not-a-url , http://127.0.0.1:18082/generate_204 "),
+        );
+        assert_eq!(
+            test_urls
+                .iter()
+                .map(reqwest::Url::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "http://127.0.0.1:18081/generate_204",
+                "http://127.0.0.1:18082/generate_204",
+            ]
+        );
     }
 
-    #[test]
-    fn health_url_is_the_api_health_route_with_a_unique_probe() {
-        let first = health_url("https://www.example.com/some/base?x=1").unwrap();
-        assert_eq!(first.host_str(), Some("www.example.com"));
-        assert_eq!(first.path(), "/api/v1/health");
-        assert!(first.query().unwrap().starts_with("ppvpn_probe="));
-        let second = health_url("https://www.example.com").unwrap();
-        assert_ne!(first.query(), second.query());
-        assert!(health_url("http://localhost:8080").is_none());
+    /// Minimal HTTP fixture returning a configurable status code and recording
+    /// every received request head (lower-cased).
+    struct ProbeServer {
+        url: reqwest::Url,
+        status: Arc<std::sync::atomic::AtomicU16>,
+        hits: Arc<AtomicUsize>,
+        heads: Arc<Mutex<Vec<String>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl ProbeServer {
+        async fn start(initial_status: u16) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status = Arc::new(std::sync::atomic::AtomicU16::new(initial_status));
+            let hits = Arc::new(AtomicUsize::new(0));
+            let heads = Arc::new(Mutex::new(Vec::new()));
+            let status_c = status.clone();
+            let hits_c = hits.clone();
+            let heads_c = heads.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let status_c = status_c.clone();
+                    let hits_c = hits_c.clone();
+                    let heads_c = heads_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        loop {
+                            let mut b = [0u8; 1];
+                            if stream.read_exact(&mut b).await.is_err() {
+                                return;
+                            }
+                            buf.push(b[0]);
+                            if buf.ends_with(b"\r\n\r\n") || buf.len() >= 8192 {
+                                break;
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                        heads_c.lock().unwrap().push(head);
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        let code = status_c.load(Ordering::SeqCst);
+                        let response = match code {
+                            204 => "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+                            302 => "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                            other => format!("HTTP/1.1 {other} Status\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"),
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                url: reqwest::Url::parse(&format!("http://{addr}/generate_204")).unwrap(),
+                status,
+                hits,
+                heads,
+                task,
+            }
+        }
+    }
+
+    impl Drop for ProbeServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
     }
 
     #[tokio::test]
-    async fn direct_health_request_is_bare_and_uncached() {
-        let backend = crate::test_backend::Backend::new();
-        let base = crate::test_backend::serve(backend.clone());
-        let target = reqwest::Url::parse(&format!("{base}{HEALTH_PATH}?ppvpn_probe=1")).unwrap();
-        direct_health_request(target).await.unwrap();
-        let heads = backend.health_heads.lock().unwrap().clone();
-        let head = heads.first().expect("health route was requested");
-        assert!(head.starts_with("get /api/v1/health?ppvpn_probe=1 "));
+    async fn connectivity_probe_request_requires_http_204_and_no_cache() {
+        let server = ProbeServer::start(204).await;
+        connectivity_probe_request(server.url.clone())
+            .await
+            .unwrap();
+        let head = server
+            .heads
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("probe server received request");
+        assert!(head.starts_with("get /generate_204 "));
         assert!(head.contains("cache-control: no-cache"));
+        assert!(head.contains("pragma: no-cache"));
         assert!(!head.contains("cookie:"));
         assert!(!head.contains("authorization:"));
+
+        // Non-204 responses (including 200 captive portals, 302 redirects, 404, 503) fail.
+        for code in [200u16, 302, 404, 503] {
+            server.status.store(code, Ordering::SeqCst);
+            let err = connectivity_probe_request(server.url.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (err.code, err.detail.as_str()),
+                (
+                    ErrorCode::ConnectHealthCheckFailed,
+                    format!("HEALTH_DIRECT_STATUS_FAILED: {code}").as_str()
+                )
+            );
+        }
     }
 
     #[tokio::test]
-    async fn direct_health_failures_report_the_service_unreachable() {
-        // A missing route (the old `/health` answered 404).
-        let backend = crate::test_backend::Backend::new();
-        let base = crate::test_backend::serve(backend);
-        let missing = reqwest::Url::parse(&format!("{base}/health")).unwrap();
-        let info = direct_health_request(missing).await.unwrap_err();
-        assert_eq!(
-            (info.code, info.detail.as_str()),
-            (
-                ErrorCode::ConnectHealthCheckFailed,
-                "HEALTH_DIRECT_STATUS_FAILED: 404"
-            )
-        );
+    async fn dual_source_probe_falls_back_on_primary_failure_and_stops_on_leak() {
+        let primary = ProbeServer::start(204).await;
+        let secondary = ProbeServer::start(204).await;
+        let targets = vec![primary.url.clone(), secondary.url.clone()];
 
+        // 1. Primary returns 204 and TUN counters grow -> succeeds without touching secondary.
+        let t0 = whole_ms_now();
+        let after_ts = t0 + Duration::from_secs(60);
+        let core = scripted_traffic(vec![
+            (100, Some(t0)),
+            (100, Some(t0)),
+            (180, Some(after_ts)),
+            (180, Some(after_ts)),
+        ]);
+        let total = run_connectivity_probes(
+            core.as_ref(),
+            &targets,
+            t0,
+            &mut Steps::new("test", 1, true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, Some(180));
+        assert_eq!(primary.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary.hits.load(Ordering::SeqCst), 0);
+
+        // 2. Primary returns non-204 (503) -> falls back to secondary (204) -> succeeds.
+        primary.status.store(503, Ordering::SeqCst);
+        let core = scripted_traffic(vec![
+            (200, Some(after_ts)),
+            (200, Some(after_ts)),
+            (200, Some(after_ts)),
+            (200, Some(after_ts)),
+            (320, Some(after_ts + Duration::from_secs(1))),
+            (320, Some(after_ts + Duration::from_secs(1))),
+        ]);
+        let total = run_connectivity_probes(
+            core.as_ref(),
+            &targets,
+            t0,
+            &mut Steps::new("test", 1, true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, Some(320));
+        assert_eq!(primary.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(secondary.hits.load(Ordering::SeqCst), 1);
+
+        // 3. Both sources fail -> returns path failure.
+        secondary.status.store(200, Ordering::SeqCst);
+        let core = scripted_traffic(vec![(400, Some(after_ts))]);
+        let err = run_connectivity_probes(
+            core.as_ref(),
+            &targets,
+            t0,
+            &mut Steps::new("test", 1, true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConnectHealthCheckFailed);
+        assert_eq!(err.detail, "HEALTH_DIRECT_STATUS_FAILED: 200");
+        assert_eq!(health_round(&Err(err)), Round::PathFailed);
+
+        // 4. Primary returns 204 but TUN counters do NOT grow -> immediate leak error,
+        //    must NOT fall back to secondary to mask TUN bypass.
+        primary.status.store(204, Ordering::SeqCst);
+        secondary.status.store(204, Ordering::SeqCst);
+        let secondary_before = secondary.hits.load(Ordering::SeqCst);
+        let core = scripted_traffic(vec![
+            (500, Some(after_ts)),
+            (500, Some(after_ts)),
+            (500, Some(after_ts + Duration::from_secs(1))),
+            (500, Some(after_ts + Duration::from_secs(1))),
+            (500, Some(after_ts + Duration::from_secs(2))),
+        ]);
+        let err = run_connectivity_probes(
+            core.as_ref(),
+            &targets,
+            t0,
+            &mut Steps::new("test", 1, true),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_leak(&err), "expected leak error, got {err:?}");
+        assert_eq!(secondary.hits.load(Ordering::SeqCst), secondary_before);
+    }
+
+    #[tokio::test]
+    async fn connectivity_probe_transport_failures_report_the_service_unreachable() {
         // Nothing listening (as with DNS or the route taken over).
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -3585,8 +3878,8 @@ mod tests {
             .unwrap()
             .port();
         let refused =
-            reqwest::Url::parse(&format!("http://127.0.0.1:{port}/api/v1/health")).unwrap();
-        let info = direct_health_request(refused).await.unwrap_err();
+            reqwest::Url::parse(&format!("http://127.0.0.1:{port}/generate_204")).unwrap();
+        let info = connectivity_probe_request(refused).await.unwrap_err();
         assert_eq!(
             (info.code, info.detail.as_str()),
             (
@@ -3879,6 +4172,8 @@ mod tests {
         /// Watches opened, and watches dropped by the client (cancelled).
         watches: AtomicUsize,
         watches_dropped: Arc<AtomicUsize>,
+        /// Optional custom responder for `/v1/get-traffic` (tests).
+        traffic_hook: Mutex<Option<Arc<dyn Fn() -> Value + Send + Sync>>>,
         /// The service refuses the client (its signature), and whether the
         /// one a (re)install leaves behind does.
         rejects: AtomicBool,
@@ -4220,7 +4515,13 @@ mod tests {
                         Ok(serde_json::json!({}))
                     }
                     "/v1/get-traffic" => {
-                        Ok(serde_json::json!({"upload_bytes": 10, "download_bytes": 20}))
+                        let hook = self.traffic_hook.lock().unwrap().clone();
+                        match hook {
+                            Some(hook) => Ok(hook()),
+                            None => {
+                                Ok(serde_json::json!({"upload_bytes": 10, "download_bytes": 20}))
+                            }
+                        }
                     }
                     other => Err(ServiceError::Failed(format!("API_NOT_FOUND: {other}"))),
                 }
@@ -5326,9 +5627,23 @@ mod tests {
             cadence.note_healthy(bytes);
             ticks
         };
-        // Active traffic (> 64 KiB growth per round): 1x (30 s) -> 4x (120 s) -> 10x (300 s).
+        // Active traffic (>= 64 KiB growth per round): 1x (30 s) -> 4x (120 s) -> 10x (300 s).
+        assert_eq!(cadence.active_skip_baseline(), None);
         assert_eq!(due_ticks(&mut cadence, Some(100_000)), 1);
-        assert_eq!(due_ticks(&mut cadence, Some(300_000)), 4);
+        assert_eq!(cadence.active_skip_baseline(), Some(100_000));
+        assert!(has_active_traffic_delta(
+            100_000,
+            100_000 + ACTIVE_TRAFFIC_DELTA_BYTES
+        ));
+        assert!(!has_active_traffic_delta(
+            100_000,
+            100_000 + ACTIVE_TRAFFIC_DELTA_BYTES - 1
+        ));
+        assert!(!has_active_traffic_delta(100_000, 99_999));
+        assert_eq!(
+            due_ticks(&mut cadence, Some(100_000 + ACTIVE_TRAFFIC_DELTA_BYTES)),
+            4
+        );
         assert_eq!(due_ticks(&mut cadence, Some(500_000)), 10);
         assert_eq!(due_ticks(&mut cadence, Some(700_000)), 10);
 
@@ -5348,15 +5663,122 @@ mod tests {
 
         // A session that sits idle from connect enters 20x (600 s) right after warmup.
         cadence.reset();
+        assert_eq!(cadence.active_skip_baseline(), None);
         assert_eq!(due_ticks(&mut cadence, Some(10_000)), 1);
         assert_eq!(due_ticks(&mut cadence, Some(14_000)), 4);
         assert_eq!(due_ticks(&mut cadence, Some(18_000)), 20);
 
         // Any anomaly, network change or config change resets immediately to 1x.
         cadence.reset();
+        assert_eq!(cadence.active_skip_baseline(), None);
         assert_eq!(due_ticks(&mut cadence, None), 1);
+        assert_eq!(cadence.active_skip_baseline(), None);
         assert_eq!(due_ticks(&mut cadence, None), 4);
         assert_eq!(due_ticks(&mut cadence, None), 10);
+    }
+
+    #[tokio::test]
+    async fn first_connect_succeeds_via_generate_204_without_touching_api_health() {
+        let h = harness(true);
+        let backend = crate::test_backend::Backend::new();
+        let _api = crate::test_backend::serve(backend.clone());
+        let primary = ProbeServer::start(503).await;
+        let secondary = ProbeServer::start(204).await;
+        let hits = secondary.hits.clone();
+        let base_ts = whole_ms_now();
+        *h.service.traffic_hook.lock().unwrap() = Some(Arc::new(move || {
+            let n = hits.load(Ordering::SeqCst) as u64;
+            traffic_json(1_000 + n * 512, Some(base_ts + Duration::from_secs(10 + n)))
+        }));
+        h.enhanced
+            .set_probe_targets(vec![primary.url.clone(), secondary.url.clone()]);
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+
+        // Primary fails (503) -> falls back to secondary (204) -> initial connect
+        // reaches On without ever requesting `/api/v1/health`.
+        h.enhanced.enable().await.unwrap();
+        assert_eq!(h.enhanced.state().phase, ConnectionPhase::On);
+        assert_eq!(primary.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary.hits.load(Ordering::SeqCst), 1);
+        assert!(backend.health_heads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn steady_state_skips_http_probe_on_active_traffic_and_probes_on_idle_or_events() {
+        let h = harness(true);
+        let probe = ProbeServer::start(204).await;
+        let hits = probe.hits.clone();
+        let extra_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let extra_c = extra_bytes.clone();
+        let base_ts = whole_ms_now();
+        *h.service.traffic_hook.lock().unwrap() = Some(Arc::new(move || {
+            let n = hits.load(Ordering::SeqCst) as u64;
+            let extra = extra_c.load(Ordering::SeqCst);
+            traffic_json(
+                1_000 + n * 512 + extra,
+                Some(base_ts + Duration::from_secs(10 + n)),
+            )
+        }));
+        h.enhanced.set_probe_targets(vec![probe.url.clone()]);
+        h.enhanced.set_health_interval(Duration::from_millis(20));
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+
+        // 1. Initial connect always runs a real HTTP probe (hit #1).
+        h.enhanced.enable().await.unwrap();
+        assert_eq!(probe.hits.load(Ordering::SeqCst), 1);
+
+        // 2. Even if user traffic surges immediately after connect, the first
+        //    periodic 1x RecoveryEpisode confirmation check MUST still run a
+        //    real HTTP probe (hit #2).
+        extra_bytes.fetch_add(ACTIVE_TRAFFIC_DELTA_BYTES * 2, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while probe.hits.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for post-connect 1x confirmation probe"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 3. In steady state (healthy_checks >= 1), continuous active TUN
+        //    traffic (>= 64 KiB) proves forwarding and skips HTTP probes.
+        let hits_at_steady = probe.hits.load(Ordering::SeqCst);
+        for _ in 0..8 {
+            extra_bytes.fetch_add(ACTIVE_TRAFFIC_DELTA_BYTES, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            probe.hits.load(Ordering::SeqCst),
+            hits_at_steady,
+            "active TUN traffic in steady state should skip HTTP probes"
+        );
+
+        // 4. Once traffic goes idle (no further byte growth), the next due
+        //    steady-state tick runs a real HTTP probe again.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while probe.hits.load(Ordering::SeqCst) <= hits_at_steady {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "idle steady state did not resume real HTTP probing"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 5. `network_changed()` resets cadence and immediately runs a real
+        //    HTTP probe even when active traffic is high.
+        h.enhanced.set_health_interval(Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        extra_bytes.fetch_add(ACTIVE_TRAFFIC_DELTA_BYTES * 4, Ordering::SeqCst);
+        let before_change = probe.hits.load(Ordering::SeqCst);
+        h.enhanced.network_changed();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while probe.hits.load(Ordering::SeqCst) <= before_change {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "network_changed did not immediately run a real HTTP probe"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
@@ -5812,7 +6234,7 @@ mod tests {
         assert_eq!(service_backoff(SERVICE_BACKOFF_ATTEMPTS), None);
         assert!(is_service_down(&ClientErrorInfo::new(
             ErrorCode::ServiceUnavailable,
-            "connect /run/ppvpn/service.sock: Connection refused"
+            "connect /Library/Application Support/PPVPN/run/service.sock: Connection refused"
         )));
         assert!(!is_service_down(&ClientErrorInfo::new(
             ErrorCode::ServiceUnavailable,

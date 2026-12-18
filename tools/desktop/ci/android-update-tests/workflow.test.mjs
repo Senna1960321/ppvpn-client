@@ -1,12 +1,79 @@
 // Run the actual release predicates with GitHub's expression implementation.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { data, Evaluator, Lexer, Parser } from "@actions/expressions";
 import { truthy } from "@actions/expressions/result";
 import { parse } from "yaml";
 
 const { jobs } = parse(readFileSync(new URL("../../../../.github/workflows/release.yml", import.meta.url), "utf8"));
+
+test("the shared release counter accepts padded decimal offsets and rejects overflow", t => {
+  const directory = mkdtempSync(join(tmpdir(), "release-counter-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const script = jobs.prepare.steps.find(step => step.id === "resolve").run;
+  for (const [offset, expected] of [
+    ["0", 1], ["0100", 101], ["008", 9], ["00065534", 65535],
+    ["065535", null], ["18446744073709551617", null], ["-1", null], ["1x", null],
+  ]) {
+    const output = join(directory, "output");
+    rmSync(output, { force: true });
+    const result = spawnSync("bash", ["-e", "-c", script], {
+      cwd: directory, encoding: "utf8",
+      env: {
+        PATH: process.env.PATH, EVENT: "push", REHEARSAL: "false",
+        BUILD_OFFSET: offset, RUN_NUMBER: "1",
+        GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: join(directory, "summary"),
+      },
+    });
+    if (result.error) throw result.error;
+    if (expected === null) {
+      assert.equal(result.status, 1, offset);
+      assert.throws(() => readFileSync(output), { code: "ENOENT" });
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(output, "utf8").match(/^build_number=(.*)$/m)?.[1], String(expected), offset);
+    }
+  }
+});
+
+test("manual versions must round-trip through Windows file versions", t => {
+  const directory = mkdtempSync(join(tmpdir(), "release-version-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const script = jobs.prepare.steps.find(step => step.id === "resolve").run;
+  for (const channel of ["dev", "stable"]) {
+    for (const [input, expected] of [
+      ["v0.6.0", "0.6.0"], ["1.0.65535", "1.0.65535"], ["65535.65535.0", "65535.65535.0"],
+      ["00.7.1", null], ["0.07.1", null], ["1.0.01", null],
+      ["65536.0.0", null], ["0.65536.1", null], ["1.0.65536", null],
+      ["1.0.18446744073709551617", null], ["1.2.3-rc", null], ["1.2.3\n", null],
+      ["0.5.21", channel === "dev" ? "0.5.21" : null],
+    ]) {
+      const output = join(directory, "output");
+      rmSync(output, { force: true });
+      const result = spawnSync("bash", ["-e", "-c", script], {
+        cwd: directory, encoding: "utf8",
+        env: {
+          PATH: process.env.PATH, EVENT: "workflow_dispatch", CHANNEL: channel, VERSION: input,
+          REHEARSAL: String(channel === "stable"), REF_TYPE: "branch", REF_NAME: "main",
+          BUILD_OFFSET: "0", RUN_NUMBER: "1", GITHUB_OUTPUT: output,
+          GITHUB_STEP_SUMMARY: join(directory, "summary"),
+        },
+      });
+      if (result.error) throw result.error;
+      if (expected === null) {
+        assert.equal(result.status, 1, channel + " " + input);
+        assert.throws(() => readFileSync(output), { code: "ENOENT" });
+      } else {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(readFileSync(output, "utf8").match(/^version=(.*)$/m)?.[1], expected);
+      }
+    }
+  }
+});
 
 function values() {
   const needs = Object.fromEntries(jobs["release-files"].needs.map(name => [name, { result: "success" }]));
@@ -70,6 +137,31 @@ test("APK signing requires stable approval and a pin; release publication tolera
   for (const job of ["android-apk", "release-files"]) assert.equal(enabled(job, values(), true), false, job);
 });
 
+test("stable releases and rehearsals check the website's download plan before publication", () => {
+  const job = jobs["release-files"];
+  const collect = job.steps.findIndex(step => step.name === "Collect");
+  const plan = job.steps.findIndex(step => step.run?.includes("upload-downloads.sh"));
+  const sums = job.steps.findIndex(step => step.name === "SHA256SUMS");
+  assert.ok(collect >= 0 && collect < plan && plan < sums, "check collected files before sealing the release");
+  const step = job.steps[plan];
+  assert.equal(step.run.trim(), "tools/desktop/ci/upload-downloads.sh --plan release");
+  assert.equal(step.if, undefined);
+  assert.equal(step["continue-on-error"], undefined);
+  const env = { ...job.env, ...step.env };
+  for (const key of ["VERSION", "BUILD", "CHANNEL"]) {
+    assert.ok(env[key], key);
+    assert.equal(env[key], jobs["downloads-deploy"].env[key]);
+    assert.equal(env[key], jobs["downloads-check"].env[key]);
+  }
+  for (const channel of ["stable", "dev", "site", ""]) {
+    for (const rehearsal of [false, true]) {
+      const context = values();
+      context.inputs = { channel, rehearsal };
+      assert.equal(enabled("release-files", context), channel === "stable");
+    }
+  }
+});
+
 function transitiveDependencies(job, seen = new Set()) {
   const raw = jobs[job].needs ?? [];
   const direct = Array.isArray(raw) ? raw : [raw];
@@ -81,6 +173,20 @@ function transitiveDependencies(job, seen = new Set()) {
   }
   return seen;
 }
+
+test("only the current website APK and its metadata enter the artifact", () => {
+  const output = jobs["android-apk"].steps.find(step => step.with?.name === "android-apk");
+  const env = { PPVPN_VERSION: "0.7.12", PPVPN_BUILD_NUMBER: "311" };
+  const context = JSON.parse(JSON.stringify({ env }), data.reviver);
+  const paths = output.with.path.trim().replace(/\$\{\{([^}]+)\}\}/g, (_, source) => {
+    const expression = new Parser(new Lexer(source.trim()).lex().tokens, ["env"], []).parse();
+    return new Evaluator(expression, context).evaluate().value;
+  });
+  assert.deepEqual(paths.split("\n").sort(), [
+    "dist/android/PPVPN-0.7.12-311-android.apk",
+    "dist/android/release-meta-android-apk.json",
+  ]);
+});
 
 function runsInActions(job, context, cancelled = false) {
   // GitHub Actions injects `success() && (...)` whenever `if:` is omitted or
@@ -206,4 +312,69 @@ test("Linux GUI packaging jobs are retired while cli-linux archives remain requi
   assert.equal(jobs["release-files"].needs.includes("cli-linux"), true, "release-files must require cli-linux");
   const targets = jobs["cli-linux"].strategy.matrix.include.map(entry => entry.target);
   assert.deepEqual(targets, ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]);
+});
+
+test("only a deliberate stable rollback enables deployment downgrades", () => {
+  for (const job of ["site-deploy", "site-check", "downloads-deploy", "downloads-check"]) {
+    const source = jobs[job].env.ALLOW_DOWNGRADE.replace(/^\$\{\{\s*/, "").replace(/\s*\}\}$/, "");
+    const expression = new Parser(new Lexer(source).lex().tokens, ["inputs"], []).parse();
+    for (const channel of ["site", "stable"]) {
+      for (const allow_downgrade of [false, true]) {
+        const context = JSON.parse(JSON.stringify({ inputs: { channel, allow_downgrade } }), data.reviver);
+        assert.equal(truthy(new Evaluator(expression, context).evaluate()),
+          channel === "stable" && allow_downgrade, job);
+      }
+    }
+  }
+});
+
+test("site rebuild requires the highest stable version across a complete release listing", t => {
+  const directory = mkdtempSync(join(tmpdir(), "site-releases-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const script = jobs.site.steps.find(step => step.name === "The stable releases, newest first").run;
+  // Run the workflow's actual jq filter on the requested range of releases.
+  writeFileSync(join(directory, "gh"), `#!/bin/bash
+set -eu
+limit=100
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --limit) shift; limit="$1" ;;
+    --paginate) limit=1000 ;;
+    --jq) shift; query="$1" ;;
+  esac
+  shift
+done
+jq -r --argjson limit "$limit" ".[:\\$limit] | ($query)" releases.json
+[ "$FAIL" = false ]
+`, { mode: 0o755 });
+  function select(releases, fail = false) {
+    rmSync(join(directory, "tags"), { force: true });
+    writeFileSync(join(directory, "releases.json"), JSON.stringify(releases));
+    const result = spawnSync("bash", ["-e", "-c", script], {
+      cwd: directory, encoding: "utf8",
+      env: {
+        PATH: directory + ":" + process.env.PATH, FAIL: String(fail),
+        GITHUB_REPOSITORY: "test/test", SITE_BASE: "https://site.example.com",
+      },
+    });
+    if (result.error) throw result.error;
+    return result;
+  }
+  const ignored = [
+    { tag_name: "v0.5.21" }, { tag_name: "v2.0.0-rc" },
+    { tag_name: "v3.0.0", draft: true }, { tag_name: "v4.0.0", prerelease: true },
+  ];
+  const releases = [
+    { tag_name: "v0.9.2" }, ...ignored,
+    ...Array.from({ length: 195 }, (_, i) => ({ tag_name: "v1.2." + i, draft: true })),
+    { tag_name: "v0.10.1" },
+  ];
+  const result = select(releases);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(join(directory, "tags"), "utf8"), "v0.10.1\n");
+  assert.notEqual(select(ignored).status, 0);
+  const nextMajor = select([{ tag_name: "v1.0.0" }, { tag_name: "v0.12.3" }]);
+  assert.equal(nextMajor.status, 0, nextMajor.stderr);
+  assert.equal(readFileSync(join(directory, "tags"), "utf8"), "v1.0.0\n");
+  assert.notEqual(select(releases.slice(0, 1), true).status, 0);
 });

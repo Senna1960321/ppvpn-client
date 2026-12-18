@@ -365,17 +365,43 @@ Function LaunchApp
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE}"'
 FunctionEnd
 
-; The push agent runs while the user is signed in to the app, which it records
-; in the Run value (the app writes it, the agent or a sign-out removes it).
-; Bring it back after an upgrade stopped it, as the user, like the app.
-Function LaunchAgentIfEnabled
+; Registers the optional External-Location Sparse MSIX package for the
+; installing interactive user on Windows 10 2004+ (build >= 19041). Skips
+; SYSTEM and /SERVICEUPDATE runs and never blocks installation on LTSC/Server.
+Function RegisterSparsePackage
   ${IfThen} $ServiceUpdate == 1 ${|} Return ${|}
-  ReadRegStr $0 HKCU "${RUN_KEY}" "${AGENT_RUN_VALUE}"
-  ${If} $0 != ""
-  ${AndIf} ${FileExists} "$INSTDIR\${AGENT_EXE}"
-    DetailPrint "$(StartingAgent)"
-    Exec '"$WINDIR\explorer.exe" "$INSTDIR\${AGENT_EXE}"'
+  ${IfNot} ${FileExists} "$INSTDIR\PPVPN.msix"
+    Return
   ${EndIf}
+  ${WinVerGetBuild} $0
+  ${If} $0 < 19041
+    DetailPrint "Windows build $0 < 19041: skipping sparse MSIX registration"
+    Return
+  ${EndIf}
+  DetailPrint "Registering Windows notification identity..."
+  nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18') { exit 0 }; Add-AppxPackage -Path '$INSTDIR\PPVPN.msix' -ExternalLocation '$INSTDIR' -ErrorAction Stop } catch { Write-Output ('sparse package registration skipped: ' + $$_); exit 0 }"`
+  Pop $0
+FunctionEnd
+
+; Unregisters only the exact External-Location Sparse MSIX package recorded by
+; this install (sparse-package-name.txt). Skips SYSTEM and never blocks uninstall.
+Function un.RemoveSparsePackage
+  ${IfNot} ${FileExists} "$INSTDIR\sparse-package-name.txt"
+    Return
+  ${EndIf}
+  DetailPrint "Removing Windows notification identity..."
+  nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18') { exit 0 }; $$name = (Get-Content -LiteralPath '$INSTDIR\sparse-package-name.txt' -ErrorAction Stop | Select-Object -First 1).Trim(); if ($$name) { Get-AppxPackage -Name $$name -ErrorAction SilentlyContinue | Where-Object { $$_.Name -eq $$name } | Remove-AppxPackage -ErrorAction Stop } } catch { Write-Output ('sparse package removal skipped: ' + $$_); exit 0 }"`
+  Pop $0
+FunctionEnd
+
+; Removes legacy self-hosted push-agent autostart and state files on upgrade.
+Function CleanupLegacyPushAgent
+  DeleteRegValue HKCU "${RUN_KEY}" "${AGENT_RUN_VALUE}"
+  SetShellVarContext current
+  Delete "$LOCALAPPDATA\PPVPN\push-agent.json"
+  Delete "$LOCALAPPDATA\PPVPN\push-agent-cursor.json"
+  Delete "$LOCALAPPDATA\PPVPN\push-agent-shown.json"
+  SetShellVarContext all
 FunctionEnd
 
 ; ─────────────────────────────── install ───────────────────────────────
@@ -484,7 +510,6 @@ Section "PPVPN" SecMain
       ${EndIf}
       nsExec::ExecToLog '"$INSTDIR\ppvpn-service-install.exe"'
       Pop $0
-      Call LaunchAgentIfEnabled
       ${If} ${Silent}
       ${AndIf} $AppWasRunning == 1
         Call LaunchApp
@@ -552,9 +577,10 @@ Section "PPVPN" SecMain
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKLM "${UNINST_KEY}" "EstimatedSize" "$0"
 
-  ; 6. The push agent comes back when the user had it (signed in); silent upgrades
-  ; (auto-update) bring the app back if it was running.
-  Call LaunchAgentIfEnabled
+  ; 6. Clean up legacy push-agent autostart/state, register optional Sparse MSIX
+  ; identity for WNS, and relaunch the app after silent upgrades.
+  Call CleanupLegacyPushAgent
+  Call RegisterSparsePackage
   ${If} ${Silent}
   ${AndIf} $AppWasRunning == 1
     Call LaunchApp
@@ -598,6 +624,7 @@ FunctionEnd
 Section "Uninstall"
   Call un.StopApp
   Call un.StopAgent
+  Call un.RemoveSparsePackage
 
   DetailPrint "$(RemovingService)"
   ${If} ${FileExists} "$INSTDIR\ppvpn-service-uninstall.exe"

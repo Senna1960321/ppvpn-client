@@ -25,6 +25,8 @@ class PhoneMessagesPage extends StatefulWidget {
 
 class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   MessagesState get messages => widget.app.messages;
+  late final int _session;
+
   @override
   void initState() {
     super.initState();
@@ -34,6 +36,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
       unawaited(messages.reload());
     }
     messages.openRequests.addListener(_requested);
+    _session = messages.session.value;
     WidgetsBinding.instance.addPostFrameCallback((_) => _requested());
   }
 
@@ -59,19 +62,20 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
 
   void _requested() => unawaited(_openRequested());
   Future<void> _openRequested() async {
+    if (!mounted || _session != messages.session.value) return;
     final request = messages.takeOpen();
     if (request == null) return;
     final index = request.messageId == null
         ? null
         : await messages.locate(request.messageId!);
-    if (!mounted) return;
-    _open(
-      index == null ? request.push : messages.view.value.items[index],
-      readOnly: index == null,
-    );
+    if (!mounted || _session != messages.session.value) return;
+    final target = index == null ? request.push : messages.view.value.items[index];
+    if (target == null) return;
+    _open(target, readOnly: index == null);
   }
 
   void _open(rust.UiMessage message, {bool readOnly = false}) {
+    if (!mounted || _session != messages.session.value) return;
     if (!readOnly) unawaited(messages.setRead(message, true));
     unawaited(
       pushPhonePage<void>(
@@ -81,6 +85,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
           messages: messages,
           readOnly: readOnly,
         ),
+        session: messages.session,
       ),
     );
   }
@@ -105,8 +110,8 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
             CupertinoSliverRefreshControl(onRefresh: messages.reload),
             SliverPadding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-              sliver: SliverToBoxAdapter(
-                child: ValueListenableBuilder(
+              sliver: _inboxHeader(
+                ValueListenableBuilder(
                   valueListenable: widget.app.snapshot,
                   builder: (context, snapshot, _) {
                     final unread = widget.app.fixed
@@ -167,6 +172,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
                     return Padding(
                       padding: const EdgeInsets.only(bottom: 8),
                       child: Pressable(
+                        key: ValueKey(message.id),
                         label: message.title,
                         onPress: () => _open(message),
                         radius: Tokens.phoneCardRadius,
@@ -274,7 +280,16 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   );
 }
 
-class _MessageDetail extends StatelessWidget {
+// A pushed route sits outside the tab shell's text scaling limit. Apply
+// the same limit to the fixed-height header controls only.
+Widget _inboxHeader(Widget child) => SliverToBoxAdapter(
+  child: MediaQuery.withClampedTextScaling(
+    maxScaleFactor: Tokens.phoneTextMax,
+    child: child,
+  ),
+);
+
+class _MessageDetail extends StatefulWidget {
   const _MessageDetail({
     required this.message,
     required this.messages,
@@ -283,8 +298,46 @@ class _MessageDetail extends StatelessWidget {
   final bool readOnly;
   final rust.UiMessage message;
   final MessagesState messages;
+
+  @override
+  State<_MessageDetail> createState() => _MessageDetailState();
+}
+
+class _MessageDetailState extends State<_MessageDetail> {
+  late rust.UiMessage _latest = widget.message;
+  bool _present = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // A push may share an ID with an unrelated inbox item.
+    if (widget.readOnly) return;
+    _syncRow();
+    widget.messages.view.addListener(_changed);
+  }
+
+  @override
+  void dispose() {
+    if (!widget.readOnly) widget.messages.view.removeListener(_changed);
+    super.dispose();
+  }
+
+  void _changed() => setState(_syncRow);
+
+  void _syncRow() {
+    // A refresh may move this row off the first page. Retain the latest
+    // text, but offer inbox actions only while the row is available.
+    final items = widget.messages.view.value.items;
+    final row = items.where((item) => item.id == widget.message.id).firstOrNull;
+    _present = row != null;
+    if (row != null) _latest = row;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final message = _latest;
+    final messages = widget.messages;
+    final readOnly = widget.readOnly;
     final t = Tokens.of(context);
     final s = S.current;
     final date = DateTime.tryParse(message.createdAt)?.toLocal();
@@ -311,28 +364,30 @@ class _MessageDetail extends StatelessWidget {
             style: t.phoneBody.copyWith(height: 1.6),
           ),
           const SizedBox(height: 28),
-          if (message.deepLink != null && canOpenUrl(message.deepLink!))
+          if ((readOnly || _present) &&
+              message.deepLink != null &&
+              canOpenUrl(message.deepLink!))
             Button(
+              key: ValueKey(message.deepLink),
               kind: ButtonKind.primary,
               label: s('viewDetails'),
-              onPress: () => messages.openLink(message),
+              onPress: () {
+                if ((readOnly || _present) &&
+                    message.deepLink == _latest.deepLink) {
+                  messages.openLink(message, readOnly: readOnly);
+                }
+              },
             ),
           const SizedBox(height: 8),
-          ValueListenableBuilder(
-            valueListenable: messages.view,
-            builder: (context, view, _) {
-              final current = view.items
-                  .where((m) => m.id == message.id)
-                  .firstOrNull;
-              if (readOnly || current == null) return const SizedBox.shrink();
-              return Button(
-                kind: ButtonKind.text,
-                label: s(current.read ? 'markUnread' : 'markRead'),
-                onPress: () =>
-                    unawaited(messages.setRead(current, !current.read)),
-              );
-            },
-          ),
+          if (_present)
+            Button(
+              kind: ButtonKind.text,
+              label: s(message.read ? 'markUnread' : 'markRead'),
+              onPress: () {
+                if (_present)
+                  unawaited(messages.setRead(_latest, !message.read));
+              },
+            ),
         ],
       ),
     );

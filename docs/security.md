@@ -59,14 +59,6 @@ Profile 可能由宿主暂存以完成进程间交接，但这属于宿主责任
   `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE`（及 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`）
   打开命名管道句柄，不请求隐式包含 `FILE_CREATE_PIPE_INSTANCE` 的 `GENERIC_WRITE`，确保开启 UAC 的非提权标准用户令牌正常通信；
   打开句柄后通过 `GetSecurityInfo`（`SE_KERNEL_OBJECT`）校验内核对象所有者 SID 必须为 `LocalSystem` 或 `Administrators`，不满足即拒绝发送业务载荷。
-- Linux 特权服务认客户端与服务沙箱（`crates/service/src/{ipc.rs,install.rs}`）：用 `SO_PEERCRED` 取连接端 PID 与 UID，
-  要求对端挂载命名空间（`/proc/<pid>/ns/mnt`）与宿主机初始挂载命名空间（`/proc/1/ns/mnt`）或服务自身特权挂载命名空间一致，
-  阻断非特权 `CLONE_NEWUSER | CLONE_NEWNS` 绑定挂载欺骗；执行路径必须为 `/usr/lib/ppvpn/ppvpn`，未替换时校核
-  `/proc/<pid>/exe` 与宿主机 `/usr/lib/ppvpn/ppvpn` 的 `(dev, ino)` 相等且归属 `root`、其他用户不可写，包原地升级后带
-  `" (deleted)"` 后缀的旧客户端进程仅允许查询、续租或断开其既有活跃会话，禁止新建连接。`ppvpn-service.service` 启用
-  `NoNewPrivileges=yes`、`RestrictSUIDSGID=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、
-  `ProtectKernelModules=yes`、`ProtectKernelLogs=yes`、`ProtectControlGroups=yes` 及最小
-  `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE`。
 - macOS 的应用包属于用户（拖进「应用程序」的安装如此，.pkg 安装也由 postinstall 交给用户，见下），用户身份的代码
   能改动包里的文件。所以以 root 运行的东西都先核对签名：
   - 应用请求管理员授权时，root 的 shell 先把 `ppvpn-service-install`/`ppvpn-service-uninstall`（安装时连同
@@ -190,8 +182,9 @@ TUN 只看到 IP 包：不嗅探就拿不到域名，Profile 的域名规则全�
   `fde2:ec40:9312:c7fd::/126`），这些流量在系统路由层就不进入隧道。私网这一项是 #317 加的：Linux 上只要
   有排除，2091 表里就没有默认路由，排在主表之前的 `lookup 2091 suppress_prefixlength 0` 会接下所有目的
   地址，局域网主机连进来（例如 SSH）的回包就进了隧道。排除后私网目的地址回落到主表，从原网卡出去；路由
-  规则里私网本来就直连（上一条），行为不变。仍未覆盖：用公网地址段的局域网、全局 IPv6 的局域网，以及从
-  公网连进本机的连接，它们的回包仍会进隧道，要靠连接标记（connmark）解决。
+  规则里私网本来就直连（上一条），行为不变。Linux 使用 conntrack 区分连接方向。从隧道及回环以外的网卡进入本机的未标记连接，其本地回包若原本将进入 TUN，
+  通过优先级 9090 的精确标记规则重新走主路由表。公网 IPv4 和全局 IPv6 都适用，本机主动发起的连接仍按原规则路由。
+  连接与数据包使用预留标记 `0x50505250`，已有防火墙标记优先。连接标记随 conntrack 条目到期。内核需要 nftables 和 conntrack。IPv4 严格反向路径过滤（`rp_filter=1`）仍可能在连接到达本机前丢包。
   sing-tun 在三个平台上都以“从隧道路由范围中减去”实现排除，排除的地址回落到系统主路由表：macOS、
   Linux 上结果确定。Windows 的 WFP（`strict_route`）只放行核心进程与隧道网卡、拦截其他网卡的 53
   端口，不拦截组播；但 Windows 会给每块网卡（含 Wintun）自动加 `224.0.0.0/4` 与

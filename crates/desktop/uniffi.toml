@@ -1,5 +1,0 @@
-[bindings.swift]
-# The C module is PPVPNClientFFI, matching the dynamic framework that
-# scripts/build-apple.sh wraps the library in.
-ffi_module_name = "PPVPNClientFFI"
-ffi_module_filename = "PPVPNClientFFI"

@@ -566,9 +566,9 @@ impl Engine {
         self.inner.log.receiver()
     }
 
-    /// The default interface changed (`None`: offline). Its source is
-    /// sail's network events (E1b), not wired yet: no monitor of our own.
-    #[allow(dead_code)]
+    /// Simulates a default-interface change (`None`: offline) in tests;
+    /// live runs follow sail's network events via `on_network_change`.
+    #[cfg(test)]
     pub(crate) fn on_network(&self, interface: Option<(&str, u32)>) {
         self.inner.on_network(interface);
     }

@@ -8,9 +8,6 @@
 //! - Windows: the WinINet values under `HKCU\…\Internet Settings`
 //!   (`ProxyEnable`, `ProxyServer`, `ProxyOverride`; switched off while the
 //!   others change), then `InternetSetOption(SETTINGS_CHANGED, REFRESH)`.
-//! - Linux: `gsettings org.gnome.system.proxy` (keys that were at their
-//!   default are reset on restore) and, when present, `kwriteconfig6/5`
-//!   (KDE `kioslaverc`).
 //!
 //! The writer returns the previous settings as an opaque JSON value; the
 //! caller persists it before applying and hands it back to `restore`.
@@ -20,19 +17,11 @@ use std::sync::Arc;
 use serde_json::Value;
 
 /// Hosts that never go through the proxy.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const BYPASS: &[&str] = &["localhost", "127.0.0.1", "::1", "*.local"];
 /// Private IPv4 ranges, for OSes that accept CIDR / wildcard entries.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const PRIVATE_RANGES: &[&str] = &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
-
-/// KDE `NoProxyFor`: the same hosts and private ranges as GNOME's
-/// `ignore-hosts` (KIO accepts CIDR), comma-separated.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn kde_no_proxy_for() -> String {
-    let hosts: Vec<&str> = BYPASS.iter().chain(PRIVATE_RANGES).copied().collect();
-    hosts.join(",")
-}
 
 /// Reads, applies and restores the OS system-proxy settings. Blocking; call
 /// from `spawn_blocking`.
@@ -136,38 +125,7 @@ pub(crate) fn active_proxies(saved: &Value) -> Vec<(String, u16)> {
             .filter_map(host_port)
             .collect();
     }
-    let mut found = Vec::new();
-    if let Some(linux) = saved.get("linux") {
-        let gnome = &linux["gnome"];
-        let manual = gnome["org.gnome.system.proxy mode"]
-            .as_str()
-            .is_some_and(|mode| mode.contains("manual"));
-        if manual {
-            for scheme in ["http", "https", "socks"] {
-                let host = gnome[format!("org.gnome.system.proxy.{scheme} host")]
-                    .as_str()
-                    .unwrap_or_default()
-                    .trim_matches('\'');
-                let port = gnome[format!("org.gnome.system.proxy.{scheme} port")]
-                    .as_str()
-                    .and_then(|port| port.trim().parse::<u16>().ok())
-                    .unwrap_or(0);
-                if !host.is_empty() && port > 0 {
-                    found.push((host.to_string(), port));
-                }
-            }
-        }
-        let kde = &linux["kde"];
-        if kde["ProxyType"].as_str() == Some("1") {
-            found.extend(
-                ["httpProxy", "httpsProxy", "socksProxy"]
-                    .iter()
-                    .filter_map(|key| kde[*key].as_str())
-                    .filter_map(host_port),
-            );
-        }
-    }
-    found
+    Vec::new()
 }
 
 /// Whether `host` is this machine.
@@ -206,20 +164,8 @@ pub(crate) fn switch_off(saved: &Value, port: u16) -> Value {
                 }
             }
         }
-    } else if saved.get("windows").is_some() {
-        if points_here(&saved) {
-            saved["windows"]["ProxyEnable"] = Value::from("0x0");
-        }
-    } else if saved.get("linux").is_some() {
-        // GNOME and KDE each have one switch for all their schemes.
-        let gnome = serde_json::json!({"linux": {"gnome": saved["linux"]["gnome"]}});
-        if points_here(&gnome) {
-            saved["linux"]["gnome"]["org.gnome.system.proxy mode"] = Value::from("'none'");
-        }
-        let kde = serde_json::json!({"linux": {"kde": saved["linux"]["kde"]}});
-        if points_here(&kde) {
-            saved["linux"]["kde"]["ProxyType"] = Value::from("0");
-        }
+    } else if saved.get("windows").is_some() && points_here(&saved) {
+        saved["windows"]["ProxyEnable"] = Value::from("0x0");
     }
     saved
 }
@@ -229,7 +175,7 @@ pub(crate) fn platform_writer() -> Arc<dyn SystemProxyWriter> {
     Arc::new(os::OsWriter)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", windows))]
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
     let mut command = std::process::Command::new(program);
     command.args(args);
@@ -618,284 +564,7 @@ mod os {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Linux (GNOME, KDE)
-// ---------------------------------------------------------------------------
-
-/// The GNOME `gsettings` snapshot and restore, run by the Linux writer
-/// through a `gsettings` runner so they are testable on any OS.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) mod gnome {
-    use serde_json::{json, Map, Value};
-
-    use super::{BYPASS, PRIVATE_RANGES};
-
-    pub(crate) const KEYS: &[(&str, &str)] = &[
-        ("org.gnome.system.proxy", "mode"),
-        ("org.gnome.system.proxy", "ignore-hosts"),
-        ("org.gnome.system.proxy.http", "host"),
-        ("org.gnome.system.proxy.http", "port"),
-        ("org.gnome.system.proxy.https", "host"),
-        ("org.gnome.system.proxy.https", "port"),
-        ("org.gnome.system.proxy.socks", "host"),
-        ("org.gnome.system.proxy.socks", "port"),
-    ];
-
-    /// `ignore-hosts` while connected.
-    pub(crate) fn ignore_hosts() -> String {
-        let hosts: Vec<String> = BYPASS
-            .iter()
-            .chain(PRIVATE_RANGES)
-            .map(|host| format!("'{host}'"))
-            .collect();
-        format!("[{}]", hosts.join(", "))
-    }
-
-    /// The backup's `gnome` (`"<schema> <key>"` → `gsettings get` output)
-    /// and `gnome_defaults` (the keys whose value was the schema default,
-    /// which restore resets instead of writing).
-    ///
-    /// `get` is `gsettings get`; `default` the schema default in the same
-    /// format (`None` when unknown: the key is then written back as is).
-    pub(crate) fn snapshot(
-        mut get: impl FnMut(&str, &str) -> Result<String, String>,
-        mut default: impl FnMut(&str, &str) -> Option<String>,
-    ) -> Result<(Value, Value), String> {
-        let mut values = Map::new();
-        let mut defaults = Vec::new();
-        for (schema, key) in KEYS {
-            let value = get(schema, key)?.trim().to_string();
-            let name = format!("{schema} {key}");
-            if default(schema, key).is_some_and(|default| default.trim() == value) {
-                defaults.push(json!(name));
-            }
-            values.insert(name, json!(value));
-        }
-        Ok((Value::Object(values), Value::Array(defaults)))
-    }
-
-    /// Puts `gnome` back through `gsettings` (called with its arguments),
-    /// mode last so the proxy switches off only once the values are back.
-    /// Keys listed in `defaults` are reset rather than written, so no user
-    /// value equal to the default is left behind; when the reset does not
-    /// yield the saved value (a site default, another backend) the saved
-    /// value is written after all. Backups without `defaults` (earlier
-    /// builds) write every key. Returns the first error.
-    pub(crate) fn restore(
-        gnome: &Map<String, Value>,
-        defaults: Option<&Value>,
-        mut gsettings: impl FnMut(&[&str]) -> Result<String, String>,
-    ) -> Option<String> {
-        let is_default = |key: &str| {
-            defaults
-                .and_then(Value::as_array)
-                .is_some_and(|keys| keys.iter().any(|item| item.as_str() == Some(key)))
-        };
-        let mut entries: Vec<(&String, &Value)> = gnome.iter().collect();
-        entries.sort_by_key(|(key, _)| key.ends_with(" mode"));
-        let mut first_error = None;
-        for (key, value) in entries {
-            let Some((schema, name)) = key.split_once(' ') else {
-                continue;
-            };
-            let Some(value) = value.as_str().filter(|value| !value.is_empty()) else {
-                continue;
-            };
-            if is_default(key)
-                && gsettings(&["reset", schema, name]).is_ok()
-                && gsettings(&["get", schema, name]).is_ok_and(|now| now.trim() == value)
-            {
-                continue;
-            }
-            if let Err(error) = gsettings(&["set", schema, name, value]) {
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod os {
-    use super::{gnome, run, SystemProxyWriter};
-    use serde_json::{json, Map, Value};
-
-    const KDE_KEYS: &[&str] = &[
-        "ProxyType",
-        "httpProxy",
-        "httpsProxy",
-        "socksProxy",
-        "NoProxyFor",
-    ];
-
-    pub(crate) struct OsWriter;
-
-    fn has(program: &str) -> bool {
-        std::process::Command::new(program)
-            .arg("--help")
-            .output()
-            .is_ok()
-    }
-
-    fn kde_tools() -> Option<(&'static str, &'static str)> {
-        [
-            ("kreadconfig6", "kwriteconfig6"),
-            ("kreadconfig5", "kwriteconfig5"),
-        ]
-        .into_iter()
-        .find(|(_, write)| has(write))
-    }
-
-    fn kde_args(key: &str) -> [&str; 6] {
-        [
-            "--file",
-            "kioslaverc",
-            "--group",
-            "Proxy Settings",
-            "--key",
-            key,
-        ]
-    }
-
-    /// The schema default of `schema key`, as `gsettings get` prints it:
-    /// the in-memory backend holds no user values.
-    fn schema_default(schema: &str, key: &str) -> Option<String> {
-        let output = std::process::Command::new("gsettings")
-            .args(["get", schema, key])
-            .env("GSETTINGS_BACKEND", "memory")
-            .output()
-            .ok()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        (output.status.success() && !stdout.contains("** Error")).then(|| stdout.trim().to_string())
-    }
-
-    fn kde_reparse() {
-        let _ = run(
-            "dbus-send",
-            &[
-                "--type=signal",
-                "/KIO/Scheduler",
-                "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
-                "string:",
-            ],
-        );
-    }
-
-    impl SystemProxyWriter for OsWriter {
-        fn snapshot(&self) -> Result<Value, String> {
-            let (gnome, gnome_defaults) = if has("gsettings") {
-                gnome::snapshot(
-                    |schema, key| run("gsettings", &["get", schema, key]),
-                    schema_default,
-                )?
-            } else {
-                (Value::Null, Value::Null)
-            };
-            let kde = match kde_tools() {
-                Some((read, _)) => {
-                    let mut values = Map::new();
-                    for key in KDE_KEYS {
-                        let value = run(read, &kde_args(key)).unwrap_or_default();
-                        values.insert((*key).to_string(), json!(value.trim()));
-                    }
-                    Value::Object(values)
-                }
-                None => Value::Null,
-            };
-            if gnome.is_null() && kde.is_null() {
-                return Err(
-                    "NO_DESKTOP_PROXY_SETTINGS: neither gsettings nor kwriteconfig found"
-                        .to_string(),
-                );
-            }
-            Ok(json!({ "linux": {
-                "gnome": gnome,
-                "gnome_defaults": gnome_defaults,
-                "kde": kde,
-            } }))
-        }
-
-        fn apply(&self, host: &str, port: u16) -> Result<(), String> {
-            let port_text = port.to_string();
-            let mut applied = false;
-            if has("gsettings") {
-                for scheme in ["http", "https", "socks"] {
-                    let schema = format!("org.gnome.system.proxy.{scheme}");
-                    run("gsettings", &["set", &schema, "host", &format!("'{host}'")])?;
-                    run("gsettings", &["set", &schema, "port", &port_text])?;
-                }
-                run(
-                    "gsettings",
-                    &[
-                        "set",
-                        "org.gnome.system.proxy",
-                        "ignore-hosts",
-                        &gnome::ignore_hosts(),
-                    ],
-                )?;
-                run(
-                    "gsettings",
-                    &["set", "org.gnome.system.proxy", "mode", "'manual'"],
-                )?;
-                applied = true;
-            }
-            if let Some((_, write)) = kde_tools() {
-                let set = |key: &str, value: &str| -> Result<(), String> {
-                    let mut args: Vec<&str> = kde_args(key).to_vec();
-                    args.push(value);
-                    run(write, &args).map(|_| ())
-                };
-                set("httpProxy", &format!("http://{host} {port}"))?;
-                set("httpsProxy", &format!("http://{host} {port}"))?;
-                set("socksProxy", &format!("socks://{host} {port}"))?;
-                set("NoProxyFor", &super::kde_no_proxy_for())?;
-                set("ProxyType", "1")?;
-                kde_reparse();
-                applied = true;
-            }
-            if applied {
-                Ok(())
-            } else {
-                Err("NO_DESKTOP_PROXY_SETTINGS: neither gsettings nor kwriteconfig found".into())
-            }
-        }
-
-        fn restore(&self, saved: &Value) -> Result<(), String> {
-            let Some(saved) = saved.get("linux") else {
-                return Ok(());
-            };
-            let mut first_error = None;
-            if let Some(values) = saved["gnome"].as_object() {
-                let defaults = saved.get("gnome_defaults");
-                if let Some(error) = gnome::restore(values, defaults, |args| run("gsettings", args))
-                {
-                    first_error.get_or_insert(error);
-                }
-            }
-            if let (Some(kde), Some((_, write))) = (saved["kde"].as_object(), kde_tools()) {
-                // ProxyType last, as on apply.
-                let mut entries: Vec<(&String, &Value)> = kde.iter().collect();
-                entries.sort_by_key(|(key, _)| key.as_str() == "ProxyType");
-                for (key, value) in entries {
-                    let value = value.as_str().unwrap_or_default();
-                    let mut args: Vec<&str> = kde_args(key).to_vec();
-                    if value.is_empty() {
-                        args.push("--delete");
-                    } else {
-                        args.push(value);
-                    }
-                    if let Err(error) = run(write, &args) {
-                        first_error.get_or_insert(error);
-                    }
-                }
-                kde_reparse();
-            }
-            first_error.map_or(Ok(()), Err)
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 mod os {
     use super::SystemProxyWriter;
     use serde_json::Value;
@@ -1031,13 +700,6 @@ pub(crate) mod tests {
         let windows_off =
             json!({"windows": {"ProxyEnable": "0x0", "ProxyServer": "127.0.0.1:7890"}});
         assert_eq!(active_proxy(&windows_off), None);
-        let gnome = json!({"linux": {"gnome": {
-            "org.gnome.system.proxy mode": "'manual'",
-            "org.gnome.system.proxy.http host": "'127.0.0.1'",
-            "org.gnome.system.proxy.http port": "7897"}, "kde": null}});
-        assert_eq!(active_proxy(&gnome), Some(("127.0.0.1".into(), 7897)));
-        let kde = json!({"linux": {"gnome": null, "kde": {"ProxyType": "1", "httpProxy": "http://127.0.0.1 7890"}}});
-        assert_eq!(active_proxy(&kde), Some(("127.0.0.1".into(), 7890)));
         assert_eq!(active_proxy(&json!({"fake": "previous"})), None);
         assert!(active_proxies(&windows_off).is_empty());
         assert!(
@@ -1068,22 +730,6 @@ pub(crate) mod tests {
         let windows = json!({"windows": {"ProxyEnable": "0x1",
             "ProxyServer": "http=127.0.0.1:6152;https=127.0.0.1:6152;socks=127.0.0.1:6153"}});
         assert!(points_at(&active_proxies(&windows), "127.0.0.1", 6153));
-        let gnome = json!({"linux": {"gnome": {
-            "org.gnome.system.proxy mode": "'manual'",
-            "org.gnome.system.proxy.http host": "'127.0.0.1'",
-            "org.gnome.system.proxy.http port": "7897",
-            "org.gnome.system.proxy.socks host": "'127.0.0.1'",
-            "org.gnome.system.proxy.socks port": "51234"},
-            "kde": {"ProxyType": "1", "httpProxy": "http://127.0.0.1 7890"}}});
-        let proxies = active_proxies(&gnome);
-        assert_eq!(proxies.len(), 3);
-        assert!(points_at(&proxies, "127.0.0.1", 51234));
-        assert!(points_at(&proxies, "127.0.0.1", 7890), "KDE too");
-        let gnome_off = json!({"linux": {"gnome": {
-            "org.gnome.system.proxy mode": "'none'",
-            "org.gnome.system.proxy.http host": "'127.0.0.1'",
-            "org.gnome.system.proxy.http port": "51234"}, "kde": null}});
-        assert!(!points_at(&active_proxies(&gnome_off), "127.0.0.1", 51234));
     }
 
     #[test]
@@ -1114,28 +760,6 @@ pub(crate) mod tests {
         assert_eq!(off["windows"]["ProxyEnable"], "0x0");
         assert_eq!(off["windows"]["ProxyServer"], "127.0.0.1:7891");
         assert_eq!(switch_off(&windows, 6152), windows);
-
-        let linux = json!({"linux": {
-            "gnome": {"org.gnome.system.proxy mode": "'manual'",
-                      "org.gnome.system.proxy.http host": "'127.0.0.1'",
-                      "org.gnome.system.proxy.http port": "7891"},
-            "gnome_defaults": [],
-            "kde": {"ProxyType": "1", "httpProxy": "http://127.0.0.1 6152"}}});
-        let off = switch_off(&linux, 7891);
-        assert_eq!(
-            off["linux"]["gnome"]["org.gnome.system.proxy mode"],
-            "'none'"
-        );
-        assert_eq!(
-            off["linux"]["kde"]["ProxyType"], "1",
-            "KDE points elsewhere"
-        );
-        let off = switch_off(&linux, 6152);
-        assert_eq!(
-            off["linux"]["gnome"]["org.gnome.system.proxy mode"],
-            "'manual'"
-        );
-        assert_eq!(off["linux"]["kde"]["ProxyType"], "0");
 
         assert_eq!(
             switch_off(&json!({"fake": "previous"}), 7891),
@@ -1294,212 +918,6 @@ pub(crate) mod tests {
         assert!(result.is_err());
         assert_eq!(seen.len(), 5);
         assert_eq!(seen[3], "set ProxyEnable REG_DWORD 1");
-    }
-
-    #[test]
-    fn kde_bypasses_the_private_ranges_too() {
-        assert_eq!(
-            kde_no_proxy_for(),
-            "localhost,127.0.0.1,::1,*.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
-        );
-    }
-
-    /// A fake dconf behind `gsettings`: user values over schema defaults.
-    struct FakeGsettings {
-        defaults: std::collections::BTreeMap<String, String>,
-        user: std::collections::BTreeMap<String, String>,
-        calls: Vec<String>,
-        /// Keys whose reset lands on something else (a site default).
-        site: std::collections::BTreeMap<String, String>,
-    }
-
-    impl FakeGsettings {
-        fn new() -> Self {
-            let defaults = [
-                ("org.gnome.system.proxy mode", "'none'"),
-                (
-                    "org.gnome.system.proxy ignore-hosts",
-                    "['localhost', '127.0.0.0/8', '::1']",
-                ),
-                ("org.gnome.system.proxy.http host", "''"),
-                ("org.gnome.system.proxy.http port", "8080"),
-                ("org.gnome.system.proxy.https host", "''"),
-                ("org.gnome.system.proxy.https port", "0"),
-                ("org.gnome.system.proxy.socks host", "''"),
-                ("org.gnome.system.proxy.socks port", "0"),
-            ];
-            FakeGsettings {
-                defaults: defaults
-                    .iter()
-                    .map(|(key, value)| (key.to_string(), value.to_string()))
-                    .collect(),
-                user: Default::default(),
-                calls: Vec::new(),
-                site: Default::default(),
-            }
-        }
-
-        fn get(&self, key: &str) -> String {
-            self.user
-                .get(key)
-                .or_else(|| self.site.get(key))
-                .or_else(|| self.defaults.get(key))
-                .cloned()
-                .unwrap()
-        }
-
-        fn run(&mut self, args: &[&str]) -> Result<String, String> {
-            let key = format!("{} {}", args[1], args[2]);
-            match args[0] {
-                "get" => return Ok(format!("{}\n", self.get(&key))),
-                "set" => {
-                    self.user.insert(key, args[3].to_string());
-                }
-                "reset" => {
-                    self.user.remove(&key);
-                }
-                other => return Err(format!("unexpected {other}")),
-            }
-            self.calls.push(args.join(" "));
-            Ok(String::new())
-        }
-
-        fn snapshot(&mut self) -> Value {
-            let defaults = self.defaults.clone();
-            let (values, unset) = gnome::snapshot(
-                |schema, key| self.run(&["get", schema, key]),
-                |schema, key| defaults.get(&format!("{schema} {key}")).cloned(),
-            )
-            .unwrap();
-            serde_json::json!({ "gnome": values, "gnome_defaults": unset })
-        }
-
-        fn apply(&mut self) {
-            for scheme in ["http", "https", "socks"] {
-                let schema = format!("org.gnome.system.proxy.{scheme}");
-                self.run(&["set", &schema, "host", "'127.0.0.1'"]).unwrap();
-                self.run(&["set", &schema, "port", "7891"]).unwrap();
-            }
-            let hosts = gnome::ignore_hosts();
-            self.run(&["set", "org.gnome.system.proxy", "ignore-hosts", &hosts])
-                .unwrap();
-            self.run(&["set", "org.gnome.system.proxy", "mode", "'manual'"])
-                .unwrap();
-            self.calls.clear();
-        }
-
-        fn restore(&mut self, saved: &Value) -> Option<String> {
-            let values = saved["gnome"].as_object().unwrap().clone();
-            gnome::restore(&values, saved.get("gnome_defaults"), |args| self.run(args))
-        }
-    }
-
-    #[test]
-    fn gnome_restore_resets_what_was_default() {
-        let mut fake = FakeGsettings::new();
-        fake.user
-            .insert("org.gnome.system.proxy mode".into(), "'auto'".into());
-        fake.user
-            .insert("org.gnome.system.proxy.http host".into(), "'orig'".into());
-        // A user value equal to the default is not kept either.
-        fake.user
-            .insert("org.gnome.system.proxy.https port".into(), "0".into());
-        let saved = fake.snapshot();
-        assert_eq!(
-            saved["gnome_defaults"],
-            serde_json::json!([
-                "org.gnome.system.proxy ignore-hosts",
-                "org.gnome.system.proxy.http port",
-                "org.gnome.system.proxy.https host",
-                "org.gnome.system.proxy.https port",
-                "org.gnome.system.proxy.socks host",
-                "org.gnome.system.proxy.socks port",
-            ])
-        );
-
-        fake.apply();
-        assert_eq!(fake.restore(&saved), None);
-        assert_eq!(
-            fake.calls,
-            vec![
-                "reset org.gnome.system.proxy ignore-hosts",
-                "set org.gnome.system.proxy.http host 'orig'",
-                "reset org.gnome.system.proxy.http port",
-                "reset org.gnome.system.proxy.https host",
-                "reset org.gnome.system.proxy.https port",
-                "reset org.gnome.system.proxy.socks host",
-                "reset org.gnome.system.proxy.socks port",
-                "set org.gnome.system.proxy mode 'auto'",
-            ]
-        );
-        let user: Vec<&str> = fake.user.keys().map(String::as_str).collect();
-        assert_eq!(
-            user,
-            vec![
-                "org.gnome.system.proxy mode",
-                "org.gnome.system.proxy.http host"
-            ]
-        );
-    }
-
-    #[test]
-    fn gnome_restore_writes_the_value_when_a_reset_lands_elsewhere() {
-        let mut fake = FakeGsettings::new();
-        let saved = fake.snapshot();
-        // Reset now yields a site default instead of the saved value.
-        fake.site
-            .insert("org.gnome.system.proxy.socks port".into(), "1080".into());
-        fake.apply();
-        assert_eq!(fake.restore(&saved), None);
-        assert_eq!(
-            fake.calls.last().map(String::as_str),
-            Some("reset org.gnome.system.proxy mode")
-        );
-        assert!(fake
-            .calls
-            .contains(&"set org.gnome.system.proxy.socks port 0".to_string()));
-        assert_eq!(fake.get("org.gnome.system.proxy.socks port"), "0");
-    }
-
-    #[test]
-    fn gnome_restore_of_an_earlier_backup_writes_every_key() {
-        let mut fake = FakeGsettings::new();
-        fake.user
-            .insert("org.gnome.system.proxy mode".into(), "'auto'".into());
-        let mut saved = fake.snapshot();
-        saved.as_object_mut().unwrap().remove("gnome_defaults");
-        fake.apply();
-        assert_eq!(fake.restore(&saved), None);
-        assert_eq!(fake.calls.len(), 8);
-        assert!(fake.calls.iter().all(|call| call.starts_with("set ")));
-        assert_eq!(
-            fake.calls.last().map(String::as_str),
-            Some("set org.gnome.system.proxy mode 'auto'")
-        );
-    }
-
-    #[test]
-    fn gnome_restore_continues_past_failures() {
-        let saved = serde_json::json!({
-            "org.gnome.system.proxy mode": "'none'",
-            "org.gnome.system.proxy.http host": "'orig'",
-            "org.gnome.system.proxy.http port": "",
-        });
-        let defaults = serde_json::json!(["org.gnome.system.proxy mode"]);
-        let mut calls = Vec::new();
-        let error = gnome::restore(saved.as_object().unwrap(), Some(&defaults), |args| {
-            calls.push(args.join(" "));
-            Err(format!("boom {}", args[0]))
-        });
-        assert_eq!(error.as_deref(), Some("boom set"));
-        assert_eq!(
-            calls,
-            vec![
-                "set org.gnome.system.proxy.http host 'orig'",
-                "reset org.gnome.system.proxy mode",
-                "set org.gnome.system.proxy mode 'none'",
-            ]
-        );
     }
 
     #[cfg(target_os = "macos")]

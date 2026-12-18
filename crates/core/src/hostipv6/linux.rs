@@ -1,6 +1,8 @@
 //! Linux: the disable_ipv6 sysctls, /proc/net/if_inet6 and
 //! /proc/net/ipv6_route.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use std::collections::HashSet;
 use std::io;
 use std::net::Ipv6Addr;
@@ -15,7 +17,6 @@ use super::global_unicast;
 /// ipv6.disable=1.
 pub(crate) const DISABLE_IPV6_ALL_FILE: &str = "/proc/sys/net/ipv6/conf/all/disable_ipv6";
 pub(crate) const DISABLE_IPV6_DEFAULT_FILE: &str = "/proc/sys/net/ipv6/conf/default/disable_ipv6";
-pub(crate) const DISABLE_IPV6_FILES: [&str; 2] = [DISABLE_IPV6_ALL_FILE, DISABLE_IPV6_DEFAULT_FILE];
 pub(crate) const IF_INET6_FILE: &str = "/proc/net/if_inet6";
 pub(crate) const IPV6_ROUTE_FILE: &str = "/proc/net/ipv6_route";
 

@@ -158,7 +158,7 @@ await_change() { # interface, previous count of its changes, what changed
 # The change is logged from the front's interface monitor; dns-local (and
 # direct dials) follow the kernel's own monitor, which on Go core 0.5.21 can
 # lag by seconds while network events keep coming (each restarts sing-tun's
-# 1 s debounce; #214, docs/rust-parity.md). SWITCH_GRACE_MS > 0 (the Go
+# 1 s debounce; #214). SWITCH_GRACE_MS > 0 (the Go
 # baseline in CI) waits up to that long after the reported change for
 # dns-local to follow, and logs how long it took; 0 (the default, and the
 # requirement for the Rust core) asks the first query after the change.
