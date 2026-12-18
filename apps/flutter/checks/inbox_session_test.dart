@@ -14,6 +14,10 @@ class _InboxApi implements RustLibApi {
   final logout = Completer<void>();
   final single = Completer<void>();
   final all = Completer<void>();
+  final marked = <int>[];
+
+  @override
+  Future<void> crateApiMarkNotificationRead({required int id}) async => marked.add(id);
 
   @override
   Future<void> crateApiSignOut() => logout.future;
@@ -266,6 +270,68 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Previous fallback', skipOffstage: false), findsNothing);
       if (!desktop) expect(find.byType(PhoneSignIn), findsOneWidget);
+    });
+  }
+
+  for (final (action, target) in [
+    ('new notification', 2),
+    ('list notification', null),
+    ('choose row', 2),
+    ('back', null),
+    ('back and reopen', 2),
+    ('no interaction', 1),
+  ]) {
+    testWidgets('pending phone notification lookup: $action', (tester) async {
+      await launch(tester);
+      final page = UiMessagePage(
+        items: [
+          for (final id in [1, 2])
+            UiMessage(
+              id: id,
+              title: 'Announcement $id',
+              content: 'Body $id',
+              category: UiMessageCategory.other,
+              severity: UiMessageSeverity.normal,
+              read: false,
+              createdAt: '2026-11-08T00:00:00Z',
+            ),
+        ],
+        total: 2,
+      );
+      await load(page);
+      await tester.pumpAndSettle();
+      await app.openMobileMessage(1);
+      await tester.pump();
+      expect(app.messages.view.value.loading, isTrue);
+      switch (action) {
+        case 'new notification':
+          await app.openMobileMessage(2);
+        case 'list notification':
+          await app.openMobileMessage(null);
+        case 'choose row':
+          await tester.tap(find.text('Announcement 2'));
+        case 'back' || 'back and reopen':
+          await tester.tap(find.byType(PhoneBack));
+          await tester.pump();
+          if (action == 'back and reopen') await app.openMobileMessage(2);
+      }
+      await tester.pump();
+      api.replies.last.complete(page);
+      await tester.pumpAndSettle();
+      expect(api.marked, [if (target != null) target]);
+      if (target != null) {
+        expect(find.text('Announcement $target'), findsOneWidget);
+        await tester.tap(find.byType(PhoneBack));
+        await tester.pumpAndSettle();
+      }
+      // No stale detail should remain under the latest choice.
+      if (action == 'back') {
+        expect(find.byType(PhoneBell), findsOneWidget);
+      } else {
+        expect(find.byType(PhoneMessagesPage), findsOneWidget);
+        expect(find.text('Announcement 1'), findsOneWidget);
+        expect(find.text('Announcement 2'), findsOneWidget);
+      }
     });
   }
 

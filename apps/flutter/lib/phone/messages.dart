@@ -26,6 +26,7 @@ class PhoneMessagesPage extends StatefulWidget {
 class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   MessagesState get messages => widget.app.messages;
   late final int _session;
+  int _navigation = 0;
 
   @override
   void initState() {
@@ -45,12 +46,16 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   void _requested() => unawaited(_openRequested());
   Future<void> _openRequested() async {
     if (!mounted || _session != messages.session.value) return;
+    // During a pop the outgoing listener can still be mounted. Leave
+    // any new tap for the incoming page to take after its first frame.
+    if (ModalRoute.of(context)?.isActive == false) return;
     final request = messages.takeOpen();
     if (request == null) return;
+    final navigation = ++_navigation;
     final index = request.messageId == null
         ? null
         : await messages.locate(request.messageId!);
-    if (!mounted || _session != messages.session.value) return;
+    if (!mounted || _session != messages.session.value || navigation != _navigation) return;
     final target = index == null ? request.push : messages.view.value.items[index];
     if (target == null) return;
     _open(target, readOnly: index == null);
@@ -58,6 +63,10 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
 
   void _open(rust.UiMessage message, {bool readOnly = false}) {
     if (!mounted || _session != messages.session.value) return;
+    if (ModalRoute.of(context)?.isCurrent == false) return;
+    // A manual choice supersedes a pending lookup, even if the user
+    // returns to the list before that lookup finishes.
+    _navigation++;
     if (!readOnly) unawaited(messages.setRead(message, true));
     unawaited(
       pushPhonePage<void>(
