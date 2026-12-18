@@ -14,13 +14,12 @@
 #         workflows. For the Windows matrix leg this also includes the
 #         WinSparkle build inputs and window_manager layout hook.
 #         Outside apps/flutter/rust/ it does not set code: a
-#         change to the Flutter app's Dart, scripts or assets runs only the
-#         flutter job (and lint's sensitive check, which always runs). Its
-#         Rust bridge (apps/flutter/rust/) and push agent
-#         (apps/flutter/push-agent/) are workspace members, so they still
-#         set code for the workspace's clippy and tests. macOS and Windows
+#         Dart or asset change skips workspace clippy and tests. The Rust
+#         bridge is a workspace member, so still sets code. macOS and Windows
 #         also build test/fakenode from test/go.mod for Flutter's end-to-end
 #         checks. Those inputs alone do not affect Android or packaging.
+#   flutter_scripts  apps/flutter/scripts/ also has regression tests in
+#         the desktop job, independent of its Rust build steps.
 #   deps  Cargo.toml, Cargo.lock, rust-toolchain.toml, the shared actions or
 #         the two workflows: what the build caches are keyed on or built by.
 #         ci.yml's advisories job fails on an advisory only when it is true.
@@ -58,9 +57,9 @@
 # everything.
 set -euo pipefail
 
-all() { printf '%s=true\n' code flutter deps lock macpkg memory tunnel android; exit 0; }
+all() { printf '%s=true\n' code flutter deps lock macpkg memory tunnel android flutter_scripts; exit 0; }
 
-desktop_fixture=false
+desktop_fixture=false flutter_scripts=false
 case "${GITHUB_EVENT_NAME:-}" in
   pull_request) base=${PR_BASE_SHA:-} ;;
   push) base=${PUSH_BEFORE:-} ;;
@@ -114,6 +113,7 @@ while IFS= read -r f; do
       if [[ ${1:-} == ios ]]; then flutter=true; fi
       ;;
     apps/flutter/rust/*) flutter=true code=true ;;
+    apps/flutter/scripts/*) flutter=true flutter_scripts=true ;;
     apps/flutter/*) flutter=true ;;
     tools/desktop/ci/android-update-tests/*) android=true code=true ;;
     crates/desktop/* | crates/engine-host/* | crates/service/* | tools/desktop/cargo-target-dir.sh) flutter=true code=true ;;
@@ -131,6 +131,7 @@ done <<<"$files"
 if [[ $flutter == true || $tunnel == true ]]; then android=true; fi
 if [[ ${1:-} == Windows && $windows_flutter == true ]]; then flutter=true; fi
 echo "code=$code"
+echo "flutter_scripts=$flutter_scripts"
 # Keep the desktop-only fixture out of the Android decision below.
 if [[ $desktop_fixture == true ]]; then
   echo "flutter=true"

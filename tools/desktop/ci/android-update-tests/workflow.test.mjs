@@ -378,3 +378,16 @@ jq -r --argjson limit "$limit" ".[:\\$limit] | ($query)" releases.json
   assert.equal(readFileSync(join(directory, "tags"), "utf8"), "v1.0.0\n");
   assert.notEqual(select(releases.slice(0, 1), true).status, 0);
 });
+
+test("desktop script regressions also run on Flutter script changes alone", () => {
+  const { jobs: ci } = parse(readFileSync(new URL("../../../../.github/workflows/ci.yml", import.meta.url), "utf8"));
+  const check = ci.desktop.steps.find(step => step.name === "Check scripts");
+  const expression = new Parser(new Lexer(check.if).lex().tokens, ["steps"], []).parse();
+  for (const [code, flutter_scripts, expected] of [
+    ["false", "true", true], ["true", "false", true], ["false", "false", false],
+  ]) {
+    const context = { steps: { scope: { outputs: { code, flutter_scripts } } } };
+    const result = new Evaluator(expression, JSON.parse(JSON.stringify(context), data.reviver)).evaluate();
+    assert.equal(truthy(result), expected);
+  }
+});

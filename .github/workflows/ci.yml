@@ -505,9 +505,9 @@ jobs:
           cargo test --locked -p ppvpn-tunnel-host
           cargo clippy --locked -p ppvpn-tunnel-host --all-targets -- -D warnings
       - name: Check scripts
-        if: steps.scope.outputs.code == 'true'
+        if: steps.scope.outputs.code == 'true' || steps.scope.outputs.flutter_scripts == 'true'
         run: |
-          for script in tools/desktop/*.sh tools/desktop/ci/*.sh; do
+          for script in tools/desktop/*.sh tools/desktop/ci/*.sh apps/flutter/scripts/*.sh; do
             bash -n "$script"
           done
           python3 -m unittest discover -s tools/desktop/ci -p '*_test.py' -v

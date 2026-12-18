@@ -45,8 +45,18 @@ class RenameScope(unittest.TestCase):
         self.assertEqual(self.selected([renamed("docs/logo.png", "apps/flutter/assets/brand/logo.png")]),
                          {"flutter", "android"})
 
+    def test_flutter_scripts_select_script_checks_without_workspace_builds(self):
+        for script in ("ci-build.sh", "install-flutter.sh", "android-distribution.py"):
+            path = "apps/flutter/scripts/" + script
+            for change in ({"filename": path}, renamed(path, "docs/example")):
+                with self.subTest(change=change):
+                    self.assertEqual(self.selected([change]),
+                                     {"flutter", "android", "macpkg", "flutter_scripts"})
+        self.assertEqual(self.selected([{"filename": "apps/flutter/lib/main.dart"}]),
+                         {"flutter", "android"})
+
     def test_compare_limit_counts_files_before_expanding_renames(self):
         moves = [renamed(f"docs/{i}.md", f"docs/archive/{i}.md") for i in range(300)]
         self.assertEqual(self.selected(moves[:-1]), set())
         self.assertEqual(self.selected(moves),
-                         {"code", "flutter", "android", "deps", "lock", "memory", "tunnel", "macpkg"})
+                         {"code", "flutter", "android", "deps", "lock", "memory", "tunnel", "macpkg", "flutter_scripts"})
