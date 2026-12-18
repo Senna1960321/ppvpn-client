@@ -28,7 +28,10 @@ class AndroidDistribution(unittest.TestCase):
             generator = ROOT / "apps/flutter/scripts/android-distribution.py"
             bad_sites = ["http://updates.example.test", "https://user:secret@updates.example.test",
                          "https://updates.example.test?query=1", "https://updates.example.test#fragment",
-                         "https:///"]
+                         "https://updates.example.test?", "https://updates.example.test/path#",
+                         "https://updates.example.test:bad", "https://updates.example.test:65536",
+                         "https://updates.example.test:0", "https://@updates.example.test",
+                         "https://up dates.example.test", "https:///"]
             configurations = [(site, "stable", template) for site in bad_sites]
             configurations += [("https://updates.example.test", "other", template),
                                ("https://updates.example.test", "stable", "android {}\n"),
@@ -42,6 +45,16 @@ class AndroidDistribution(unittest.TestCase):
                                             text=True, capture_output=True)
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertEqual(gradle.read_text(), source, "Refused configuration changed the runner")
+            gradle.write_text(template)
+            result = subprocess.run([sys.executable, str(generator), str(gradle)],
+                                    env={**os.environ, "PPVPN_UPDATE_SITE": "https://updates.example.test:8443/prefix/",
+                                         "PPVPN_RELEASE_CHANNEL": "stable"},
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fields = [line.split('PPVPN_UPDATE_FEED", ')[1].removesuffix(")")
+                      for line in gradle.read_text().splitlines() if "PPVPN_UPDATE_FEED" in line]
+            self.assertEqual([json.loads(json.loads(field)) for field in fields],
+                             ["", "https://updates.example.test:8443/prefix/android/stable/latest.json"])
             bins = root / "bin"
             bins.mkdir()
             flutter = bins / "flutter"

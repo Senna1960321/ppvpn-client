@@ -11,7 +11,10 @@ def configure(path, site, channel):
     feed = ""
     if site and channel:
         parsed = urlsplit(site)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        # Even an empty query or fragment would swallow the appended feed
+        # path. Accessing port also checks its syntax and upper bound.
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.port == 0 or "?" in site or "#" in site or any(c.isspace() for c in site)):
             raise ValueError("APK update site must be an HTTPS base URL without credentials, query or fragment")
         if channel not in ("dev", "stable"):
             raise ValueError("APK release channel must be dev or stable")
