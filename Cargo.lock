@@ -2662,7 +2662,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-account"
-version = "0.7.11"
+version = "0.8.0"
 dependencies = [
  "base64",
  "hickory-proto",
@@ -2683,7 +2683,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-cli"
-version = "0.7.11"
+version = "0.8.0"
 dependencies = [
  "base64",
  "clap",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-core"
-version = "0.7.11"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -2739,7 +2739,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-core-lab"
-version = "0.7.11"
+version = "0.8.0"
 dependencies = [
  "base64",
  "bytes",
@@ -2758,7 +2758,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-desktop"
-version = "0.7.11"
+version = "0.8.0"
 dependencies = [
  "base64",
  "hex",
@@ -2785,7 +2785,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-engine-host"
-version = "0.7.11"
+version = "0.8.0"
 dependencies = [
  "ppvpn-core",
  "serde",
@@ -2795,7 +2795,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-flutter"
-version = "0.7.11"
+version = "0.8.0"
 dependencies = [
  "flutter_rust_bridge",
  "jni",
@@ -2811,7 +2811,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-service"
-version = "0.7.11"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -2839,7 +2839,7 @@ dependencies = [
 
 [[package]]
 name = "ppvpn-tunnel-host"
-version = "0.7.11"
+version = "0.8.0"
 dependencies = [
  "jni",
  "ppvpn-core",
