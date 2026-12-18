@@ -248,16 +248,20 @@ class AppState with WidgetsBindingObserver {
     return true;
   }
 
+  // A newer tap wins even if the earlier delivery finishes last.
+  int _mobileTap = 0;
+
   /// APNs / FCM taps resolve through the current signed-in account's inbox:
   /// Apple taps exchange `deliveryId` via `GET /messages/deliveries/{id}`
   /// (never falling back to untrusted payload fields on 404), while Android
   /// taps locate `messageId` in the current account's inbox (#539).
   Future<void> openMobileMessage(int? messageId, {String? deliveryId}) async {
     if (fixed) return;
+    final tap = ++_mobileTap;
     if (snapshot.value.auth == rust.UiAuth.restoring) {
       await _restored();
     }
-    if (snapshot.value.auth != rust.UiAuth.signedIn) return;
+    if (tap != _mobileTap || snapshot.value.auth != rust.UiAuth.signedIn) return;
     final session = messages.session.value;
     if (deliveryId != null) {
       rust.UiMessage? resolved;
@@ -266,7 +270,9 @@ class AppState with WidgetsBindingObserver {
       } catch (error) {
         debugPrint('notification_by_delivery: $error');
       }
-      if (snapshot.value.auth != rust.UiAuth.signedIn || messages.session.value != session) {
+      if (tap != _mobileTap ||
+          snapshot.value.auth != rust.UiAuth.signedIn ||
+          messages.session.value != session) {
         return;
       }
       messages.requestOpen((messageId: resolved?.id, push: resolved));

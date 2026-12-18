@@ -120,6 +120,43 @@ void main() {
     expect(app.messages.view.value.items, isEmpty);
   });
 
+  test('only the latest mobile tap resumes after sign-in restoration', () async {
+    final app = AppState(snapshot(rust.UiAuth.restoring, null));
+    addTearDown(app.stop);
+    final deliveries = <String>[];
+    api.resolveDelivery = (id) async {
+      deliveries.add(id);
+      return message(1);
+    };
+    final earlier = app.openMobileMessage(null, deliveryId: 'first');
+    final later = app.openMobileMessage(null, deliveryId: 'second');
+    app.snapshot.value = snapshot(rust.UiAuth.signedIn, 'Alice');
+    await Future.wait([earlier, later]);
+    expect(deliveries, ['second']);
+    expect(app.messages.takeOpen(), (messageId: 1, push: message(1)));
+  });
+
+  for (final outcome in ['message', 'missing', 'error']) {
+    test('a late $outcome response cannot reopen an earlier Apple tap', () async {
+      final app = AppState(snapshot(rust.UiAuth.signedIn, 'Alice'));
+      addTearDown(app.stop);
+      final earlier = Completer<rust.UiMessage?>();
+      api.resolveDelivery = (id) async => id == 'first' ? earlier.future : message(2);
+      final first = app.openMobileMessage(null, deliveryId: 'first');
+      await app.openMobileMessage(null, deliveryId: 'second');
+      expect(app.messages.takeOpen(), (messageId: 2, push: message(2)));
+      final page = app.pageRequests.value;
+      if (outcome == 'error') {
+        earlier.completeError(StateError('offline'));
+      } else {
+        earlier.complete(outcome == 'missing' ? null : message(1));
+      }
+      await first;
+      expect(app.messages.takeOpen(), isNull);
+      expect(app.pageRequests.value, page);
+    });
+  }
+
   test('Apple delivery_id tap resolves via backend delivery endpoint and never falls back to payload message_id on 404', () async {
     final app = AppState(snapshot(rust.UiAuth.signedIn, 'Alice'));
     addTearDown(app.stop);
