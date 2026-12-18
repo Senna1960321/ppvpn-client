@@ -15,7 +15,7 @@ mod dirs;
 mod hooks;
 mod instance;
 mod messages;
-mod push_agent;
 mod settings;
 mod silent;
 mod update;
+mod wns;

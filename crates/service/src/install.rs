@@ -4,19 +4,17 @@
 //! - Windows: registers a Windows service (Service Control Manager).
 //! - macOS: writes a LaunchDaemon under /Library/LaunchDaemons/ and a
 //!   helper bundle under /Library/PrivilegedHelperTools/, then bootstraps it.
-//! - Linux: copies the service into /usr/lib/ppvpn-service/ and enables a
-//!   systemd unit.
 //!
 //! Must be run with admin/root privileges. On macOS the app shells out via
-//! `osascript ... with administrator privileges`, on Linux via `pkexec`, so
-//! the system password dialog appears.
+//! `osascript ... with administrator privileges`, so the system password
+//! dialog appears.
 
 #[cfg(target_os = "macos")]
 mod macsign;
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
-    eprintln!("install-service supports only Windows, macOS and Linux");
+    eprintln!("install-service supports only Windows and macOS");
     std::process::exit(2);
 }
 
@@ -406,145 +404,12 @@ fn run(cmd: &str, args: &[&str]) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-// ───────────────────────────── Linux ─────────────────────────────
-
-#[cfg(target_os = "linux")]
-const SERVICE_UNIT: &str = "ppvpn-service.service";
-
-#[cfg(target_os = "linux")]
-const UNIT_PATH: &str = "/etc/systemd/system/ppvpn-service.service";
-
-#[cfg(target_os = "linux")]
-const INSTALL_DIR: &str = "/usr/lib/ppvpn-service";
-
-// RuntimeDirectory/StateDirectory/LogsDirectory back the paths in
-// protocol.rs, core.rs and logfile.rs (systemd keeps LogsDirectory= when the
-// service stops; the uninstaller leaves it too). On SIGTERM the service
-// refuses new Connects (stopping state) and shuts its TUN instance down.
-// ProtectProc/ProcSubset, PrivateDevices and ProtectKernelTunables stay off:
-// peer validation reads /proc/<pid>/{exe,ns/mnt} and /proc/1/ns/mnt, sail
-// opens /dev/net/tun and checks systemd-resolved's netns, and IPv6 bring-up
-// writes /proc/sys/net/ipv6/conf/<tun>/disable_ipv6.
-#[cfg(any(target_os = "linux", test))]
-const UNIT: &str = r#"[Unit]
-Description=PPVPN privileged service
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/lib/ppvpn-service/ppvpn-service
-# glibc keeps freed memory in per-thread malloc arenas: engine instances
-# started and stopped in this process otherwise grow its RSS for good.
-Environment=MALLOC_ARENA_MAX=2
-Restart=always
-RestartSec=5
-# On SIGTERM the service shuts its TUN instance down (at most 10 s).
-TimeoutStopSec=30
-UMask=0077
-RuntimeDirectory=ppvpn
-RuntimeDirectoryMode=0755
-StateDirectory=ppvpn
-StateDirectoryMode=0700
-LogsDirectory=ppvpn
-LogsDirectoryMode=0700
-NoNewPrivileges=yes
-RestrictSUIDSGID=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
-ProtectControlGroups=yes
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
-
-[Install]
-WantedBy=multi-user.target
-"#;
-
-#[cfg(target_os = "linux")]
-fn main() -> Result<(), anyhow::Error> {
-    use anyhow::{anyhow, Context};
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
-
-    if unsafe { libc::geteuid() } != 0 {
-        return Err(anyhow!("must run as root (invoke via `sudo` or `pkexec`)"));
-    }
-    if !Path::new("/run/systemd/system").is_dir() {
-        return Err(anyhow!("LINUX_SYSTEMD_UNAVAILABLE"));
-    }
-
-    let exe = std::env::current_exe().context("current_exe")?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| anyhow!("current_exe has no parent"))?;
-    let find = |name: &str| {
-        [
-            dir.join(name),
-            dir.join(format!("{name}-x86_64-unknown-linux-gnu")),
-            dir.join(format!("{name}-aarch64-unknown-linux-gnu")),
-        ]
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| anyhow!("{name} binary not found next to {}", exe.display()))
-    };
-    let src_bin = find("ppvpn-service")?;
-
-    // Stop before replacing binaries. A first install has no unit yet:
-    // asking systemctl to stop it would only print a confusing error.
-    if Path::new(UNIT_PATH).exists() {
-        let _ = std::process::Command::new("systemctl")
-            .args(["stop", SERVICE_UNIT])
-            .status();
-    }
-
-    fs::create_dir_all(INSTALL_DIR).with_context(|| format!("mkdir {INSTALL_DIR}"))?;
-    fs::set_permissions(INSTALL_DIR, fs::Permissions::from_mode(0o755))?;
-    replace_file(
-        &src_bin,
-        &Path::new(INSTALL_DIR).join("ppvpn-service"),
-        0o755,
-        &|_| Ok(()),
-    )?;
-    run("chown", &["-R", "root:root", INSTALL_DIR])?;
-
-    fs::write(UNIT_PATH, UNIT).with_context(|| format!("write {UNIT_PATH}"))?;
-    fs::set_permissions(UNIT_PATH, fs::Permissions::from_mode(0o644))?;
-
-    run("systemctl", &["daemon-reload"])?;
-    run("systemctl", &["enable", SERVICE_UNIT])?;
-    // restart also turns a stale or crashed installation into a running one.
-    run("systemctl", &["restart", SERVICE_UNIT])?;
-
-    println!("installed {SERVICE_UNIT}");
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn run(cmd: &str, args: &[&str]) -> Result<(), anyhow::Error> {
-    use anyhow::anyhow;
-    let status = std::process::Command::new(cmd)
-        .args(args)
-        .status()
-        .map_err(|e| anyhow!("spawn {cmd}: {e}"))?;
-    if !status.success() {
-        return Err(anyhow!(
-            "{cmd} {} failed (exit {})",
-            args.join(" "),
-            status.code().unwrap_or(-1)
-        ));
-    }
-    Ok(())
-}
-
 // ───────────────────────────── Unix helpers ─────────────────────────────
 
 /// Installs `src` at `target` as a new file: written to a staging file next
 /// to it, synced, then renamed over `target`. A process still executing the
 /// old file keeps its (unchanged) inode.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 /// `check` sees the staged copy before it replaces `target`.
 fn replace_file(
     src: &std::path::Path,
@@ -603,7 +468,7 @@ mod tests {
         assert_eq!(super::launchd_job_pid(stopped), None);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     #[test]
     fn replace_file_swaps_the_inode() {
         use std::os::unix::fs::MetadataExt;
@@ -622,33 +487,5 @@ mod tests {
         assert_eq!(after.mode() & 0o777, 0o544);
         assert!(!dir.join(".target.new").exists());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn systemd_unit_enables_sandboxing_compatible_with_tun_and_peer_checks() {
-        for required in [
-            "NoNewPrivileges=yes",
-            "RestrictSUIDSGID=yes",
-            "ProtectSystem=strict",
-            "ProtectHome=yes",
-            "PrivateTmp=yes",
-            "ProtectKernelModules=yes",
-            "ProtectKernelLogs=yes",
-            "ProtectControlGroups=yes",
-            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE",
-            "RuntimeDirectory=ppvpn",
-            "StateDirectory=ppvpn",
-            "LogsDirectory=ppvpn",
-        ] {
-            assert!(super::UNIT.contains(required), "missing {required}");
-        }
-        for forbidden in [
-            "ProtectProc=",
-            "ProcSubset=",
-            "PrivateDevices=yes",
-            "ProtectKernelTunables=yes",
-        ] {
-            assert!(!super::UNIT.contains(forbidden), "incompatible {forbidden}");
-        }
     }
 }

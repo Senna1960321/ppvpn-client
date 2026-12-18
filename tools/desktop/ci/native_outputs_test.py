@@ -114,33 +114,45 @@ $code" "$@"
                     self.assertNotEqual(self.bridge(platform, messages=messages).returncode, 0)
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is needed for the Windows packager")
-    def test_windows_agent_uses_the_build_executable(self):
+    def test_windows_packager_validates_sparse_msix_inputs(self):
         source = (ROOT / "apps/flutter/scripts/package-windows.ps1").read_text()
-        native = source[source.index("function Invoke-Native"):source.index("function Get-Sha256")]
-        select = source[source.index("if ($PushAgent) {"):source.index("# --- 4. stage")]
-        script = self.root / "select.ps1"
+        self.assertNotIn("ppvpn-push-agent.exe", source)
+        select = source[source.index("# --- 3. External-Location Sparse MSIX inputs"):source.index("# --- 4. stage")]
+        script = self.root / "sparse.ps1"
         script.write_text('''$ErrorActionPreference = "Stop"
 Set-StrictMode -Version 3
-$repo = $env:root
-$PushAgent = $env:provided
-$cargoTargetDir = Join-Path $repo "configured output"
-''' + native + select + 'Get-Content -LiteralPath $agentExe\n')
-        name = "ppvpn-push-agent.exe"
-        old = self.target / "release" / name
-        old.parent.mkdir(parents=True)
-        old.write_text("old")
-        self.outputs(f"native-triple/release/{name}")
-        exe = self.target / "native-triple/release" / name
-        artifact = json.dumps({"reason": "compiler-artifact", "target": {"name": "ppvpn-push-agent"},
-                               "executable": str(exe)})
-        done = json.dumps({"reason": "build-finished", "success": True})
+$signing = ($env:signing -eq "1")
+$Channel = $env:channel
+$TestSparseMsix = ($env:test_sparse -eq "1")
+''' + select + 'Write-Output "$msixIdentityName|$msixPublisher|$msixPublisherDisplayName"\n')
 
-        def run(messages, provided=""):
-            return subprocess.run(["pwsh", "-NoProfile", "-File", script], capture_output=True, text=True,
-                                  env=dict(self.env, messages=messages, provided=provided))
+        def run(**extra):
+            env = dict(self.env, signing="0", channel="", test_sparse="0",
+                       PPVPN_WINDOWS_MSIX_IDENTITY_NAME="", PPVPN_WINDOWS_MSIX_PUBLISHER="",
+                       PPVPN_WINDOWS_MSIX_PUBLISHER_DISPLAY_NAME="")
+            env.update(extra)
+            return subprocess.run(["pwsh", "-NoProfile", "-File", script], capture_output=True, text=True, env=env)
 
-        for result in (run(artifact + "\n" + done), run(done, str(exe))):
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.splitlines()[-1], "current")
-        for messages in (done, artifact + "\n" + artifact):
-            self.assertNotEqual(run(messages).returncode, 0)
+        ok_default = run()
+        self.assertEqual(ok_default.returncode, 0, ok_default.stderr)
+        self.assertEqual(ok_default.stdout.splitlines()[-1], "||PeakPass Labs LLC")
+
+        ok_test = run(test_sparse="1")
+        self.assertEqual(ok_test.returncode, 0, ok_test.stderr)
+        self.assertEqual(ok_test.stdout.splitlines()[-1],
+                         "PeakPassLabs.PPVPN.CITest|CN=PPVPN CI Sparse Test|PPVPN CI Sparse Test")
+
+        ok_prod = run(signing="1", channel="stable",
+                      PPVPN_WINDOWS_MSIX_IDENTITY_NAME="PeakPassLabsLLC.PPVPN",
+                      PPVPN_WINDOWS_MSIX_PUBLISHER="CN=PeakPass Labs LLC")
+        self.assertEqual(ok_prod.returncode, 0, ok_prod.stderr)
+        self.assertEqual(ok_prod.stdout.splitlines()[-1],
+                         "PeakPassLabsLLC.PPVPN|CN=PeakPass Labs LLC|PeakPass Labs LLC")
+
+        for bad in (
+            {"test_sparse": "1", "signing": "1"},
+            {"test_sparse": "1", "channel": "stable"},
+            {"PPVPN_WINDOWS_MSIX_IDENTITY_NAME": "PeakPassLabsLLC.PPVPN"},
+            {"PPVPN_WINDOWS_MSIX_PUBLISHER": "CN=PeakPass Labs LLC"},
+        ):
+            self.assertNotEqual(run(**bad).returncode, 0, f"expected failure for {bad}")

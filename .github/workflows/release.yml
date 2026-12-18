@@ -311,20 +311,18 @@ jobs:
       # A test-only cargo feature (fault injection, test runtime, lab hooks)
       # never ships: the release graph is refused if one is on.
       - name: No test-only features
-        run: tools/release-features-check.sh --target x86_64-pc-windows-msvc -p ppvpn-flutter -p ppvpn-push-agent
+        run: tools/release-features-check.sh --target x86_64-pc-windows-msvc -p ppvpn-flutter
       - name: Build the app
         run: apps/flutter/scripts/ci-build.sh
-      # The bundle at its default path and the push agent, at their paths in
-      # the workspace (the artifact keeps them relative to its root).
+      # The bundle at its default path in the workspace (the artifact keeps it
+      # relative to its root).
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         timeout-minutes: 10
         with:
           name: windows-app
           if-no-files-found: error
           retention-days: 1
-          path: |
-            apps/flutter/build/windows/x64/runner/Release
-            target/release/ppvpn-push-agent.exe
+          path: apps/flutter/build/windows/x64/runner/Release
 
   windows-service:
     name: windows-service
@@ -437,7 +435,11 @@ jobs:
       # Signs the binaries, the uninstaller and the installer (sign-file.ps1).
       - name: Build installer and release metadata
         shell: powershell
-        run: apps/flutter/scripts/package-windows.ps1 -ServiceDir build\windows-service -PushAgent target\release\ppvpn-push-agent.exe
+        env:
+          PPVPN_WINDOWS_MSIX_IDENTITY_NAME: ${{ vars.PPVPN_WINDOWS_MSIX_IDENTITY_NAME }}
+          PPVPN_WINDOWS_MSIX_PUBLISHER: ${{ vars.PPVPN_WINDOWS_MSIX_PUBLISHER }}
+          PPVPN_WINDOWS_MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.PPVPN_WINDOWS_MSIX_PUBLISHER_DISPLAY_NAME }}
+        run: apps/flutter/scripts/package-windows.ps1 -ServiceDir build\windows-service
       - name: The installer's signer
         if: env.ARTIFACT_SIGNING == 'true'
         shell: powershell
@@ -459,11 +461,8 @@ jobs:
   # nothing is joined into a universal binary. A merge builds arm64 only
   # (prepare's macos, #459); runs by hand build both. Per architecture:
   #   macos-app      the app (apps/flutter/scripts/ci-build.sh, that slice of
-  #                  the library in Flutter's universal bundle) and the push
-  #                  agent's client, PPVPNClient (crates/desktop/scripts/build-apple.sh),
-  #                  which reuses that build; it needs the backend's address,
-  #                  so the environment. The x86_64 job runs the bindings'
-  #                  generator, built for x86_64, under Rosetta.
+  #                  the library in Flutter's universal bundle); it needs the
+  #                  backend's address, so the environment.
   #   macos-service  the service helpers (tools/desktop/build-service.sh), no
   #                  secret; their profile shares no build with the app's
   #   macos          tools/desktop/ci/build-macos-native.sh thins the bundle,
@@ -496,10 +495,6 @@ jobs:
         with:
           targets: ${{ matrix.triple }}
       - uses: ./.github/actions/flutter-toolchain
-      # build-apple.sh runs the bindings' generator built for the slice.
-      - name: Rosetta
-        if: matrix.arch == 'x86_64'
-        run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
       # The crates from the cache; Cargo offline from here (#459).
       - uses: ./.github/actions/cargo-home
       # A test-only cargo feature (fault injection, test runtime, lab hooks)
@@ -511,24 +506,14 @@ jobs:
       - id: build
         name: Build the app
         run: apps/flutter/scripts/ci-build.sh
-      - id: client
-        name: Build the push agent's client
-        run: crates/desktop/scripts/build-apple.sh
-      # The hand-off is what the two builds report writing ($GITHUB_OUTPUT).
-      # tar keeps the bundle's framework symlinks, which an artifact drops;
-      # the client goes back to the same place in the workspace.
+      # tar keeps the bundle's framework symlinks, which an artifact drops.
       - name: Pack
         env:
           BUNDLE: ${{ steps.build.outputs.bundle }}
-          PACKAGE: ${{ steps.client.outputs.package }}
         run: |
-          for out in "$BUNDLE" "$PACKAGE"; do
-            [[ -n "$out" && -d "$out" ]] || { echo "error: a build reported no output directory ('$out')" >&2; exit 1; }
-          done
-          [[ "$PACKAGE" == "$GITHUB_WORKSPACE"/* ]] || { echo "error: $PACKAGE is outside the workspace" >&2; exit 1; }
+          [[ -n "$BUNDLE" && -d "$BUNDLE" ]] || { echo "error: build reported no output directory ('$BUNDLE')" >&2; exit 1; }
           mkdir -p build/macos-app
           tar -cf build/macos-app/app.tar -C "$(dirname "$BUNDLE")" "$(basename "$BUNDLE")"
-          tar -cf build/macos-app/client.tar -C "$GITHUB_WORKSPACE" "${PACKAGE#"$GITHUB_WORKSPACE"/}"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         timeout-minutes: 10
         with:
@@ -604,6 +589,7 @@ jobs:
       MACOS_SIGNING_P12_PASSWORD: ${{ needs.prepare.outputs.environment && secrets.MACOS_SIGNING_P12_PASSWORD || '' }}
       MACOS_INSTALLER_P12_BASE64: ${{ needs.prepare.outputs.environment && secrets.MACOS_INSTALLER_P12_BASE64 || '' }}
       MACOS_INSTALLER_P12_PASSWORD: ${{ needs.prepare.outputs.environment && secrets.MACOS_INSTALLER_P12_PASSWORD || '' }}
+      MACOS_APNS_PROFILE_BASE64: ${{ needs.prepare.outputs.environment && secrets.MACOS_APNS_PROFILE_BASE64 || '' }}
       ASC_KEY_ID: ${{ needs.prepare.outputs.environment && secrets.ASC_KEY_ID || '' }}
       ASC_ISSUER_ID: ${{ needs.prepare.outputs.environment && secrets.ASC_ISSUER_ID || '' }}
       ASC_KEY_P8: ${{ needs.prepare.outputs.environment && secrets.ASC_KEY_P8 || '' }}
@@ -622,7 +608,6 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/bundle"
           tar -xf "$RUNNER_TEMP/macos-app/app.tar" -C "$RUNNER_TEMP/bundle"
-          tar -xf "$RUNNER_TEMP/macos-app/client.tar"
           chmod 755 build/binaries/*
           # The bundle's name as macos-app packed it.
           bundle="$(tar -tf "$RUNNER_TEMP/macos-app/app.tar" | sed -n 1p)"
@@ -1220,11 +1205,11 @@ jobs:
   # (desktop/…) and optional website APK pointer (android/…). The site is
   # rebuilt from the GitHub Releases on every run, so the releases are its
   # only source and a site run restores it; site-deploy then uploads it to
-  # the R2 bucket served at DESKTOP_SITE_BASE (never deleting existing keys,
-  # leaving legacy linux/ objects intact). Only the stable channel is
-  # built; the retired dev channel's Sparkle feeds are pointed at it. A
-  # rehearsal uploads nothing: the site is built from the rehearsal's own
-  # files and kept three days as the artifact site, as a release's is.
+  # the R2 bucket served at DESKTOP_SITE_BASE (never deleting existing
+  # desktop/ or android/ keys). Only the stable channel is built; the retired
+  # dev channel's Sparkle feeds are pointed at it. A rehearsal uploads
+  # nothing: the site is built from the rehearsal's own files and kept three
+  # days as the artifact site, as a release's is.
   site:
     name: site
     if: >-
@@ -1385,10 +1370,9 @@ jobs:
   # The upload, in its own job: the bucket's keys are not in the job that
   # holds the signing key, and the reverse. The site is uploaded over what
   # the bucket holds, in an order safe for a client reading it meanwhile
-  # (tools/desktop/ci/upload-site.sh): the files that never change first
-  # (packages, by-hash indexes, repodata), then the indexes that name them,
-  # the signed ones, and the update checks and the channel pointer last.
-  # Nothing is deleted, so whatever an index already fetched names is still
+  # (tools/desktop/ci/upload-site.sh): the immutable installers and APKs
+  # first, then the Sparkle feeds, and the channel pointers last. Nothing is
+  # deleted, so whatever a feed or pointer already fetched names is still
   # there. R2's S3 API with the AWS CLI of the runner image.
   site-deploy:
     name: site-deploy
@@ -1737,8 +1721,6 @@ jobs:
           PPVPN_APPLE_TARGETS: aarch64-apple-darwin
         run: |
           apps/flutter/scripts/ci-build.sh
-          # Package (macOS): bootstrap.sh's client package, then the helpers.
-          crates/desktop/scripts/build-apple.sh apps/macos/PPVPNClient --debug
           cargo build --locked -p ppvpn-service --bins --target aarch64-apple-darwin
       # ci-build.sh makes the platform runner in apps/flutter (flutter
       # create): the iOS one from a clean tree, as in ci.yml.
@@ -1823,11 +1805,10 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cargo clippy -p ppvpn-core -p ppvpn-account -p ppvpn-desktop -p ppvpn-engine-host -p ppvpn-service \
-            -p ppvpn-flutter -p ppvpn-push-agent --all-targets --locked --target x86_64-pc-windows-msvc
+            -p ppvpn-flutter --all-targets --locked --target x86_64-pc-windows-msvc
           # As ci.yml's windows job runs them, one package at a time.
           cargo test -p ppvpn-core --lib --locked --target x86_64-pc-windows-msvc --no-run
           cargo test -p ppvpn-desktop --lib --locked --target x86_64-pc-windows-msvc --no-run
-          cargo test -p ppvpn-push-agent --locked --target x86_64-pc-windows-msvc --no-run
           cargo build -p ppvpn-desktop --lib --locked --target x86_64-pc-windows-msvc
           cargo test -p ppvpn-core --lib --features fault-injection --locked --target x86_64-pc-windows-msvc --no-run
       - name: what flutter (windows-latest) builds
@@ -1917,12 +1898,8 @@ jobs:
           # tools/test-system-linux.sh
           cargo test -p ppvpn-core --lib --no-run --locked --features fault-injection
           cargo build -p ppvpn-core-lab --locked
-          (cd crates/service && cargo build --locked --bin ppvpn-service)
-          (cd crates/desktop && cargo clippy --locked --features linux-e2e --all-targets)
-          (cd crates/desktop && cargo test --locked --features linux-e2e --lib --no-run)
 
   # desktop: a key of its own, as its CARGO_BUILD_TARGET is part of the key.
-  # Not the binding scripts' builds (uniffi-bindgen-cs, Swift).
   cache-desktop:
     name: cache-desktop
     needs: changes
@@ -1956,7 +1933,7 @@ jobs:
         run: |
           (cd crates/service && cargo test --locked --no-run && cargo clippy --locked --all-targets)
           (cd crates/desktop && cargo test --locked --no-run && cargo clippy --locked --all-targets)
-          cargo test --locked -p ppvpn-push-agent --no-run
-          cargo clippy --locked -p ppvpn-flutter -p ppvpn-push-agent --all-targets
+          cargo test --locked -p ppvpn-flutter --no-run
+          cargo clippy --locked -p ppvpn-flutter --all-targets
           cargo test --locked -p ppvpn-tunnel-host --no-run
           cargo clippy --locked -p ppvpn-tunnel-host --all-targets

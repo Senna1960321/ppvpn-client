@@ -7,7 +7,7 @@ PPVPN_TEST_TRUST_LOCAL_BACKEND=1 (crates/desktop/src/testmode.rs).
 
 The device code is approved on the second poll. The profile has two nodes,
 both on the local fakenode (test/fakenode), given by domain so that the
-core's public-address check does not apply (as e2e_linux.rs does).
+core's public-address check does not apply.
 
 Usage: mock_backend.py --port N --node-port N [--log FILE]
 Prints `ready http://127.0.0.1:N` once it listens.
@@ -20,7 +20,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-NODE_KEY = "AAAAAAAAAAAAAAAAAAAAAA=="  # SS2022 aes-128, as e2e_linux.rs
+NODE_KEY = "AAAAAAAAAAAAAAAAAAAAAA=="  # SS2022 aes-128 test key
 USER_CODE = "E2ET-CODE"
 
 

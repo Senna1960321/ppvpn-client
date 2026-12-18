@@ -82,10 +82,8 @@ const RESTART_EXIT_CODE: i32 = 3;
 const CORE_STATE: &str = "/Library/Application Support/PPVPN/core/state";
 #[cfg(windows)]
 const CORE_STATE: &str = r"C:\ProgramData\PPVPN\core\state";
-// /var/lib/ppvpn is created by the systemd unit (StateDirectory=, see
-// install.rs).
 #[cfg(not(any(windows, target_os = "macos")))]
-const CORE_STATE: &str = "/var/lib/ppvpn/core/state";
+const CORE_STATE: &str = "";
 
 // ---------------------------------------------------------------------------
 // Instances
@@ -525,30 +523,6 @@ impl CoreManager {
         }
         info!("ppvpn-core TUN started");
         Ok(std::process::id())
-    }
-
-    /// At service start (Linux): sweeps what the instance of a killed
-    /// service left (policy rules that would misroute or block traffic until
-    /// the next connection) by creating an instance and shutting it down
-    /// again: the engine sweeps when it is created. macOS and Windows remove
-    /// a dead process's TUN with everything on it.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn sweep_leftovers(&mut self) {
-        if self.state.is_some() {
-            return;
-        }
-        match self.launcher.launch(&self.state_dir, false) {
-            Ok(instance) => {
-                let leftovers = instance.shutdown();
-                if !leftovers.is_empty() {
-                    log::warn!(
-                        "startup sweep left behind: {}",
-                        describe_leftovers(&leftovers)
-                    );
-                }
-            }
-            Err(error) => log::warn!("startup sweep failed: {error:#}"),
-        }
     }
 
     pub fn renew_lease(

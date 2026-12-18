@@ -1,6 +1,6 @@
 //! The backend API as this client uses it: [`ppvpn_account::api`] plus the
 //! mapping of its errors to [`ClientError`] codes, the conversions to the
-//! UniFFI records, and the proxy-profile summary the UI shows.
+//! client records, and the proxy-profile summary the UI shows.
 //!
 //! Errors never carry response bodies or credentials: only the HTTP status and
 //! the backend problem `code` travel into [`ClientError`] details.
@@ -39,7 +39,7 @@ impl From<UserInfo> for Account {
     }
 }
 
-/// The UniFFI view of a `GET /me/teams` item.
+/// The client view of a `GET /me/teams` item.
 pub(crate) trait ToTeam {
     fn to_team(&self) -> Team;
 }
@@ -158,7 +158,7 @@ fn subscription_code(status: StatusCode, code: Option<&str>) -> Option<ErrorCode
 // ---------------------------------------------------------------------------
 
 /// What the UI needs from a proxy profile ([`ppvpn_account::profile`]), as
-/// the UniFFI records. The raw bytes stay authoritative.
+/// the client records. The raw bytes stay authoritative.
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedProfile {
     pub(crate) summary: ProfileSummary,
@@ -260,7 +260,7 @@ mod tests {
     const FIXTURE: &[u8] = include_bytes!("../../account/tests/fixtures/proxy-profile.json");
 
     #[test]
-    fn fixture_profile_becomes_the_uniffi_summary() {
+    fn fixture_profile_becomes_the_client_summary() {
         let parsed = parse_profile(FIXTURE).expect("fixture parses");
         assert_eq!(
             parsed.summary.revision,

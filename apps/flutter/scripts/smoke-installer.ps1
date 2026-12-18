@@ -21,7 +21,11 @@
 #>
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory = $true)][string] $Installer
+  [Parameter(Mandatory = $true)][string] $Installer,
+  # Optional public .cer produced by package-windows.ps1 -TestSparseMsix so
+  # Add-AppxPackage trusts the temporary CI sparse package and verifies
+  # registration + uninstall cleanup. Always removed in finally.
+  [string] $SparseTestCert
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,13 +49,13 @@ $env:PPVPN_API_BASE = "http://127.0.0.1:9"
 # install-files.txt.
 function Test-FlutterInstall {
   foreach ($file in @("ppvpn.exe", "flutter_windows.dll", "ppvpn_flutter.dll", "data\icudtl.dat", "data\app.so",
-      "data\flutter_assets", "Assets\AppLogo.png", "ppvpn-push-agent.exe", "ppvpn-service.exe",
+      "data\flutter_assets", "Assets\AppLogo.png", "ppvpn-service.exe",
       "ppvpn-service-install.exe", "ppvpn-service-uninstall.exe", "wintun.dll", "WinSparkle.dll",
       "install-files.txt", "uninstall.exe", "LICENSE.txt")) {
     if (-not (Test-Path -LiteralPath (Join-Path $dir $file))) { throw "not installed: $file" }
   }
-  foreach ($file in @("ppvpn.pri", "runtimes", "Microsoft.WindowsAppRuntime.dll")) {
-    if (Test-Path -LiteralPath (Join-Path $dir $file)) { throw "left from the native app: $file" }
+  foreach ($file in @("ppvpn-push-agent.exe", "ppvpn.pri", "runtimes", "Microsoft.WindowsAppRuntime.dll")) {
+    if (Test-Path -LiteralPath (Join-Path $dir $file)) { throw "retired file still installed: $file" }
   }
   $listed = @(Get-Content -LiteralPath (Join-Path $dir "install-files.txt"))
   foreach ($file in Get-ChildItem -LiteralPath $dir -Recurse -File) {
@@ -160,10 +164,43 @@ function Show-UninstallState($Process) {
     ForEach-Object { Write-Host "event $($_.Id) at $($_.TimeCreated): $(($_.Message -split "`n")[0..3] -join ' | ')" }
 }
 
+$importedCertThumbprint = $null
+$sparsePackageName = $null
 try {
+  if ($SparseTestCert) {
+    $imported = Import-Certificate -FilePath $SparseTestCert -CertStoreLocation "Cert:\LocalMachine\Root"
+    $importedCertThumbprint = $imported.Thumbprint
+    Write-Host "imported CI sparse test cert: $importedCertThumbprint"
+  }
+
+  # Plant legacy push-agent artifacts to verify upgrade cleanup.
+  $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+  if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
+  Set-ItemProperty -Path $runKey -Name "PPVPNPushAgent" -Value "`"$dir\ppvpn-push-agent.exe`""
+  $legacyDataDir = Join-Path $env:LOCALAPPDATA "PPVPN"
+  New-Item -ItemType Directory -Force -Path $legacyDataDir | Out-Null
+  $legacyAgentFile = Join-Path $legacyDataDir "push-agent.json"
+  Set-Content -LiteralPath $legacyAgentFile -Value "{}" -Encoding Ascii
+
   # --- 1. install --------------------------------------------------------------------
   Install $Installer
   Test-FlutterInstall
+  if (Get-ItemProperty -Path $runKey -Name "PPVPNPushAgent" -ErrorAction SilentlyContinue) {
+    throw "legacy PPVPNPushAgent Run value was not removed by installer"
+  }
+  if (Test-Path -LiteralPath $legacyAgentFile) {
+    throw "legacy push-agent.json was not removed by installer"
+  }
+  Write-Host "legacy push-agent autostart and state cleaned up on install"
+  $sparseNameFile = Join-Path $dir "sparse-package-name.txt"
+  if (Test-Path -LiteralPath $sparseNameFile) {
+    $sparsePackageName = (Get-Content -LiteralPath $sparseNameFile | Select-Object -First 1).Trim()
+    if (-not $sparsePackageName) { throw "sparse-package-name.txt is empty" }
+    $pkg = Get-AppxPackage -Name $sparsePackageName -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -eq $sparsePackageName }
+    if (-not $pkg) { throw "sparse MSIX package '$sparsePackageName' was not registered" }
+    Write-Host "registered sparse MSIX package: $($pkg.PackageFullName)"
+  }
   $state = (Get-Service $service).Status
   if ($state -ne "Running") { throw "$service is $state" }
   $imagePath = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$service").ImagePath
@@ -206,6 +243,13 @@ try {
   if ($display -ne "PPVPN" -or $server -ne "`"$exe`" --toast-activated") {
     throw "notification registration: '$display', '$server'"
   }
+  # Protocol activation forwarding (both numeric and non-numeric ppvpn://push/<ref>).
+  foreach ($link in @("ppvpn://push/42", "ppvpn://push/dlv_smoke-1")) {
+    $fwd = Start-Process -FilePath $exe -ArgumentList $link -Wait -PassThru
+    if ($fwd.ExitCode -ne 0) { throw "protocol activation $link exited with $($fwd.ExitCode)" }
+  }
+  if ($app.HasExited) { throw "running instance exited unexpectedly after protocol activation" }
+  Write-Host "protocol activation links forwarded cleanly to running instance"
   $signal = [System.Threading.EventWaitHandle]::OpenExisting($quitEvent)
   [void]$signal.Set()
   $signal.Dispose()
@@ -220,8 +264,24 @@ try {
   foreach ($path in @($shortcut, "$classes\AppUserModelId\$aumid", (Join-Path $env:LOCALAPPDATA "PPVPN"))) {
     if (Test-Path -LiteralPath $path) { throw "left after the uninstall: $path" }
   }
+  if ($sparsePackageName) {
+    $leftPkg = Get-AppxPackage -Name $sparsePackageName -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -eq $sparsePackageName }
+    if ($leftPkg) { throw "sparse MSIX package '$sparsePackageName' remained after uninstall" }
+    Write-Host "sparse MSIX package removed on uninstall"
+  }
   Write-Host "installer smoke test passed"
 } finally {
   try { Uninstall } catch { Write-Warning "cleanup: $_" }
+  if ($sparsePackageName) {
+    try {
+      Get-AppxPackage -Name $sparsePackageName -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq $sparsePackageName } |
+        Remove-AppxPackage -ErrorAction SilentlyContinue
+    } catch { Write-Warning "sparse package cleanup: $_" }
+  }
+  if ($importedCertThumbprint) {
+    Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$importedCertThumbprint" -Force -ErrorAction SilentlyContinue
+  }
   Get-Process ppvpn, ppvpn-push-agent -ErrorAction SilentlyContinue | Stop-Process -Force
 }

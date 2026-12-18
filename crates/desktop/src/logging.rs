@@ -26,8 +26,6 @@ pub(crate) const LOG_ENV: &str = "PPVPN_LOG";
 const PREFIXES: &[&str] = &["ppvpn-client", "ppvpn-core", "ppvpn-push-agent"];
 /// File prefix of the app's own log.
 pub(crate) const CLIENT_PREFIX: &str = "ppvpn-client";
-/// File prefix of the push agent's log.
-pub(crate) const PUSH_AGENT_PREFIX: &str = "ppvpn-push-agent";
 
 static INSTALLED: OnceLock<()> = OnceLock::new();
 

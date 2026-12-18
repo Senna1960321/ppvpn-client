@@ -177,7 +177,6 @@ class AppState with WidgetsBindingObserver {
     fixed: fixed,
     onError: (error) => actionError.value = error,
   );
-
   /// Bumped when the tray turns enhanced mode on before the service is
   /// installed: the window shows the install explanation first (shell.dart).
   final ValueNotifier<int> enhancedRequests = ValueNotifier(0);
@@ -237,11 +236,58 @@ class AppState with WidgetsBindingObserver {
       if (request != _pushRequest) return false;
     }
     if (signedIn) {
-      if (push != null)
+      if (push != null) {
         messages.requestOpen((messageId: messageId, push: push.message));
+      } else {
+        unawaited(messages.reload());
+      }
       showPage(WindowPage.messages);
     }
     return true;
+  }
+
+  /// A notification click that carries a validated non-numeric reference
+  /// (`ppvpn://push/<ref>`): open the message center and refresh the
+  /// authenticated inbox without trusting any payload fields.
+  Future<bool> openPushInbox() async {
+    if (fixed) return true;
+    final session = messages.session.value;
+    await _restored();
+    if (session != messages.session.value) return true;
+    if (snapshot.value.auth == rust.UiAuth.signedIn) {
+      unawaited(messages.reload());
+      showPage(WindowPage.messages);
+    }
+    return true;
+  }
+
+  /// APNs / FCM taps resolve through the current signed-in account's inbox:
+  /// Apple taps exchange `deliveryId` via `GET /messages/deliveries/{id}`
+  /// (never falling back to untrusted payload fields on 404), while Android
+  /// taps locate `messageId` in the current account's inbox (#539).
+  Future<void> openMobileMessage(int? messageId, {String? deliveryId}) async {
+    if (fixed) return;
+    if (snapshot.value.auth == rust.UiAuth.restoring) {
+      await _restored();
+    }
+    if (snapshot.value.auth != rust.UiAuth.signedIn) return;
+    final session = messages.session.value;
+    if (deliveryId != null) {
+      rust.UiMessage? resolved;
+      try {
+        resolved = await rust.notificationByDelivery(deliveryId: deliveryId);
+      } catch (error) {
+        debugPrint('notification_by_delivery: $error');
+      }
+      if (snapshot.value.auth != rust.UiAuth.signedIn || messages.session.value != session) {
+        return;
+      }
+      messages.requestOpen((messageId: resolved?.id, push: resolved));
+      showPage(WindowPage.messages);
+      return;
+    }
+    messages.requestOpen((messageId: messageId, push: null));
+    showPage(WindowPage.messages);
   }
 
   /// Until the saved sign-in has been read: a click can start the app.

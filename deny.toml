@@ -7,14 +7,10 @@
 
 [advisories]
 ignore = [
-  # askama's derive, through uniffi_bindgen: build time only; the newest
-  # askama_derive still depends on it.
-  { id = "RUSTSEC-2026-0374", reason = "basic-toml, through uniffi_bindgen's askama, build time only (#423)" },
   # Unmaintained, no known vulnerability (#644): still pinned through
-  # ppvpn-core, ppvpn-push-agent, and log4rs (ppvpn-service); sail v0.25.0 no
-  # longer depends on `chrono`. Remove once the workspace crates and log4rs
-  # path replace `chrono`.
-  { id = "RUSTSEC-2026-0543", reason = "chrono, through ppvpn-core, ppvpn-push-agent, and log4rs; remove after workspace chrono migration (#644)" },
+  # ppvpn-core and log4rs (ppvpn-service); sail v0.25.0 no longer depends on
+  # `chrono`. Remove once the workspace crates and log4rs path replace `chrono`.
+  { id = "RUSTSEC-2026-0543", reason = "chrono, through ppvpn-core and log4rs; remove after workspace chrono migration (#644)" },
 ]
 
 [sources]

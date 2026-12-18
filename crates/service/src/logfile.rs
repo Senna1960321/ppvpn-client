@@ -5,7 +5,6 @@
 //! service touches, so the evidence of a failed session survives a repair:
 //!
 //! - macOS: `/Library/Logs/PPVPN` (root, 0755; files 0644)
-//! - Linux: `/var/log/ppvpn` (systemd `LogsDirectory=`)
 //! - Windows: `%ProgramData%\PPVPN\logs`
 //!
 //! Each file is capped at [`MAX_BYTES`]; when it is full it becomes
@@ -30,11 +29,6 @@ pub fn log_dir() -> PathBuf {
     PathBuf::from("/Library/Logs/PPVPN")
 }
 
-#[cfg(target_os = "linux")]
-pub fn log_dir() -> PathBuf {
-    PathBuf::from(crate::protocol::LINUX_LOG_DIR)
-}
-
 #[cfg(windows)]
 pub fn log_dir() -> PathBuf {
     std::env::var_os("ProgramData")
@@ -44,7 +38,7 @@ pub fn log_dir() -> PathBuf {
         .join("logs")
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn log_dir() -> PathBuf {
     std::env::current_exe()
         .ok()

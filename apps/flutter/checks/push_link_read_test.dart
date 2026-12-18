@@ -153,7 +153,7 @@ void main() {
         expect(app.messages.view.value.items.last.read, isFalse);
         expect(app.pageRequests.value?.page, WindowPage.messages);
         final request = app.messages.takeOpen()!;
-        expect(request.push.id, 100 + id);
+        expect(request.push?.id, 100 + id);
         expect(request.messageId, id == 0 ? null : id);
       },
     );
@@ -164,7 +164,7 @@ void main() {
     api.onOpen = () => throw Exception('no handler');
     expect(await app.openPush(2), isTrue);
     expect(api.marked, isEmpty);
-    expect(app.messages.takeOpen()?.push.id, 102);
+    expect(app.messages.takeOpen()?.push?.id, 102);
   });
 
   test('a failed launch cannot displace a more recent in-app click', () async {
