@@ -7,7 +7,6 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -23,6 +22,12 @@ use crate::saved_profile::SavedProfile;
 use crate::{
     AuthState, Client, ClientSnapshot, DeviceCode, Node, ProfileStatus, StandardState, Team,
 };
+
+#[derive(Debug)]
+pub(crate) enum BearerApiError {
+    Session(ClientError),
+    Api(ApiError),
+}
 
 /// Profile refresh period while signed in.
 const PROFILE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -62,25 +67,6 @@ const CREDENTIAL_RETRY: RetrySchedule = if cfg!(test) {
     RetrySchedule::CREDENTIAL_STORE
 };
 
-/// The background re-read of a credential store that failed at launch
-/// ([`Client::spawn_credential_retry`]), and the wake-up for an immediate
-/// attempt (`Client::retry_credential_restore`).
-#[derive(Default)]
-pub(crate) struct CredentialRetry {
-    /// Set while the retry loop runs.
-    active: Arc<AtomicBool>,
-    wake: Arc<tokio::sync::Notify>,
-}
-
-/// Clears [`CredentialRetry::active`] when the retry loop ends, however it ends.
-struct RetryActive(Arc<AtomicBool>);
-
-impl Drop for RetryActive {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
 fn is_store_error(code: Option<ErrorCode>) -> bool {
     matches!(
         code,
@@ -106,10 +92,14 @@ pub(crate) struct SessionState {
     account_loaded: bool,
     access: Option<AccessToken>,
     /// Bumped on team switch; profile downloads for an older team are dropped.
-    team_epoch: u64,
+    pub(crate) team_epoch: u64,
     /// Bumped when usable profiles are revoked. A delayed core acceptance
     /// cannot restore the cache, even if a later download has recovered.
     profile_epoch: u64,
+    /// Manual and scheduled downloads can overlap. Keep request order across
+    /// the lifetime of the client, independent of core acceptance epochs.
+    profile_issued: u64,
+    profile_published: Arc<tokio::sync::Mutex<u64>>,
     profile_raw: Option<Arc<Vec<u8>>>,
     nodes: Vec<Node>,
     /// Last team list from `/me/teams`, served when the current team is
@@ -234,6 +224,7 @@ fn is_account_error(info: &ClientErrorInfo) -> bool {
             | ErrorCode::ProxyNodesNotReady
             | ErrorCode::ProfileFetchFailed
             | ErrorCode::ProfileInvalid
+            | ErrorCode::RequestRejected
     )
 }
 
@@ -398,7 +389,7 @@ impl Client {
         session: u64,
         change: impl FnOnce(&mut SessionState, &mut ClientSnapshot) -> bool,
     ) -> bool {
-        let snapshot = {
+        let deliver = {
             let mut state = self.session_state();
             if state.session != session {
                 return false;
@@ -414,9 +405,11 @@ impl Client {
             if was_waiting != (snapshot.profile_status == ProfileStatus::NodesNotReady) {
                 state.refresh_wake.notify_one();
             }
-            snapshot.clone()
+            self.queue_snapshot(&snapshot)
         };
-        self.emit(snapshot);
+        if deliver {
+            self.deliver_snapshots();
+        }
         true
     }
 
@@ -518,22 +511,12 @@ impl Client {
         let generation = self.auth.generation();
         let session = self.session_state().session;
         let weak = self.this.clone();
-        let wake = self.credential_retry.wake.clone();
-        self.credential_retry.active.store(true, Ordering::SeqCst);
-        let active = RetryActive(self.credential_retry.active.clone());
         self.runtime.spawn(async move {
-            let _active = active;
             let started = tokio::time::Instant::now();
             let mut attempt: u32 = 0;
             loop {
                 attempt = attempt.saturating_add(1);
-                let delay = CREDENTIAL_RETRY.delay(started.elapsed());
-                tokio::select! {
-                    () = tokio::time::sleep(delay) => {}
-                    () = wake.notified() => {
-                        tracing::info!("credential retry: attempt {attempt} requested by the app");
-                    }
-                }
+                tokio::time::sleep(CREDENTIAL_RETRY.delay(started.elapsed())).await;
                 let Some(client) = ClientRef::upgrade(&weak) else {
                     return;
                 };
@@ -618,17 +601,6 @@ impl Client {
                 }
             }
         });
-    }
-
-    /// Wake a pending credential retry for an immediate attempt; `false`
-    /// when none is running.
-    pub(crate) fn wake_credential_retry(&self) -> bool {
-        if !self.credential_retry.active.load(Ordering::SeqCst) {
-            tracing::info!("credential retry requested, but none is pending");
-            return false;
-        }
-        self.credential_retry.wake.notify_waiters();
-        true
     }
 
     pub(crate) async fn start_login(&self) -> Result<DeviceCode, ClientError> {
@@ -854,7 +826,7 @@ impl Client {
     /// Forget the session, its node selection and everything the snapshot
     /// shows about it; with `only`, only while that session is current.
     fn drop_session(&self, only: Option<u64>, error: Option<ClientErrorInfo>) -> bool {
-        let snapshot = {
+        let deliver = {
             let mut state = self.session_state();
             if only.is_some_and(|session| session != state.session) {
                 return false;
@@ -879,9 +851,11 @@ impl Client {
             snapshot.profile_status = ProfileStatus::Loading;
             snapshot.selected_node_id = None;
             snapshot.last_error = error;
-            snapshot.clone()
+            self.queue_snapshot(&snapshot)
         };
-        self.emit(snapshot);
+        if deliver {
+            self.deliver_snapshots();
+        }
         self.set_connection_detail(crate::ConnectionDetail::default());
         self.on_session_ended();
         true
@@ -987,11 +961,40 @@ impl Client {
         .await
     }
 
+    /// Like [`Self::bearer`], keeping structured [`ApiError`] statuses and
+    /// problem codes for endpoints that branch on 409 conflict codes (#539).
+    pub(crate) async fn bearer_api<T, F, Fut>(
+        &self,
+        session: u64,
+        call: F,
+    ) -> Result<T, BearerApiError>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Result<T, ApiError>>,
+    {
+        let token = self
+            .ensure_access(session)
+            .await
+            .map_err(BearerApiError::Session)?;
+        with_bearer(
+            token,
+            call,
+            |refused| async move {
+                self.invalidate_access(session, &refused);
+                self.ensure_access(session)
+                    .await
+                    .map_err(BearerApiError::Session)
+            },
+            BearerApiError::Api,
+        )
+        .await
+    }
+
     // --- account, teams, profile -----------------------------------------------
 
     /// Account, current team and profile for a new (or not yet verified)
     /// session.
-    async fn load_session_data(&self, session: u64) -> Result<(), ClientError> {
+    async fn load_session_data(&self, session: u64, user_action: bool) -> Result<(), ClientError> {
         let epoch = self.session_state().team_epoch;
         let has_account = self
             .snapshot
@@ -1006,16 +1009,19 @@ impl Client {
                     ApiError::into_client_error,
                 )
                 .await
-                .map_err(|error| self.report_profile_failure(session, epoch, error, false))?;
+                .map_err(|error| self.report_profile_failure(session, epoch, error, user_action))?;
             self.update_session(session, |_, snapshot| {
                 snapshot.account = Some(account.into());
-                clear_error(snapshot, false);
+                clear_error(snapshot, user_action);
                 true
             });
         }
-        self.fetch_teams(session, false).await?;
-        self.session_state().account_loaded = true;
-        self.fetch_profile(session, false).await
+        self.fetch_teams(session, user_action).await?;
+        self.update_session(session, |state, _| {
+            state.account_loaded = true;
+            false
+        });
+        self.fetch_profile(session, user_action).await
     }
 
     async fn fetch_teams(&self, session: u64, user_action: bool) -> Result<Vec<Team>, ClientError> {
@@ -1052,7 +1058,11 @@ impl Client {
             .iter()
             .find(|entry| entry.is_default)
             .map(TeamEntry::to_team);
-        self.update_session(session, |state, snapshot| {
+        let applied = self.update_session(session, |state, snapshot| {
+            // A cached picker row can be selected while this request is in flight.
+            if state.team_epoch != epoch {
+                return false;
+            }
             state.teams = teams.clone();
             if current.is_some() {
                 snapshot.team = current;
@@ -1060,7 +1070,15 @@ impl Client {
             clear_error(snapshot, user_action);
             true
         });
-        Ok(teams)
+        if applied {
+            return Ok(teams);
+        }
+        // Keep the picker's return value consistent with the published snapshot.
+        let state = self.session_state();
+        if !state.is_session(session) {
+            return Err(ClientError::NotSignedIn);
+        }
+        Ok(state.teams.clone())
     }
 
     pub(crate) async fn list_teams(&self) -> Result<Vec<Team>, ClientError> {
@@ -1122,6 +1140,22 @@ impl Client {
 
     pub(crate) async fn refresh_profile_now(&self) -> Result<(), ClientError> {
         let session = self.current_session()?;
+        if !self.session_state().account_loaded {
+            let result = self.load_session_data(session, true).await;
+            let should_register = {
+                let state = self.session_state();
+                state.is_session(session) && state.account_loaded
+            };
+            if should_register {
+                let weak = self.this.clone();
+                self.runtime.spawn(async move {
+                    if let Some(client) = ClientRef::upgrade(&weak) {
+                        client.ensure_device_registered(session).await;
+                    }
+                });
+            }
+            return result;
+        }
         self.fetch_profile(session, true).await
     }
 
@@ -1247,23 +1281,53 @@ impl Client {
 
     /// Download the profile, keep its raw bytes and publish the UI summary.
     async fn fetch_profile(&self, session: u64, user_action: bool) -> Result<(), ClientError> {
-        let epoch = self.session_state().team_epoch;
-        let raw = match self
+        let (epoch, request, published) = {
+            let mut state = self.session_state();
+            if !state.is_session(session) {
+                return Err(ClientError::NotSignedIn);
+            }
+            state.profile_issued += 1;
+            (
+                state.team_epoch,
+                state.profile_issued,
+                state.profile_published.clone(),
+            )
+        };
+        let response = self
             .bearer(
                 session,
                 |token| async move { self.auth.api().proxy_profile(&token).await },
                 ApiError::into_profile_error,
             )
-            .await
+            .await;
+
+        // Serialize publication, never the downloads. Keep the guard through
+        // selection and pin cleanup so a late reply cannot undo either one.
+        let mut published = published.lock().await;
         {
+            let state = self.session_state();
+            if !state.is_session(session) {
+                return Err(ClientError::NotSignedIn);
+            }
+            if state.team_epoch != epoch || request <= *published {
+                return Ok(());
+            }
+        }
+        let raw = match response {
             Ok(raw) => raw,
             Err(error) => {
-                return Err(self.report_profile_failure(session, epoch, error, user_action))
+                // A transient failure does not replace the profile. An older
+                // in-flight download can still supply a usable response.
+                if is_steady_failure(&error) {
+                    *published = request;
+                }
+                return Err(self.report_profile_failure(session, epoch, error, user_action));
             }
         };
         let parsed = match api::parse_profile(&raw) {
             Ok(parsed) => parsed,
             Err(error) => {
+                *published = request;
                 // Persistent until the backend serves a valid profile; the
                 // previously valid one (if any) stays in use.
                 if let Some(info) = error.info() {
@@ -1283,6 +1347,7 @@ impl Client {
             }
         };
         if parsed.nodes.is_empty() {
+            *published = request;
             return Err(self.report_profile_failure(
                 session,
                 epoch,
@@ -1290,6 +1355,9 @@ impl Client {
                 user_action,
             ));
         }
+        // Install the node list and prune obsolete pins as one settings
+        // change. The download above never holds up a user edit.
+        let settings = self.settings_change.lock().await;
         let mut changed = false;
         let mut standard_failed = false;
         let applied = self.update_session(session, |state, snapshot| {
@@ -1333,9 +1401,11 @@ impl Client {
         if !applied {
             return Ok(());
         }
+        *published = request;
         // Before the cores get it: they drop such pins on their own too.
         let nodes = self.profile_nodes();
         self.prune_ingress_pins(&nodes);
+        drop(settings);
         // A failed standard core gets another attempt on every refresh (manual
         // or the 5-minute loop), even when the profile is unchanged.
         if changed || standard_failed {
@@ -1424,7 +1494,7 @@ impl Client {
                 let result = if loaded {
                     client.fetch_profile(session, false).await
                 } else {
-                    client.load_session_data(session).await
+                    client.load_session_data(session, false).await
                 };
                 if client.session_state().account_loaded {
                     client.ensure_device_registered(session).await;
@@ -1468,7 +1538,7 @@ mod acceptance_tests;
 #[cfg(test)]
 mod tests {
     use super::load_selection;
-    use crate::auth::test_support::{serve, serve_with, token_set, MemoryPlatform};
+    use crate::auth::test_support::{jwt, serve, serve_with, token_set, MemoryPlatform};
     use crate::{
         AuthState, Client, ClientConfig, ClientError, ClientListener, ClientSnapshot, ErrorCode,
         PlatformError, PlatformHooks, ProbeResult, ProfileStatus, TrafficSample,
@@ -1584,7 +1654,13 @@ mod tests {
         let base = crate::test_backend::serve(backend.clone());
         let store = MemoryPlatform::with_blob(r#"{"version":1,"active_refresh":"jyr_old"}"#);
         let (client, dir) = client_on(&base, store.clone(), platform);
-        if ppvpn_account::device::official_push(platform) {
+        if ppvpn_account::device::apple_push(platform) {
+            client.set_push_token_with_environment(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                Some("com.peakpassvpn.ppvpn".into()),
+                Some("production".into()),
+            );
+        } else if ppvpn_account::device::official_push(platform) {
             client.set_push_token("apns-logout-coverage".into(), None);
         }
         crate::test_backend::wait_until(|| {
@@ -1593,8 +1669,86 @@ mod tests {
         (client, store, dir)
     }
 
+    #[test]
+    fn a_late_team_picker_reply_after_logout_cannot_return_old_choices() {
+        use crate::test_backend::{wait_until, Backend};
+        let backend = Backend::new();
+        *backend.profile.lock().unwrap() = Some(FIXTURE.into());
+        *backend.teams.lock().unwrap() = Some(serde_json::json!({"items":[
+            {"id":"t1","name":"Personal","is_personal":true,"is_default":true}
+        ]}));
+        let (client, _, dir) = registered_client(&backend, "macos");
+        wait_for(&client, |s| s.profile_status == ProfileStatus::Ready);
+        let (release, gate) = std::sync::mpsc::channel();
+        *backend.teams_gate.lock().unwrap() = Some(gate);
+        let opening = client.clone();
+        let lookup = std::thread::spawn(move || block_on(opening.teams()));
+        wait_until(|| backend.teams_gate.lock().unwrap().is_none());
+        block_on(client.logout()).unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(
+            lookup.join().unwrap(),
+            Err(ClientError::NotSignedIn)
+        ));
+        assert!(client.snapshot().team.is_none());
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_late_team_picker_reply_cannot_undo_a_completed_switch() {
+        use crate::test_backend::{wait_until, Backend};
+        use serde_json::json;
+
+        let backend = Backend::new();
+        *backend.profile.lock().unwrap() = Some(FIXTURE.into());
+        let listing = |work: bool| {
+            json!({"items":[
+                {"id":"t1","name":"Personal","is_personal":true,"is_default":!work},
+                {"id":"t2","name":"Work","is_personal":false,"is_default":work}
+            ]})
+        };
+        *backend.teams.lock().unwrap() = Some(listing(false));
+        let (client, _, dir) = registered_client(&backend, "macos");
+        wait_for(&client, |s| s.profile_status == ProfileStatus::Ready);
+        let choices = block_on(client.teams()).unwrap();
+        assert_eq!(choices.len(), 2);
+        assert_eq!(client.snapshot().team.unwrap().id, "t1");
+
+        // The picker already has cached rows, so the user can select Work
+        // while a background list refresh is still outstanding.
+        let (release, gate) = std::sync::mpsc::channel();
+        *backend.teams_gate.lock().unwrap() = Some(gate);
+        let opening = client.clone();
+        let lookup = std::thread::spawn(move || block_on(opening.teams()));
+        wait_until(|| backend.teams_gate.lock().unwrap().is_none());
+        *backend.switch_team.lock().unwrap() = Some(json!({
+            "id":"t2", "name":"Work", "is_personal":false,
+            "token":crate::auth::test_support::jwt(r#"{"aud":["ppvpn"]}"#)
+        }));
+        block_on(client.switch_team("t2".into())).unwrap();
+        let switched = client.snapshot().team.unwrap();
+        assert_eq!(switched.id, "t2");
+
+        // The next refresh for Work should still apply, even before the old
+        // one returns. Distinguish its rows from the original list.
+        let mut updated = listing(true);
+        updated["items"][0]["name"] = json!("Renamed");
+        *backend.teams.lock().unwrap() = Some(updated);
+        let fresh = block_on(client.teams()).unwrap();
+        assert_eq!(fresh[0].name, "Renamed");
+        release.send(()).unwrap();
+        let late = lookup.join().unwrap().unwrap();
+        assert_eq!(client.snapshot().team, Some(switched));
+        assert_eq!(client.snapshot().profile_status, ProfileStatus::Ready);
+        assert_eq!(client.session_state().teams, fresh);
+        assert_eq!(late, fresh);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn logout_with_unusable_access(access: &str) {
-        for platform in ["windows", "ios"] {
+        for platform in ["linux", "windows", "ios"] {
             let backend = crate::test_backend::Backend::new();
             let (client, store, dir) = registered_client(&backend, platform);
             let refreshes = backend.requests_matching("/auth/device/refresh");
@@ -1623,7 +1777,9 @@ mod tests {
                 refreshes,
                 "{platform}/{access}: logout must not refresh credentials"
             );
-            let removal = if ppvpn_account::device::official_push(platform) {
+            let removal = if ppvpn_account::device::apple_push(platform) {
+                "/bindings/"
+            } else if ppvpn_account::device::official_push(platform) {
                 "/devices/unregister"
             } else {
                 "DELETE /api/v1/devices/"
@@ -1660,7 +1816,7 @@ mod tests {
 
         let backend = crate::test_backend::Backend::new();
         *backend.activation_refresh.lock().unwrap() = Some("jyr_new_session".into());
-        let (client, store, dir) = registered_client(&backend, "windows");
+        let (client, store, dir) = registered_client(&backend, "linux");
         let (release, gate) = std::sync::mpsc::channel();
         let cleanup_path = if cancel_logout {
             *backend.revoke_gate.lock().unwrap() = Some(gate);
@@ -1967,22 +2123,11 @@ mod tests {
         // The saved login is kept while the store is locked.
         assert_eq!(inner.stored().unwrap()["active_refresh"], "jyr_old");
 
-        // "Retry" wakes the pending background read.
-        assert!(client.retry_credential_restore());
         *store.failures.lock().unwrap() = 0;
         let snapshot = wait_for(&client, |s| s.profile.is_some());
         assert!(matches!(snapshot.auth, AuthState::SignedIn));
         assert!(snapshot.last_error.is_none());
         assert_eq!(inner.stored().unwrap()["active_refresh"], "jyr_active");
-        // Restored: nothing left to retry.
-        assert!(!client.retry_credential_restore());
-    }
-
-    #[test]
-    fn retry_credential_restore_without_a_pending_retry_is_false() {
-        let (client, _) = client("http://127.0.0.1:9", Arc::new(MemoryPlatform::default()));
-        wait_for(&client, |s| matches!(s.auth, AuthState::SignedOut));
-        assert!(!client.retry_credential_restore());
     }
 
     #[test]
@@ -2020,9 +2165,7 @@ mod tests {
         client.auth_cancel();
     }
 
-    #[test]
-    fn unchanged_snapshots_are_not_resent() {
-        let recorder = Arc::new(Recorder::default());
+    fn snapshot_client(listener: Arc<dyn ClientListener>) -> (Arc<Client>, String) {
         let data_dir = std::env::temp_dir()
             .join(format!("ppvpn-client-test-{}", uuid::Uuid::new_v4()))
             .to_string_lossy()
@@ -2037,11 +2180,119 @@ mod tests {
         let client = Client::with_parts(
             config,
             Arc::new(MemoryPlatform::default()),
-            recorder.clone(),
+            listener,
             Arc::new(crate::cores::test_support::NoService),
             crate::cores::test_support::FakeLauncher::new(),
             Arc::new(crate::sysproxy::tests::FakeWriter::default()),
         );
+        (client, data_dir)
+    }
+
+    #[test]
+    fn a_delayed_snapshot_listener_cannot_overwrite_a_newer_badge() {
+        use std::sync::mpsc;
+
+        struct PausedListener {
+            entered: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+            displayed: Mutex<Vec<u32>>,
+        }
+        impl ClientListener for PausedListener {
+            fn on_snapshot(&self, snapshot: ClientSnapshot) {
+                let count = snapshot.unread_notifications;
+                if count == 1 {
+                    self.entered.send(()).unwrap();
+                    self.resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
+                if count > 0 {
+                    self.displayed.lock().unwrap().push(count);
+                }
+            }
+            fn on_probe_result(&self, _: ProbeResult) {}
+            fn on_traffic(&self, _: TrafficSample) {}
+        }
+        let (entered, ready) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let listener = Arc::new(PausedListener {
+            entered,
+            resume: Mutex::new(paused),
+            displayed: Mutex::new(Vec::new()),
+        });
+        let (client, dir) = snapshot_client(listener.clone());
+        wait_for(&client, |s| matches!(s.auth, AuthState::SignedOut));
+        let session = client.session_state().session;
+        let first = client.clone();
+        let worker = std::thread::spawn(move || first.update(|s| s.unread_notifications = 1));
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Both writes finish in order. Only the first callback is delayed
+        // before writing the UI's pending snapshot.
+        assert!(client.update_session(session, |_, s| {
+            s.unread_notifications = 2;
+            true
+        }));
+        assert_eq!(client.snapshot().unread_notifications, 2);
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        crate::test_backend::wait_until(|| listener.displayed.lock().unwrap().len() >= 2);
+        client.update(|_| {});
+        assert_eq!(*listener.displayed.lock().unwrap(), [1, 2]);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshot_callbacks_can_reenter_without_nesting_or_repeating() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        #[derive(Default)]
+        struct Reentrant {
+            client: Mutex<std::sync::Weak<Client>>,
+            displayed: Mutex<Vec<u32>>,
+        }
+        impl ClientListener for Reentrant {
+            fn on_snapshot(&self, snapshot: ClientSnapshot) {
+                let count = snapshot.unread_notifications;
+                if matches!(count, 1 | 3) {
+                    let client = self.client.lock().unwrap().upgrade().unwrap();
+                    assert_eq!(client.snapshot().unread_notifications, count);
+                    client.update(|s| s.unread_notifications += 1);
+                    client.update(|_| {});
+                    assert!(self.displayed.lock().unwrap().iter().all(|n| *n < count));
+                    assert_ne!(count, 3, "simulated listener panic after enqueuing 4");
+                }
+                if count > 0 {
+                    self.displayed.lock().unwrap().push(count);
+                }
+            }
+            fn on_probe_result(&self, _: ProbeResult) {}
+            fn on_traffic(&self, _: TrafficSample) {}
+        }
+        let listener = Arc::new(Reentrant::default());
+        let (client, dir) = snapshot_client(listener.clone());
+        *listener.client.lock().unwrap() = Arc::downgrade(&client);
+        wait_for(&client, |s| matches!(s.auth, AuthState::SignedOut));
+        crate::test_backend::wait_until(|| client.delivery.lock().unwrap().pending.is_empty());
+        client.update(|s| s.unread_notifications = 1);
+        assert_eq!(*listener.displayed.lock().unwrap(), [1, 2]);
+        let failure = catch_unwind(AssertUnwindSafe(|| {
+            client.update(|s| s.unread_notifications = 3);
+        }));
+        assert!(failure.is_err());
+        client.update(|s| s.unread_notifications = 5);
+        assert_eq!(*listener.displayed.lock().unwrap(), [1, 2, 4, 5]);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unchanged_snapshots_are_not_resent() {
+        let recorder = Arc::new(Recorder::default());
+        let (client, dir) = snapshot_client(recorder.clone());
         wait_for(&client, |s| matches!(s.auth, AuthState::SignedOut));
         std::thread::sleep(Duration::from_millis(200));
         let before = recorder.0.lock().unwrap().len();
@@ -2050,6 +2301,8 @@ mod tests {
         assert_eq!(recorder.0.lock().unwrap().len(), before);
         let sent = recorder.0.lock().unwrap().clone();
         assert!(sent.windows(2).all(|pair| pair[0] != pair[1]));
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2179,6 +2432,83 @@ mod tests {
     }
 
     #[test]
+    fn older_profile_replies_cannot_replace_a_newer_refresh() {
+        use crate::test_backend::{wait_until, Backend};
+
+        let backend = Backend::new();
+        *backend.profile.lock().unwrap() = Some(FIXTURE.into());
+        let (client, _, dir) = registered_client(&backend, "macos");
+        wait_for(&client, |s| s.profile_status == ProfileStatus::Ready);
+        let session = client.current_session().unwrap();
+        let initial = client.snapshot().profile.unwrap().revision;
+        let renewed = FIXTURE.replace(&initial, &"b".repeat(64));
+
+        let hold_poll = |reply| {
+            *backend.profile.lock().unwrap() = reply;
+            let (release, gate) = std::sync::mpsc::channel();
+            *backend.profile_gate.lock().unwrap() = Some(gate);
+            let polling = client.clone();
+            let poll = std::thread::spawn(move || block_on(polling.fetch_profile(session, false)));
+            wait_until(|| backend.profile_gate.lock().unwrap().is_none());
+            move || {
+                release.send(()).unwrap();
+                poll.join().unwrap().unwrap();
+            }
+        };
+
+        // Complete a manual refresh before the older scheduled reply arrives.
+        for old in [None, Some(FIXTURE.to_string()), Some("{}".to_string())] {
+            let resume = hold_poll(old);
+            *backend.profile.lock().unwrap() = Some(renewed.clone());
+            block_on(client.refresh_profile()).unwrap();
+            assert_eq!(client.profile_raw().unwrap().as_slice(), renewed.as_bytes());
+            resume();
+
+            let snapshot = client.snapshot();
+            assert_eq!(snapshot.profile_status, ProfileStatus::Ready);
+            assert_eq!(snapshot.profile.unwrap().revision, "b".repeat(64));
+            assert_eq!(client.profile_raw().unwrap().as_slice(), renewed.as_bytes());
+            assert!(!client.nodes().is_empty());
+        }
+
+        // A malformed newer reply retains the previous usable profile and
+        // displays the parse error, even when an old valid reply arrives.
+        let resume = hold_poll(Some(FIXTURE.into()));
+        *backend.profile.lock().unwrap() = Some("{}".into());
+        assert!(block_on(client.refresh_profile()).is_err());
+        resume();
+        assert!(matches!(
+            client.snapshot().profile_status,
+            ProfileStatus::Invalid { previous: true, .. }
+        ));
+        assert_eq!(client.profile_raw().unwrap().as_slice(), renewed.as_bytes());
+
+        // A genuine loss of subscription must also survive an older success.
+        let resume = hold_poll(Some(FIXTURE.into()));
+        *backend.profile.lock().unwrap() = None;
+        let error = block_on(client.refresh_profile()).unwrap_err();
+        assert_eq!(error.info().unwrap().code, ErrorCode::NoSubscription);
+        resume();
+        assert_eq!(
+            client.snapshot().profile_status,
+            ProfileStatus::NoSubscription
+        );
+        assert!(client.profile_raw().is_none());
+        assert!(client.nodes().is_empty());
+
+        // A temporary server outage, however, has no new profile decision.
+        let resume = hold_poll(Some(renewed.clone()));
+        *backend.profile_unavailable.lock().unwrap() = true;
+        assert!(block_on(client.refresh_profile()).is_err());
+        resume();
+        assert_eq!(client.snapshot().profile_status, ProfileStatus::Ready);
+        assert_eq!(client.profile_raw().unwrap().as_slice(), renewed.as_bytes());
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn nodes_not_ready_is_fetched_again_until_ready() {
         let (base, paths) = serve(restore_then([
             nodes_not_ready(),
@@ -2296,6 +2626,129 @@ mod tests {
         assert_eq!(platform.opened.lock().unwrap().as_slice(), [expected]);
 
         client.auth_cancel();
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn manual_refresh_recovers_after_initial_account_load_failure() {
+        let mut responses = vec![
+            ("200 OK", r#"{"refresh_token":"jyr_prepared"}"#.to_string()),
+            ("200 OK", token_set("jyr_active")),
+            (
+                "503 Service Unavailable",
+                r#"{"detail":"temporarily down"}"#.into(),
+            ),
+        ];
+        responses.extend(signed_in_data());
+        let (base, paths) = serve(responses);
+        let (client, data_dir) = client(&base, saved_login());
+
+        let snapshot = wait_for(&client, |s| s.last_error.is_some());
+        assert_eq!(snapshot.profile_status, ProfileStatus::Loading);
+        assert_eq!(
+            snapshot.last_error.as_ref().unwrap().code,
+            ErrorCode::ServerUnavailable
+        );
+        assert!(!client.session_state().account_loaded);
+        assert!(snapshot.account.is_none());
+        assert!(snapshot.team.is_none());
+
+        block_on(client.refresh_profile()).unwrap();
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.profile_status, ProfileStatus::Ready);
+        assert!(snapshot.last_error.is_none(), "{:?}", snapshot.last_error);
+        assert!(client.session_state().account_loaded);
+        assert_eq!(snapshot.account.as_ref().unwrap().name, "Jerry");
+        assert_eq!(snapshot.team.as_ref().unwrap().id, "t1");
+        assert_eq!(snapshot.profile.as_ref().unwrap().node_count, 3);
+        assert_eq!(
+            paths.lock().unwrap().as_slice(),
+            [
+                "POST /api/v1/auth/device/refresh",
+                "POST /api/v1/auth/device/refresh/commit",
+                "GET /api/v1/users/me",
+                "GET /api/v1/users/me",
+                "GET /api/v1/me/teams",
+                "GET /api/v1/me/proxy-profile",
+            ]
+        );
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn team_switch_profile_failure_surfaces_error_and_recovers_on_retry() {
+        let mut responses = vec![
+            ("200 OK", r#"{"refresh_token":"jyr_prepared"}"#.to_string()),
+            ("200 OK", token_set("jyr_active")),
+        ];
+        responses.extend(signed_in_data());
+        responses.extend([
+            (
+                "200 OK",
+                format!(
+                    r#"{{"id":"t2","name":"Work","is_personal":false,"token":"{}"}}"#,
+                    jwt(r#"{"aud":["ppvpn"]}"#)
+                ),
+            ),
+            (
+                "503 Service Unavailable",
+                r#"{"detail":"backend unavailable"}"#.into(),
+            ),
+            ("200 OK", FIXTURE.into()),
+        ]);
+        let (base, _) = serve(responses);
+        let (client, data_dir) = client(&base, saved_login());
+        wait_for(&client, |s| s.profile_status == ProfileStatus::Ready);
+
+        let error = block_on(client.switch_team("t2".into())).unwrap_err();
+        assert_eq!(error.info().unwrap().code, ErrorCode::ServerUnavailable);
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.team.as_ref().unwrap().id, "t2");
+        assert_eq!(snapshot.profile_status, ProfileStatus::Loading);
+        assert_eq!(
+            snapshot.last_error.as_ref().unwrap().code,
+            ErrorCode::ServerUnavailable
+        );
+        assert!(client.nodes().is_empty());
+
+        block_on(client.refresh_profile()).unwrap();
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.profile_status, ProfileStatus::Ready);
+        assert!(snapshot.last_error.is_none(), "{:?}", snapshot.last_error);
+        assert_eq!(snapshot.profile.as_ref().unwrap().node_count, 3);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn profile_forbidden_surfaces_error_and_recovers_on_retry() {
+        let (base, _) = serve(restore_then([
+            (
+                "403 Forbidden",
+                r#"{"code":"FORBIDDEN","detail":"no IP has been assigned to this member"}"#.into(),
+            ),
+            ("200 OK", FIXTURE.into()),
+        ]));
+        let (client, data_dir) = client(&base, saved_login());
+
+        let snapshot = wait_for(&client, |s| s.last_error.is_some());
+        assert_eq!(snapshot.profile_status, ProfileStatus::Loading);
+        let error = snapshot.last_error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::ProfileFetchFailed);
+        assert!(
+            error.detail.contains("HTTP 403 FORBIDDEN"),
+            "{}",
+            error.detail
+        );
+        assert!(client.nodes().is_empty());
+
+        block_on(client.refresh_profile()).unwrap();
+        let snapshot = client.snapshot();
+        assert_eq!(snapshot.profile_status, ProfileStatus::Ready);
+        assert!(snapshot.last_error.is_none(), "{:?}", snapshot.last_error);
+        assert_eq!(snapshot.profile.as_ref().unwrap().node_count, 3);
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }

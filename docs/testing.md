@@ -58,14 +58,14 @@
 
 ## L3 系统
 
-**位置：** `runtime/netns_tests.rs`、`tunrules/linux_tests.rs`、`runtime/windows_tests.rs`，桌面端的 `crates/desktop/src/e2e_linux.rs`；脚本在 `test/netns/` 和 `test/lab/localdns/`。代码用 `#[cfg(feature = "system")]` 圈起来，测试本身 `#[ignore]`，所以普通的 `cargo test` 永远不碰宿主的路由。
+**位置：** `runtime/netns_tests.rs`、`tunrules/linux_tests.rs`、`runtime/windows_tests.rs`；脚本在 `test/netns/` 和 `test/lab/localdns/`。代码用 `#[cfg(feature = "system")]` 圈起来，测试本身 `#[ignore]`，所以普通的 `cargo test` 永远不碰宿主的路由。
 
 **约束：**
 - Linux：每个测试在自己的网络命名空间里跑（`test/netns/run.sh`），前后核对宿主的路由、规则、网卡、nftables 和 DNS，任何差异都算失败；
 - Windows：管理员身份，TUN 只路由 `198.18.0.0/16`，runner 自己的流量不受影响，前后核对适配器、路由、DNS 和 WFP 过滤器；
 - 需要故障注入时用 feature `fault-injection`，只有测试构建打开它，发行构建拒绝它（`tools/release-features-check.sh`）。
 
-**写什么：** TUN 的策略路由守护、网络变化（dns-local 跟随默认网卡、断网期间不切内核，严格模式 `SWITCH_GRACE_MS=0`）、实例失败和被 kill -9 之后的清理与重建（G7）、桌面增强模式端到端。
+**写什么：** TUN 的策略路由守护、网络变化（dns-local 跟随默认网卡、断网期间不切内核，严格模式 `SWITCH_GRACE_MS=0`）、实例失败和被 kill -9 之后的清理与重建（G7）。
 
 **目标：** 少而精。L3 的一条用例抵得上几十条 L1，验证的是"串起来没串味"，不是覆盖每个分支。
 
@@ -87,19 +87,23 @@
 | `advisories` | cargo-deny（`deny.toml`）：Cargo.lock 对 RustSec 安全公告，以及依赖来源（只许 crates.io 和列出的 git 仓库，git 依赖要钉 tag 或 rev）。公告只在改了依赖的 PR（`tools/ci-changes.sh` 的 `deps`）上算失败，其他 PR 上是警告；暂时修不了的公告列在 `deny.toml` 的 `ignore` 里，写明原因和修复它的 issue 或 PR |
 | `unit` | L1（`make test-unit`） |
 | `integration` | L2（`make test-integration`），与 L1 并行 |
-| `desktop` | 桌面各层：特权 service、客户端 crate 和移动端隧道宿主（`crates/tunnel-host`，Linux 上）的测试与 clippy、桌面/Android 发布脚本、实际 release workflow 条件的 Node 测试、Swift 绑定和 AppLogic 测试 |
-| `linux` | Linux 自己的：网络命名空间里的 L3（`make test-system`：tun 及 G7、network-change），以及桌面增强模式端到端 |
+| `desktop` | 桌面各层：特权 service、客户端 crate、`ppvpn-flutter` 桥接与移动端隧道宿主（`crates/tunnel-host`，Linux 上）的测试与 clippy、桌面/Android 发布脚本、实际 release workflow 条件的 Node 测试 |
+| `linux` | Linux 自己的：网络命名空间里的 L3（`make test-system`：tun 及 G7、network-change） |
 | `macos` | macOS 自己的：整个 workspace 在 aarch64 上的 clippy（x86_64 只检查 btls-sys 用的是预编译的 BoringSSL：我们没有按架构区分的代码，构建脚本要 Apple SDK，也搬不到 Linux 上）、macOS 平台测试（原生版 app 不再构建，#459） |
 | `windows` | Windows 自己的：桌面链接的 crate 在 MSVC 上的 clippy、Windows 平台测试、G7 Windows（原生版 app 已删除，#459、#522） |
 | `flutter` | Flutter 桌面 app（#401）在 Linux、macOS、Windows 上构建和冒烟测试，只在它或它构建所用的 crate（客户端、core、account、engine-host、service）变了的时候；`flutter analyze` 和 `flutter test checks/` 只在 Linux 上跑（#459） |
 | `android` | Android APK 构建、真实更新插件的 Robolectric 与签名工具测试、模拟器 VPN 冒烟测试。Flutter、隧道宿主或 `tools/desktop/ci/android-update-tests/` 变化时运行 |
-| `ios` | iOS 模拟器应用构建和冒烟测试 |
+| `ios` | iOS 模拟器应用构建和冒烟测试。修改 `ppvpn_tunnel.h` 或 `build-xcframework.sh` 时也会运行，核对扩展导出符号并链接模拟器版本 |
 | `tunnel (ios)` | 移动端隧道宿主给 iOS 网络扩展的 XCFramework（#448，`crates/tunnel-host/scripts/build-xcframework.sh`），PR 上只构建真机一片（网络扩展不在模拟器里运行；完整的 XCFramework 由 `release.yml` 给 TestFlight 构建）。只在隧道宿主、engine-host、依赖、ci.yml 或只有 iOS 才编译的 core 代码变了的时候（`tools/ci-changes.sh` 的 `tunnel`），因为 macOS runner 很少。冷构建约 25 分钟，Rust 缓存用自己的 `tunnel` 键 |
 | `tunnel (android)` | 移动端隧道宿主给 Android VpnService 的 `libppvpn_tunnel.so`（#448，`crates/tunnel-host/scripts/build-android.sh`），PR 上只构建 arm64-v8a，并对 Android 目标跑 clippy（JNI 绑定只在 Android 上编译）。触发条件同 `tunnel (ios)`，跑在 Linux runner 上，不缓存 |
 
 L1 和 L2 只跑一遍（`unit`、`integration`）；`macos`、`windows` 不重跑，只编译（clippy 覆盖各平台 `cfg` 的代码）并跑平台测试。
 
+若只改了 WinSparkle 构建脚本、补丁、全屏检测头文件或 Windows 的 window_manager 布局钩子，Flutter 矩阵只在 Windows 上构建客户端、打包安装程序并运行安装冒烟测试。
+
 只改了 `docs/` 或 Markdown 的 PR，各 job 照样运行并报告，但都跳过构建和测试步骤（`tools/ci-changes.sh` 的 `code`）；`lint` 仍做敏感信息检查，`advisories` 照常检查（只读 Cargo.lock，约一分钟）。
+
+文件移动或重命名时，CI 按新旧两个路径决定要跑的任务。例如把 Flutter 资源移到 `docs/` 后，仍会构建 Flutter 和 Android 应用。
 
 手动重跑：`gh workflow run ci.yml --ref <分支>`（`windows` 的 G7 Windows 这时跑 5 遍）。
 
@@ -130,6 +134,32 @@ helper 及上层目录的符号链接拒绝、损坏包的拒绝；只调用 hel
 使用正式签名的 macOS 更新安装、服务替换，以及 Windows `/SERVICEUPDATE` 在 SYSTEM 下对其他会话应用的
 拒绝和应用/代理重新打开行为，仍需在隔离的原生系统上验收；NSIS 编译只验证安装脚本可以生成安装程序。
 
+### macOS APNs 与打包检查
+
+在仓库根运行 `python3 apps/flutter/checks/macos_push_test.py`：profile 的允许/拒绝条件、签名前的
+profile/entitlement 准备、无签名时清理旧 profile，以及 `macpkg` 的路径分类；有 Swift 编译器时还编译并运行
+实际 `PushInbox.swift`，检查冷启动回调、token 轮换、重复点击和 payload 过滤。CI 在 `flutter (macos-15)`
+上执行，runner 自带 Swift。它不使用 Apple 账号、签名私钥或真实 APNs。
+
+Rust 的 `crates/desktop/src/device/apple_tests.rs` 随客户端测试运行，覆盖 Apple 按安装绑定注册、token 轮换、
+五类 409 冲突处理（含 `DEVICE_TOKEN_OWNERSHIP_CONFLICT` 不重试不弹窗）、退出登录解绑顺序以及 macOS 本地旧代理文件清理；
+通知生命周期测试检查后台停止未读轮询、恢复时刷新、`delivery_id` 单条站内信拉取，以及 Windows/Linux 行为不变。
+macOS 本地运行时用短临时目录，避免测试 Unix socket 超过路径长度限制：
+
+```sh
+TMPDIR=/tmp PPVPN_API_BASE_DEFAULT=https://api.example.test \
+  cargo test --locked -p ppvpn-account -p ppvpn-desktop --lib
+```
+
+Flutter 的 `checks/mobile_push_test.dart`、`checks/messages_push_test.dart` 随
+`cd apps/flutter && flutter test --no-pub checks` 运行，覆盖共享回调和当前账号的消息跳转。
+
+`Package (macOS)` 检查实际 arm64 安装包：Sparkle 独立解析、旧代理/FFI 不在包内、服务程序、签名、DMG、
+展开后的 pkg 和 release-meta。`apps/flutter/packaging/macos/` 的清单、锁文件或 entitlement 改动也会触发它。
+#539 的本地验证已通过生成的 Flutter release 构建及 ad-hoc DMG/pkg 打包和校验，**未启动应用**。
+真实 Developer ID APNs 注册/收取、系统权限交互、通知唤起已退出的应用，以及已安装旧代理的迁移仍需
+[真机 QA](desktop/qa-checklist.md#macos)；这些结果不能由 mailbox 单测或 ad-hoc 签名推断。
+
 ### 缓存
 
 PR 只读缓存，不写；`ci.yml` 里没有任何一步保存缓存（setup-go 的也关了）。缓存在合入 main 时由 `release.yml` 的 `cache-*` job 保存。rust-cache 的键里有工具链、`CARGO*`/`RUST*`/`CC*` 环境变量和所有清单与锁文件的哈希，所以 job 只在两种情况下运行：`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml` 或 `.cargo/config.toml` 变了（`tools/ci-changes.sh` 的 `lock`），或者 main 上已经没有这个键（被挤掉了）。运行时先只查确切的键，命中就什么都不编；没命中才从零编译并保存。仓库的缓存总共 20 GB，超出时 GitHub 先删最久没用的；总量超过 19 GB 时，缺的键也不重建，免得重建一个又挤掉另一个。
@@ -156,9 +186,11 @@ rust-cache 只缓存依赖，所以依赖不变时，旧缓存一直有效。Flu
 
 ## 测试用的 Go 辅助程序
 
+`apps/flutter/e2e/run.sh` 用 `test` 目录的 Go 模块构建 `fakenode`。单独改动 `test/fakenode/*.go`、`test/go.mod` 或 `test/go.sum` 时，Flutter 矩阵只运行 macOS 和 Windows 的桌面检查，跳过 macOS 安装包构建。
+
 `test/go.mod` 是一个只给测试用的 Go module，不进入任何发行物：
 
-- `test/fakenode`：桌面增强模式端到端用的 Shadowsocks 2022 节点；
+- `test/fakenode`：桌面端到端测试（`apps/flutter/e2e`）用的 Shadowsocks 2022 节点；
 - `test/lab/localdns/ldnslab`：网络变化脚本用的 DNS 辅助程序；
 - `test/perf/*`：性能检查的假节点和负载；
 - `test/lab/engine/mksrs`：实验网的规则集生成。

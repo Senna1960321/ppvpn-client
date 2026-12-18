@@ -21,10 +21,8 @@ use tokio::sync::watch;
 
 use crate::error::{codes, Error};
 
-pub(crate) use availability::{probe_availability, AVAILABILITY_TIMEOUT};
-pub(crate) use entrance::{
-    probe_entrances, Net, SystemNet, ENTRANCE_CONCURRENCY, ENTRANCE_TIMEOUT,
-};
+pub(crate) use availability::probe_availability;
+pub(crate) use entrance::{probe_entrances, Net, SystemNet};
 
 /// The error codes of a probe result (Core API v1's), as opposed to the
 /// error of the call.
@@ -52,6 +50,7 @@ pub(crate) mod result_codes {
 pub(crate) enum DefaultInterface {
     /// The engine cannot tell (not running, no monitor): probe.
     Unknown,
+    #[cfg_attr(not(test), allow(dead_code))]
     Present,
     /// Offline: fail at once, probe nothing.
     Absent,
@@ -78,8 +77,10 @@ fn timeout_of(ms: u64, fallback: Duration) -> Duration {
 }
 
 /// Ends probes in flight: what has not finished reports CANCELED.
+#[cfg(test)]
 pub(crate) struct Canceller(watch::Sender<bool>);
 
+#[cfg(test)]
 impl Canceller {
     pub(crate) fn cancel(&self) {
         self.0.send_replace(true);
@@ -91,6 +92,7 @@ impl Canceller {
 pub(crate) struct Cancel(watch::Receiver<bool>);
 
 impl Cancel {
+    #[cfg(test)]
     pub(crate) fn new() -> (Canceller, Cancel) {
         let (tx, rx) = watch::channel(false);
         (Canceller(tx), Cancel(rx))
@@ -98,7 +100,7 @@ impl Cancel {
 
     /// Never cancelled.
     pub(crate) fn never() -> Cancel {
-        Cancel::new().1
+        Cancel(watch::channel(false).1)
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {

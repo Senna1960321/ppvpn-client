@@ -225,13 +225,14 @@ fn start_applies_the_profile_and_selections_are_saved_once_core_took_them() {
     assert_eq!(session.ok(&["status"])["selected_node_id"], SAN_JOSE);
 
     // A node core does not know is an argument error and changes nothing.
+    let before = std::fs::read(session.paths().settings).unwrap();
     let (code, refused) = session.run(&["use", "no-such-node"]);
     assert_eq!(
         (code, refused["code"].as_str()),
         (2, Some("NODE_NOT_FOUND")),
         "{refused}"
     );
-    assert_eq!(session.settings()["selected_node_id"], SAN_JOSE);
+    assert_eq!(std::fs::read(session.paths().settings).unwrap(), before);
     assert_eq!(session.ok(&["status"])["selected_node_id"], SAN_JOSE);
 }
 
@@ -255,13 +256,14 @@ fn ingress_pins_follow_core_and_are_saved() {
     assert_eq!(pinned(&session), Value::Null);
 
     assert_eq!(
-        session.ok(&["ingress", "pin", TOKYO, "9002"]),
+        session.ok(&["ingress", "--no-color", "pin", TOKYO, "9002"]),
         json!({"ok": true, "node_id": TOKYO, "pinned_endpoint_key": "9002"})
     );
     assert_eq!(pinned(&session), "9002");
     assert_eq!(session.settings()["ingress_pins"], json!({TOKYO: "9002"}));
 
     // An ingress the node does not have: refused, and the pin stays.
+    let before = std::fs::read(session.paths().settings).unwrap();
     let (code, refused) = session.run(&["ingress", "pin", TOKYO, "9003"]);
     assert_eq!(
         (code, refused["code"].as_str()),
@@ -269,14 +271,71 @@ fn ingress_pins_follow_core_and_are_saved() {
         "{refused}"
     );
     assert_eq!(pinned(&session), "9002");
-    assert_eq!(session.settings()["ingress_pins"], json!({TOKYO: "9002"}));
+    assert_eq!(std::fs::read(session.paths().settings).unwrap(), before);
 
     assert_eq!(
-        session.ok(&["ingress", "auto", TOKYO]),
+        session.ok(&["ingress", "--no-color", "auto", TOKYO]),
         json!({"ok": true, "node_id": TOKYO, "pinned_endpoint_key": null})
     );
     assert_eq!(pinned(&session), Value::Null);
     assert!(session.settings().get("ingress_pins").is_none());
+}
+
+#[test]
+fn oversized_choices_leave_the_live_instance_and_saved_settings_unchanged() {
+    let session = Session::new();
+    let mut profile = fixture();
+    let mut settings = ppvpn_cli::settings::Settings::default();
+    // Keep the two original nodes free for edits. Pin 250 additional nodes
+    // with valid 128-byte IDs and keys, shortening one key to fit exactly.
+    for i in 0..250 {
+        let mut node = profile["nodes"][1].clone();
+        let id = format!("n{i:0127}");
+        let key = if i == 0 {
+            format!("k{i:0122}")
+        } else {
+            format!("k{i:0127}")
+        };
+        node["id"] = json!(id);
+        node["ingresses"][0]["endpoint_key"] = json!(key);
+        profile["nodes"].as_array_mut().unwrap().push(node);
+        settings.ingress_pins.insert(id, key);
+    }
+    session.write_profile(&profile);
+    let path = session.paths().settings;
+    settings.save(&path).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    assert_eq!(saved.len(), 64 * 1024);
+    session.ok(&["start"]);
+
+    let edits = [
+        &["mode", "global"][..],
+        &["use", SAN_JOSE],
+        &["ingress", "pin", TOKYO, "9002"],
+    ];
+    for args in edits {
+        let (code, error) = session.run(args);
+        assert_eq!(code, 8, "{args:?}: {error}");
+        assert_eq!(error["code"], "SETTINGS_UNAVAILABLE");
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+    let status = session.ok(&["status"]);
+    assert_eq!(status["routing_mode"], "rules");
+    assert_eq!(status["selected_node_id"], TOKYO);
+    assert_eq!(status["nodes"][0]["node_id"], TOKYO);
+    assert!(status["nodes"][0]["pinned_endpoint_key"].is_null());
+
+    // An edit that frees space still works at the limit. The three choices
+    // now fit and survive a fresh apply from disk.
+    let first = settings.ingress_pins.keys().next().unwrap();
+    session.ok(&["ingress", "auto", first]);
+    for args in edits {
+        session.ok(args);
+    }
+    let status = session.ok(&["start"]);
+    assert_eq!(status["routing_mode"], "global");
+    assert_eq!(status["selected_node_id"], SAN_JOSE);
+    assert_eq!(status["nodes"][0]["pinned_endpoint_key"], "9002");
 }
 
 #[test]
@@ -328,10 +387,15 @@ fn a_mode_change_on_an_expired_profile_fetches_a_new_one() {
     session.write_profile(&short_lived);
     let started = session.ok(&["start"]);
     assert_eq!(started["revision"], short_lived["revision"], "{started}");
+    session.ok(&["ingress", "pin", TOKYO, "9002"]);
 
-    // What the next download returns.
+    // The renewed profile no longer offers the pinned ingress.
     let mut renewed = fixture();
     renewed["revision"] = json!("2026-09-29T00:00:00Z#2");
+    renewed["nodes"][0]["ingresses"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
     session.write_profile(&renewed);
     while now() <= expires {
         std::thread::sleep(Duration::from_millis(200));
@@ -345,6 +409,7 @@ fn a_mode_change_on_an_expired_profile_fetches_a_new_one() {
     assert_eq!(status["revision"], renewed["revision"], "{status}");
     assert_eq!(status["routing_mode"], "global", "{status}");
     assert_eq!(session.settings()["routing_mode"], "global");
+    assert!(session.settings().get("ingress_pins").is_none());
 }
 
 #[test]
@@ -504,4 +569,146 @@ fn traffic_answers_with_a_reading_taken_after_the_question() {
         let measured = unix_millis(traffic["measured_at"].as_str().unwrap());
         assert!(measured >= asked, "{traffic} predates {asked} ms");
     }
+}
+
+#[test]
+fn saved_choices_release_the_lock_before_writing_warnings_and_results() {
+    // A slow pipe can block Write indefinitely. Check inside the writer
+    // instead of racing a second process against a timeout.
+    struct Output(PathBuf, Vec<u8>);
+    impl std::io::Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let lock = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&self.0)?;
+            lock.try_lock()
+                .expect("settings lock still held during output");
+            self.1.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let session = Session::new();
+    session.write_profile(&fixture());
+    // Start will warn about both the obsolete pin and the missing node.
+    let mut settings = ppvpn_cli::settings::Settings {
+        selected_node_id: Some("removed-node".into()),
+        ..Default::default()
+    };
+    settings.ingress_pins.insert(TOKYO.into(), "absent".into());
+    settings.save(&session.paths().settings).unwrap();
+    for args in [
+        &["start"][..],
+        &["mode", "global"],
+        &["use", SAN_JOSE],
+        &["ingress", "pin", TOKYO, "9002"],
+        &["ingress", "auto", TOKYO],
+    ] {
+        let output = || Output(session.paths().config_dir.join("settings.lock"), Vec::new());
+        let mut out = output();
+        let mut warnings = output();
+        let argv: Vec<_> = ["ppvpn", "--json"]
+            .iter()
+            .chain(args)
+            .map(|s| (*s).into())
+            .collect();
+        let code = ppvpn_cli::run_with(
+            &argv,
+            &session.env(),
+            &session.hooks,
+            &mut out,
+            &mut warnings,
+        );
+        assert_eq!(code, 0, "{args:?}");
+        assert_eq!(serde_json::from_slice::<Value>(&out.1).unwrap()["ok"], true);
+        if args == ["start"] {
+            let text = String::from_utf8(warnings.1).unwrap();
+            let mut lines = text.lines();
+            assert!(lines.next().unwrap().contains("ingress absent"));
+            assert!(lines.next().unwrap().contains("selected node"));
+            assert_eq!(session.settings()["selected_node_id"], TOKYO);
+            assert!(session.settings().get("ingress_pins").is_none());
+        }
+    }
+}
+
+#[test]
+fn concurrent_choices_survive_the_next_start() {
+    let session = Session::new();
+    session.write_profile(&fixture());
+    session.ok(&["start"]);
+    let choices: &[&[&str]] = &[
+        &["use", SAN_JOSE],
+        &["ingress", "pin", TOKYO, "9002"],
+        &["ingress", "pin", SAN_JOSE, "9003"],
+    ];
+    let barrier = std::sync::Barrier::new(choices.len());
+    std::thread::scope(|scope| {
+        for &args in choices {
+            let barrier = &barrier;
+            let home = session.home.path();
+            scope.spawn(move || {
+                barrier.wait();
+                let output = std::process::Command::new(env!("CARGO_BIN_EXE_ppvpn"))
+                    .arg("--json")
+                    .args(args)
+                    .env_clear()
+                    .env("HOME", home)
+                    .env("XDG_STATE_HOME", home.join("state"))
+                    .env("XDG_CONFIG_HOME", home.join("config"))
+                    .env("TOKIO_WORKER_THREADS", "2")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+            });
+        }
+    });
+    assert_eq!(session.settings()["selected_node_id"], SAN_JOSE);
+    assert_eq!(
+        session.settings()["ingress_pins"],
+        json!({TOKYO: "9002", SAN_JOSE: "9003"})
+    );
+    let started = session.ok(&["start"]);
+    assert_eq!(started["selected_node_id"], SAN_JOSE);
+    for (id, pin) in [(TOKYO, "9002"), (SAN_JOSE, "9003")] {
+        let state = session.ok(&["ingress", id]);
+        assert_eq!(state["nodes"][0]["pinned_endpoint_key"], pin);
+    }
+}
+
+#[test]
+fn unavailable_temporary_storage_leaves_live_and_saved_choices_unchanged() {
+    let session = Session::new();
+    session.write_profile(&fixture());
+    session.ok(&["start"]);
+    session.ok(&["mode", "rules"]);
+    let paths = session.paths();
+    let before = session.settings();
+    // Simulate a directory that cannot accept another temporary file.
+    for attempt in 0..16 {
+        let name = format!(".tmp-{}-{attempt}", std::process::id());
+        std::fs::write(paths.config_dir.join(name), b"busy").unwrap();
+    }
+    for args in [
+        &["mode", "global"][..],
+        &["use", SAN_JOSE],
+        &["ingress", "pin", TOKYO, "9002"],
+    ] {
+        let (code, error) = session.run(args);
+        assert_eq!(code, 8);
+        assert_eq!(error["code"], "SETTINGS_UNAVAILABLE");
+        assert_eq!(session.settings(), before);
+    }
+    let status = session.ok(&["status"]);
+    assert_eq!(status["routing_mode"], "rules");
+    assert_eq!(status["selected_node_id"], TOKYO);
+    assert!(status["nodes"][0]["pinned_endpoint_key"].is_null());
 }

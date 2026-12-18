@@ -42,6 +42,7 @@
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY   an R2 API token with object read and write
 #                             access to it (upload and --check)
 #   AWS_DEFAULT_REGION        auto
+#   ALLOW_DOWNGRADE           true only for an explicit stable rollback
 set -euo pipefail
 
 die() { echo "upload-downloads: $*" >&2; exit 1; }
@@ -89,7 +90,9 @@ for platform in "${PLATFORMS[@]}"; do
   [[ "$(field .version)" == "$VERSION" ]] || die "$platform: version is $(field .version), not $VERSION"
   [[ "$(field .build)" == "$VERSION.$BUILD" ]] || die "$platform: build is $(field .build), not $VERSION.$BUILD"
   [[ -n "$(field .min_os)" ]] || die "$platform: min_os is missing"
-  date -u -d "$(field .published_at)" +%s >/dev/null 2>&1 || die "$platform: published_at is not a time: $(field .published_at)"
+  published_at="$(field .published_at)"
+  [[ "$published_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] &&
+    date -u -d "$published_at" +%s >/dev/null 2>&1 || die "$platform: published_at is not a UTC timestamp: $published_at"
   file="$(field .file)"
   [[ "$file" =~ ^[A-Za-z0-9._+~-]+$ ]] || die "$platform: unexpected file name: $file"
   [[ -f "$DIR/$file" ]] || die "$platform: $file is missing"
@@ -192,15 +195,23 @@ done <"$PLAN"
 
 if [[ "$CHECK_ONLY" == 1 ]]; then
   echo "bucket $R2_BUCKET: release objects already there with the same content: ${#SKIP[@]}"
-  for platform in "${PLATFORMS[@]}"; do
-    key="$POINTERS/release-meta-$platform.json"
-    if has "$key"; then
-      s3api get-object --bucket "$R2_BUCKET" --key "$key" "$WORK/pointer" >/dev/null
+fi
+
+# A partial deployment can leave one platform ahead of the others. Compare
+# every existing pointer before uploading any files, including on a job retry.
+for platform in "${PLATFORMS[@]}"; do
+  key="$POINTERS/release-meta-$platform.json"
+  if has "$key"; then
+    s3api get-object --bucket "$R2_BUCKET" --key "$key" "$WORK/pointer" >/dev/null
+    python3 "$(dirname "$0")/check_deployment.py" "$key" "$WORK/release-meta-$platform.json" "$WORK/pointer"
+    if [[ "$CHECK_ONLY" == 1 ]]; then
       echo "would move  $key  from $(jq -r '"\(.version) (build \(.build)), \(.path)"' "$WORK/pointer") to $VERSION (build $VERSION.$BUILD)"
-    else
-      echo "would create  $key"
     fi
-  done
+  elif [[ "$CHECK_ONLY" == 1 ]]; then
+    echo "would create  $key"
+  fi
+done
+if [[ "$CHECK_ONLY" == 1 ]]; then
   echo "check only: wrote nothing"
   exit 0
 fi

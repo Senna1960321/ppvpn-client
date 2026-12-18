@@ -116,8 +116,6 @@ pub(crate) mod test_support {
     pub(crate) struct MemoryPlatform {
         pub(crate) blob: Mutex<Option<Vec<u8>>>,
         pub(crate) opened: Mutex<Vec<String>>,
-        /// How long the uninstall hook takes (admin prompt, service stop).
-        pub(crate) uninstall_delay: Mutex<Option<std::time::Duration>>,
     }
 
     impl MemoryPlatform {
@@ -157,10 +155,6 @@ pub(crate) mod test_support {
             Ok(())
         }
         fn uninstall_privileged_service(&self) -> Result<(), PlatformError> {
-            let delay = *self.uninstall_delay.lock().unwrap();
-            if let Some(delay) = delay {
-                std::thread::sleep(delay);
-            }
             Ok(())
         }
     }

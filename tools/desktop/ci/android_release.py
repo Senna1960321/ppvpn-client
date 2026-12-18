@@ -77,6 +77,10 @@ def site_files(assets, site_base, channel, expected_version, expected_build):
     if meta["version"] != expected_version or meta["version_code"] != expected_build:
         raise ValueError("APK and desktop release versions differ")
     source = Path(assets) / meta["file"]
+    # One metadata file describes exactly one website APK. Collection
+    # publishes every artifact, including any stale APK beside this one.
+    if any(apk != source for apk in Path(assets).glob("*-android.apk")):
+        raise ValueError("additional APK has no release metadata")
     if source.stat().st_size != meta["length"] or digest(source) != meta["sha256"]:
         raise ValueError("APK bytes differ from the signed release metadata")
     base = urlsplit(site_base)

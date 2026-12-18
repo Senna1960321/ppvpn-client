@@ -216,6 +216,20 @@ class Build(unittest.TestCase):
                     site.build(assets, "v0.4.0", "stable", DOWNLOAD, SITE, out)
                 self.assertEqual(os.listdir(out), [])
 
+    def test_padded_build_copies_to_the_directory_named_in_the_feeds(self):
+        release(self.assets.name, build="0012", packages="signed")
+        written = site.build(self.assets.name, "v0.4.0", "stable", DOWNLOAD, SITE, self.out.name,
+                             installers_on_site=True)
+        pointer = self.pointer()
+        self.assertEqual(pointer["build"], 12)
+        for platform, entry in pointer["platforms"].items():
+            feed = os.path.join(self.out.name, "desktop", "stable", f"appcast-{platform}.xml")
+            self.assertEqual(ET.parse(feed).find("channel/item/enclosure").get("url"), entry["url"])
+            for key in ("url", "install_url") if platform in site.SILENT else ("url",):
+                relative = entry[key].removeprefix(SITE + "/")
+                self.assertIn(relative, written)
+                self.assertTrue(os.path.isfile(os.path.join(self.out.name, relative)))
+
     def test_installers_on_site_need_the_installers(self):
         release(self.assets.name)
         os.remove(os.path.join(self.assets.name, FILES["windows-x64"]))
@@ -256,6 +270,37 @@ class Build(unittest.TestCase):
         for tag, channel in (("v0.4.1", "stable"), ("desktop-v0.4.0", "stable"), ("v0.4.0-dev.1234", "dev")):
             with self.subTest(tag=tag, channel=channel), self.assertRaises(site.Refused):
                 self.build(tag=tag, channel=channel)
+
+    def test_desktop_only_rejects_unusable_bases_before_writing(self):
+        release(self.assets.name, packages="signed")
+        for bad in (SITE + "?source=web", SITE + "#latest", SITE + "/?", SITE + "/#",
+                    "https:///prefix", "https://updates example.com", SITE + ":bad",
+                    SITE + ":65536", SITE + ":0", "https://[bad"):
+            for download, origin in ((bad, SITE), (DOWNLOAD, bad)):
+                with self.subTest(download=download, origin=origin), tempfile.TemporaryDirectory() as out:
+                    current = os.path.join(out, "desktop", "channels", "stable.json")
+                    os.makedirs(os.path.dirname(current))
+                    with open(current, "w", encoding="utf-8") as f:
+                        f.write("previous pointer")
+                    with self.assertRaises(site.Refused):
+                        site.build(self.assets.name, "v0.4.0", "stable", download, origin, out,
+                                   installers_on_site=True)
+                    with open(current, encoding="utf-8") as f:
+                        self.assertEqual(f.read(), "previous pointer")
+                    self.assertEqual(os.listdir(out), ["desktop"])
+
+    def test_desktop_base_with_port_and_path_prefix(self):
+        release(self.assets.name, packages="signed")
+        origin = SITE + ":8443/files"
+        site.build(self.assets.name, "v0.4.0", "stable", DOWNLOAD + "/", origin + "/",
+                   self.out.name, installers_on_site=True)
+        pointer = self.pointer()
+        self.assertEqual(pointer["sha256sums_url"], DOWNLOAD + "/v0.4.0/SHA256SUMS")
+        for entry in pointer["platforms"].values():
+            for key in ("url", "appcast_url", "install_url"):
+                if key in entry:
+                    self.assertTrue(entry[key].startswith(origin + "/desktop/"))
+                    self.assertIn(entry[key][len(origin) + 1:], self.written())
 
     def test_bases_must_be_https(self):
         release(self.assets.name)
@@ -314,28 +359,6 @@ class Downgrade(unittest.TestCase):
         with self.assertRaises(site.Refused):
             self.publish("0.4.1", "1235", {"schema": 1})
 
-    def test_newer_release_supersedes_legacy_five_platform_pointer(self):
-        current = self.published("0.7.7", "385")
-        current["platforms"]["linux-x64-deb"] = {
-            "file": "PPVPN-0.7.7-linux-x64.deb",
-            "url": f"{DOWNLOAD}/v0.7.7/PPVPN-0.7.7-linux-x64.deb",
-            "length": 50935198,
-            "sha256": "08" * 32,
-            "min_os": "ubuntu-22.04",
-        }
-        current["platforms"]["linux-x64-rpm"] = {
-            "file": "PPVPN-0.7.7-linux-x64.rpm",
-            "url": f"{DOWNLOAD}/v0.7.7/PPVPN-0.7.7-linux-x64.rpm",
-            "length": 45086781,
-            "sha256": "b8" * 32,
-            "min_os": "fedora-36",
-        }
-        with self.assertRaises(site.Refused):
-            site.check_pointer(current, "stable")
-        self.assertEqual(self.publish("0.7.8", "386", current), ["desktop"])
-        with self.assertRaises(site.Refused):
-            self.publish("0.7.7", "385", current)
-
 
 class Check(unittest.TestCase):
     def pointer(self):
@@ -371,6 +394,9 @@ class Check(unittest.TestCase):
             "tag": lambda p: p.update(tag="v0.4.1"),
             "local time": lambda p: p.update(published_at="2026-11-01T16:00:00+08:00"),
             "a platform missing": lambda p: p["platforms"].pop("windows-x64"),
+            "an extra platform": lambda p: p["platforms"].update({"linux-x64-deb": dict(
+                p["platforms"]["macos-x64"], file="PPVPN-0.4.0-linux-x64.deb",
+                url=DOWNLOAD + "/v0.4.0/PPVPN-0.4.0-linux-x64.deb")}),
             "http url": lambda p: p["platforms"]["macos-x64"].update(url="http://example.com/" + FILES["macos-x64"]),
             "url of another file": lambda p: p["platforms"]["macos-x64"].update(url=DOWNLOAD + "/v0.4.0/other.dmg"),
             "zero length": lambda p: p["platforms"]["windows-x64"].update(length=0),

@@ -15,8 +15,6 @@
 //! (files, route messages, adapters), compiled everywhere so its tests run
 //! on every CI platform; only the system calls are per platform.
 
-#![allow(dead_code)] // the Engine reads it with the TUN instance
-
 use std::net::Ipv6Addr;
 
 pub(crate) mod darwin;

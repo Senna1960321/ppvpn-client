@@ -15,6 +15,8 @@
 //! the order of putting back), built everywhere; the netlink side and the
 //! guard are Linux only.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::net::IpAddr;
@@ -27,6 +29,8 @@ pub(crate) mod linux_tests;
 mod netlink;
 #[cfg(not(target_os = "linux"))]
 mod other;
+#[cfg(target_os = "linux")]
+mod replies;
 #[cfg(test)]
 mod tests;
 
@@ -499,7 +503,7 @@ pub(crate) fn route_restore_order(routes: &[Route]) -> Vec<Route> {
 }
 
 /// The rules' and routes' strings, for logs and the status.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn names(rules: &[Rule], routes: &[Route]) -> Vec<String> {
     names_all(rules, routes, &[])
 }

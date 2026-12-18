@@ -35,7 +35,6 @@ import 'package:nativeapi/nativeapi.dart' show ModifierKey, Size;
 import 'package:tray_manager/tray_manager.dart';
 
 import 'app_state.dart';
-import 'bench.dart';
 import 'node_identity.dart' show trayNodeTitle;
 import 'pages/overview.dart';
 import 'settings.dart';
@@ -73,18 +72,7 @@ class Tray {
     app.latency.addListener(_update);
     _update();
     icon.setVisible(true);
-    if (trayBench) {
-      // compare.py: a rebuild every second, whatever changed.
-      Timer.periodic(const Duration(seconds: 1), (_) {
-        _shown = null;
-        _iconShown = null;
-        _benchTick++;
-        _update();
-      });
-    }
   }
-
-  int _benchTick = 0;
 
   final AppState app;
   final void Function() onOpen;
@@ -148,13 +136,12 @@ class Tray {
     if (key == _shown) return;
     _shown = key;
 
-    if (!Platform.isMacOS || trayBench) {
+    if (!Platform.isMacOS) {
       icon.setTooltip(
         [
           'PPVPN',
           ?status,
           if (ready && node != null) trayNodeTitle(node),
-          if (trayBench) '$_benchTick',
         ].join(' · '),
       );
     }

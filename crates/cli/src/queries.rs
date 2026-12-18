@@ -111,16 +111,17 @@ fn nodes_text(data: &Value) -> String {
 
 pub fn use_node(env: &Env, out: &mut Printer, node_id: &str) -> Result<()> {
     let paths = Paths::resolve(env)?;
-    call(
-        &paths,
-        Call::SelectNode {
-            node_id: node_id.to_string(),
-        },
-    )?;
-    // Core does not persist the selection: the next apply passes it.
+    let lock = Settings::lock(&paths.config_dir)?;
+    let client = connect(&paths)?;
     let mut settings = Settings::load(&paths.settings)?;
+    // Core does not persist the selection: the next apply passes it.
     settings.selected_node_id = Some(node_id.to_string());
-    settings.save(&paths.settings)?;
+    settings.save_after(&paths.settings, || {
+        runtime()?.block_on(client.call(Call::SelectNode {
+            node_id: node_id.to_string(),
+        }))
+    })?;
+    drop(lock);
     out.success(
         &json!({"ok": true, "selected_node_id": node_id}),
         &format!("Selected node: {node_id} (new connections use it)"),
@@ -237,20 +238,10 @@ pub fn probe(
             )
             .with_node_ids(node_id.map(str::to_string).into_iter().collect());
             let data = runtime()?.block_on(async {
-                // Every node is probed in rounds of `concurrency`.
-                let nodes = match node_id {
-                    Some(_) => 1,
-                    None => client.call(Call::Status).await?["node_count"]
-                        .as_u64()
-                        .unwrap_or(1)
-                        .max(1),
-                };
-                let rounds = nodes.div_ceil(u64::from(concurrency)) as u32;
+                let nodes = client.call(Call::Nodes).await?;
+                let budget = entrance_budget(&nodes, node_id, timeout, concurrency);
                 client
-                    .call_within(
-                        Call::ProbeEntrances(request),
-                        timeout * rounds + PROBE_MARGIN,
-                    )
+                    .call_within(Call::ProbeEntrances(request), budget)
                     .await
             })?;
             let human = entrances_text(&data);
@@ -271,6 +262,26 @@ fn outcome(result: &Value) -> String {
         "" => "failed".to_string(),
         code => format!("failed ({code})"),
     }
+}
+
+/// Core bounds concurrency across individual ingresses of the selected nodes.
+fn entrance_budget(
+    nodes: &Value,
+    selected: Option<&str>,
+    timeout: Duration,
+    concurrency: u32,
+) -> Duration {
+    let ingresses: usize = nodes["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|node| selected.is_none_or(|id| node["id"].as_str() == Some(id)))
+        .filter_map(|node| node["ingresses"].as_array())
+        .map(Vec::len)
+        .sum();
+    // The control protocol bounds the size of the node list to MAX_MESSAGE.
+    let rounds = ingresses.max(1).div_ceil(concurrency as usize) as u32;
+    timeout * rounds + PROBE_MARGIN
 }
 
 fn availability_text(result: &Value) -> String {
@@ -487,15 +498,10 @@ fn ingress_text(nodes: &[Value]) -> String {
 /// Pins a node to one ingress, or back to automatic failover with `None`.
 pub fn pin(env: &Env, out: &mut Printer, node_id: &str, endpoint_key: Option<&str>) -> Result<()> {
     let paths = Paths::resolve(env)?;
-    call(
-        &paths,
-        Call::PinIngress {
-            node_id: node_id.to_string(),
-            endpoint_key: endpoint_key.map(str::to_string),
-        },
-    )?;
-    // Core does not persist pins: the next apply passes them.
+    let lock = Settings::lock(&paths.config_dir)?;
+    let client = connect(&paths)?;
     let mut settings = Settings::load(&paths.settings)?;
+    // Core does not persist pins: the next apply passes them.
     let human = match endpoint_key {
         Some(key) => {
             settings
@@ -508,7 +514,13 @@ pub fn pin(env: &Env, out: &mut Printer, node_id: &str, endpoint_key: Option<&st
             format!("Node {node_id}: automatic ingress failover")
         }
     };
-    settings.save(&paths.settings)?;
+    settings.save_after(&paths.settings, || {
+        runtime()?.block_on(client.call(Call::PinIngress {
+            node_id: node_id.to_string(),
+            endpoint_key: endpoint_key.map(str::to_string),
+        }))
+    })?;
+    drop(lock);
     out.success(
         &json!({"ok": true, "node_id": node_id, "pinned_endpoint_key": endpoint_key}),
         &human,
@@ -519,6 +531,26 @@ pub fn pin(env: &Env, out: &mut Printer, node_id: &str, endpoint_key: Option<&st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entrance_deadline_counts_only_the_requested_ingresses_in_parallel_rounds() {
+        let nodes = json!({"nodes": [
+            {"id": "first", "ingresses": [{}, {}, {}, {}, {}]},
+            {"id": "second", "ingresses": [{}, {}]}
+        ]});
+        let per_ingress = Duration::from_secs(20);
+        for (selected, rounds) in [
+            (None, 4),
+            (Some("first"), 3),
+            (Some("second"), 1),
+            (Some("absent"), 1),
+        ] {
+            assert_eq!(
+                entrance_budget(&nodes, selected, per_ingress, 2),
+                rounds * per_ingress + PROBE_MARGIN
+            );
+        }
+    }
 
     #[test]
     fn proxy_urls_encode_the_credential_and_bracket_ipv6() {

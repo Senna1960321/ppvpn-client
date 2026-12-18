@@ -12,16 +12,25 @@ UiMessage message(int id, {bool read = false, String title = 'original'}) =>
       content: 'message $id',
       category: UiMessageCategory.other,
       severity: UiMessageSeverity.normal,
+      deepLink: 'https://example.com/details',
       read: read,
       createdAt: '2026-11-08T00:00:00Z',
     );
 
 class FakeApi implements RustLibApi {
+  final links = <String>[];
   final all = <Completer<void>>[];
   final single = <({int id, bool read, Completer<void> response})>[];
   final pages = <int>[];
+  Completer<UiMessagePage>? delayed;
   bool failLoad = false;
   bool refreshed = false;
+
+  @override
+  bool crateApiOpenUrl({required String url}) {
+    links.add(url);
+    return true;
+  }
 
   @override
   Future<UiMessagePage> crateApiNotifications({
@@ -29,6 +38,10 @@ class FakeApi implements RustLibApi {
     required int pageSize,
   }) async {
     pages.add(page);
+    if (delayed case final reply?) {
+      delayed = null;
+      return reply.future;
+    }
     if (failLoad) throw StateError('load failed');
     return UiMessagePage(
       items: page > 2
@@ -79,6 +92,16 @@ Future<void> succeed(Completer<void> response, Future<void> operation) async {
   response.complete();
   await operation;
 }
+
+UiMessagePage pageOf(
+  Iterable<int> ids, {
+  required int total,
+  bool read = false,
+  String title = 'updated',
+}) => UiMessagePage(
+  items: [for (final id in ids) message(id, read: read, title: title)],
+  total: total,
+);
 
 void main() {
   late FakeApi api;
@@ -252,6 +275,19 @@ void main() {
     },
   );
 
+  test(
+    'opening a link after reading the message sends no duplicate read',
+    () async {
+      await messages.reload();
+      final original = messages.view.value.items.first;
+      final reading = messages.setRead(original, true);
+      await succeed(api.single.single.response, reading);
+      messages.openLink(original);
+      expect(api.links, [original.deepLink]);
+      expect(api.single, hasLength(1));
+    },
+  );
+
   test('fixed sample read changes stay local', () async {
     final sample = MessagesState(fixed: true, onError: errors.add);
     sample.view.value = MessagesView(
@@ -264,5 +300,120 @@ void main() {
     expect(sample.view.value.items.single.read, isFalse);
     expect(api.all, isEmpty);
     expect(api.single, isEmpty);
+  });
+
+  Future<void> load(UiMessagePage page, {bool more = false}) async {
+    api.delayed = Completer<UiMessagePage>()..complete(page);
+    await (more ? messages.loadMore() : messages.reload());
+  }
+
+  for (final action in ['read', 'unread', 'all']) {
+    for (final writeFirst in [true, false]) {
+      test(
+        'a prior refresh keeps a later $action action, write finishes first=$writeFirst',
+        () async {
+          final original = action == 'unread';
+          await load(pageOf([1], total: 1, read: original, title: 'old'));
+          final replyPage = api.delayed = Completer<UiMessagePage>();
+          final refresh = messages.reload();
+          final write = action == 'all'
+              ? messages.markAllRead()
+              : messages.setRead(messages.view.value.items.single, !original);
+          final reply = action == 'all'
+              ? api.all.single
+              : api.single.single.response;
+          if (writeFirst) await succeed(reply, write);
+          // Another row arrived. It was not part of this user action.
+          replyPage.complete(pageOf([2, 1], total: 2, read: original));
+          await refresh;
+          if (!writeFirst) await succeed(reply, write);
+          final items = messages.view.value.items;
+          expect(items.map((m) => m.id), [2, 1]);
+          expect(items.last.title, 'updated');
+          expect(items.first.read, original);
+          expect(items.last.read, !original);
+          expect(errors, isEmpty);
+        },
+      );
+    }
+  }
+
+  test('mark-all during refresh covers a previously paged row now on page one, not newly loaded pages', () async {
+    final ids = List.generate(40, (i) => 40 - i);
+    await load(pageOf(ids.take(20), total: 40));
+    await load(pageOf(ids.skip(20), total: 40), more: true);
+    final replyPage = api.delayed = Completer<UiMessagePage>();
+    final refresh = messages.reload();
+    final write = messages.markAllRead();
+    await succeed(api.all.single, write);
+    // A row was removed, so the last row of the refreshed page is now 20.
+    replyPage.complete(pageOf(ids.skip(1).take(20), total: 39));
+    await refresh;
+    final pageOne = messages.view.value;
+    await load(pageOf(ids.skip(21), total: 39), more: true);
+    expect(api.pages, [1, 2, 1, 2]);
+    expect(messages.view.value.hasMore, isFalse);
+    expect(messages.view.value.items.map((m) => m.id), ids.skip(1));
+    expect(messages.view.value.items.last.read, isFalse);
+    expect(pageOne.items.last.id, 20);
+    expect(pageOne.items.where((m) => !m.read), isEmpty);
+  });
+
+  test('a failed newer write falls back to refreshed read state', () async {
+    await load(pageOf([1], total: 1, title: 'old'));
+    final replyPage = api.delayed = Completer<UiMessagePage>();
+    final refresh = messages.reload();
+    final write = messages.setRead(messages.view.value.items.single, true);
+    replyPage.complete(pageOf([1], total: 1, read: true));
+    await refresh;
+    await fail(api.single.single.response, write);
+    expect(messages.view.value.items.single.read, isTrue);
+    expect(messages.view.value.items.single.title, 'updated');
+    expect(errors, hasLength(1));
+  });
+
+  test('an older response cannot discard the rollback baseline of a later pending unread', () async {
+    await load(pageOf([1], total: 1));
+    final replyPage = api.delayed = Completer<UiMessagePage>();
+    final refresh = messages.reload();
+    final all = messages.markAllRead();
+    await succeed(api.all.single, all);
+    final unread = messages.setRead(messages.view.value.items.single, false);
+    replyPage.complete(pageOf([1], total: 1));
+    await refresh;
+    expect(messages.view.value.items.single.read, isFalse);
+    await fail(api.single.single.response, unread);
+    expect(messages.view.value.items.single.read, isTrue);
+    expect(errors, hasLength(1));
+  });
+
+  test(
+    'only actions begun after the refresh override its rollback state',
+    () async {
+      await load(pageOf([1], total: 1));
+      final old = messages.markAllRead();
+      final replyPage = api.delayed = Completer<UiMessagePage>();
+      final refresh = messages.reload();
+      final later = messages.setRead(messages.view.value.items.single, false);
+      await succeed(api.all.single, old);
+      replyPage.complete(pageOf([1], total: 1));
+      await refresh;
+      await fail(api.single.single.response, later);
+      expect(messages.view.value.items.single.read, isFalse);
+      expect(errors, hasLength(1));
+    },
+  );
+
+  test('a subsequent refresh remains authoritative after a write', () async {
+    await load(pageOf([1], total: 1));
+    final replyPage = api.delayed = Completer<UiMessagePage>();
+    final refresh = messages.reload();
+    final mark = messages.markAllRead();
+    await succeed(api.all.single, mark);
+    replyPage.complete(pageOf([1], total: 1));
+    await refresh;
+    await load(pageOf([1], total: 1, title: 'newest'));
+    expect(messages.view.value.items.single.read, isFalse);
+    expect(messages.view.value.items.single.title, 'newest');
   });
 }

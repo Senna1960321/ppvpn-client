@@ -10,8 +10,8 @@
   不再从源码构建。
 - 版本号接着 Go 版往上走：Rust 的第一个对外版本是 **0.6.0**（Go 的最后一版是 0.5.21）。引擎、账号、CLI、
   桌面客户端和特权服务用同一个版本，写在根 `Cargo.toml` 的 `[workspace.package] version`，各 crate 用
-  `version.workspace = true` 继承，`Cargo.lock` 随之更新。`apps/macos/project.yml` 的 `MARKETING_VERSION`
-  与它保持一致，改版本时一起改。
+  `version.workspace = true` 继承，`Cargo.lock` 随之更新。手动触发 dev 或 stable 时，版本可带前缀 `v`。
+  Windows 文件版本的每一段占 16 位，`X.Y.Z` 三段须各为 0 到 65535 的十进制整数，不能带前导零。
 - 一个版本一个 tag `vX.Y.Z`、一个 GitHub Release：里面是 macOS 与 Windows 桌面安装包、Linux（`x86_64` / `aarch64` 静态二进制）与 macOS CLI 的 `tar.gz` 归档，以及启用时的官网 Android APK（Linux 桌面图形安装包与 APT/DNF 软件源已下线，#677）。发行时安装包的版本
   来自手动触发时填的版本（必须在 tag `v<版本>` 上运行）；CLI 的构建核对它等于 `Cargo.toml` 的版本，不等则
   发行失败。
@@ -22,7 +22,7 @@
 
 ## CI
 
-测试按依赖分三层，各个 job 和平台测试的约定见 [测试分层](testing.md)。只有两个 workflow：
+测试按依赖分三层，各个 job 和平台测试的约定见 [测试分层](testing.md)。持续集成与版本发布由两个主 workflow 负责（另有按需手动触发的设备与更新验收 workflow）：
 
 - `ci.yml`：PR 推送时按变更范围运行测试，各平台和 Android 更新测试的入口见[测试分层](testing.md)。
 - `release.yml`：
@@ -35,7 +35,8 @@
     SHA256SUMS 和构建 provenance），`site` 按 Release 重建更新站点，`site-deploy` 把它上传到 R2。
     `channel=dev` 在 main 上、`desktop-release-dev` 里构建，从不发布。`channel=site` 经同一审批，只按已发布的
     Release 重建并上传更新站点。
-  - 构建号是 `DESKTOP_BUILD_OFFSET` 加 `release.yml` 的 run number，只增不减。
+  - 构建号是 `DESKTOP_BUILD_OFFSET` 加 `release.yml` 的 run number，只增不减。偏移量按十进制读取，
+    可以有前导零。构建号超过 65535 时，准备步骤会报错并停止。
 
 ## 后端地址
 
@@ -49,11 +50,11 @@
 - 正式后端的主机本来就是公开的，所以用变量；变量会原样出现在公开仓库的运行日志里。dev 后端的主机不能公开，所以 dev 构建读 secret，日志里会被遮住。不要把 dev 后端放进变量。
 - `desktop-release-stable` 里不设 `PPVPN_API_BASE`：stable 只读仓库变量。
 
-- 值为空时构建失败：`apps/flutter/scripts/ci-build.sh`（桌面、Android、iOS）、`tools/cli/build-release.sh`、`tools/desktop/ci/build-macos-native.sh` 都会检查。
+- 值为空时构建失败：`apps/flutter/scripts/ci-build.sh`（桌面、Android、iOS）、`tools/cli/build-release.sh`、`tools/desktop/ci/build-macos-native.sh` 都会检查。Flutter 的 `FLUTTER_TARGET=checks` 只生成绑定、分析代码并运行测试，无需配置后端地址。
 - 应用里，登录页只信任这个地址的同源 Origin（同时接受该同源地址或以 `/` 开头的同源相对路径 `verification_uri` / `verification_uri_complete`，统一解析到 `PPVPN_API_BASE` 的 Origin，见 #667），代理配置的规则集下载同样支持将 `/` 同源相对路径按 `PPVPN_API_BASE` 补全为绝对 `https` URL，增强模式的健康检查对它的主机做完整检查，应用打开的网页（购买、路由规则、手机「我的」里的页面）也从它推出。
 - 本地构建不设它时：Flutter 应用需要环境变量 `PPVPN_API_BASE`（或调试构建的设置项），CLI 按 dev 构建处理，也需要 `PPVPN_API_BASE`。
 - 换后端域名只改变量，不改代码。
-- 原生版（`apps/macos`、`apps/windows`、`apps/linux`）不再发行，它们的构建文件里还留着旧的默认地址，没有改。
+- 原生桌面版与自建推送代理已全部退役并由 Flutter 版（`apps/flutter`）及官方推送通道替代（#940）；`apps/macos` 仅保留 macOS 打包脚本与旧推送代理注销迁移 plist。
 
 ## Android 分发与签名
 
@@ -81,6 +82,27 @@ versionCode，产出 `PPVPN-<版本>-<构建号>-android.apk` 与 `release-meta-
 一起进入 Release、SHA256SUMS 和构建 provenance；演练只生成草稿和站点 artifact。手机上的权限授权和安装确认
 由用户操作，流程见[Android 分发与更新](mobile.md#android-分发与更新)。
 
+`android-apk` 任务仅收集本次构建的 APK 和对应元数据。若发行目录里还有其他 `*-android.apk`，站点构建会在写入前拒绝，
+以免旧包随当前版本一同发布。
+
+## macOS APNs 签名与配置
+
+macOS 通知由 Flutter 应用直接接入 APNs（#539）。在 `desktop-release-stable`，以及需要 Developer ID
+签名的 `desktop-release-dev` 环境里配置 secret `MACOS_APNS_PROFILE_BASE64`：Apple Developer 门户生成的
+**Developer ID** provisioning profile 的 base64 内容。它必须对应显式 App ID
+`com.peakpassvpn.ppvpn.desktop`，授权 `com.apple.developer.aps-environment=production`，且 Team ID 与
+`crates/service/src/macos_team_id` 一致；profile 中必须包含本次 `MACOS_SIGNING_P12_BASE64` 的签名证书。
+开发、App Store、过期、通配 App ID、允许调试或证书不匹配的 profile 都会被打包脚本拒绝。
+
+这个 secret 只传给受发布环境保护的 `macos` 打包 job；stable 仍须先通过 `approve`。脚本在临时目录解码，
+经 `apps/flutter/scripts/macos-push-profile.py` 校验后嵌入 `Contents/embedded.provisionprofile`，再签名和公证。
+所有 Developer ID 构建都必须带匹配的 profile，不能缺失后继续发布；本地直接打包时用 `PPVPN_MACOS_APNS_PROFILE`
+传文件路径。无 Team ID 的 ad-hoc / CI 自签名构建移除 profile 和受限 entitlement，并关闭 APNs 注册。
+
+安装包不再带 `PPVPN Agent.app` 或 `PPVPNClientFFI.framework`；旧 LaunchAgent plist 仅供升级时注销旧 job。
+Sparkle 由 `apps/flutter/packaging/macos/SparkleArtifacts` 的清单和锁文件独立解析，不再依赖代理的 Xcode 构建。
+签名后的真实推送和旧代理升级验收见 [macOS QA 清单](desktop/qa-checklist.md#macos)，无凭据打包检查不能替代它们。
+
 ## Windows 签名（Azure Artifact Signing）
 
 `windows` job 在发布环境（`desktop-release-dev`、`desktop-release-stable`）里、下表的变量都在时用
@@ -103,6 +125,13 @@ Azure Artifact Signing 给程序、安装包和卸载程序签 Authenticode（#4
 
 ## 更新站点（R2）
 
+单独重跑部署作业时，先前构建的 artifact 可能已经过期。更新站点和官网下载两个上传脚本在写入前及
+`--check` 演练时，都会重新读取各自桶内将被更新的指针和 appcast。桌面频道指针、stable 及旧 dev 地址的
+appcast 和各平台下载指针按版本号各段再按构建号比较，Android 按 `version_code` 比较。
+任一已有记录领先或无法解析，该脚本就会停止。同版重试和补齐缺失指针可以继续。
+只有显式选择 `allow_downgrade` 的 stable 运行才可回退。`channel=site` 重建时先读完所有 Release 分页，
+再按版本号选取已发布的最高稳定版。读取失败或站点已有更高版本时会停止。
+
 更新站点 `https://pkg.peakpassvpn.com`（仓库变量 `DESKTOP_SITE_BASE`）是 Cloudflare R2 的一个 bucket。内容：
 
 - `desktop/channels/stable.json`（桌面三平台 `macos-arm64`、`macos-x64`、`windows-x64` 的频道指针）和 `desktop/stable/appcast-<平台>.xml`（macOS、Windows 的 Sparkle 源）；
@@ -117,7 +146,9 @@ Azure Artifact Signing 给程序、安装包和卸载程序签 Authenticode（#4
   加 Windows 安装包，每个版本约 275 MB；
 - 启用官网 APK 后，`android/stable/latest.json` 指向
   `android/stable/<版本>/<构建号>/PPVPN-<版本>-<构建号>-android.apk`。站点构建先核对 APK 元数据和文件的版本、
-  长度与 SHA-256，再写任何桌面或 Android 文件。没有 APK 的历史 Release 仍可重建；有 APK 却缺元数据会拒绝；
+  长度与 SHA-256，再写任何桌面或 Android 文件。没有 APK 的历史 Release 仍可重建；有 APK 却缺元数据会拒绝。
+  仅发布桌面版时，若本地输出目录还留有该频道的 `android/<频道>/latest.json`，构建在写入前停止。
+  请换用干净的输出目录，以免把旧指针一起上传；
 - 已停用的 dev 频道：`desktop/dev/appcast-<平台>.xml` 是 stable 的副本，让以前装的
   macOS 和 Windows dev 构建收到 stable 的更新；
 - 已下线的 `linux/` 前缀（旧版 apt/dnf 仓库、安装包与 `linux/stable/latest.json`，#677）：站点不再生成该前缀，`upload-site.sh` 在上传完成后分页列举并幂等清理桶内残留的 `linux/*` 对象。
@@ -136,6 +167,9 @@ max-age=31536000, immutable`，其余 `no-cache`；bucket 里已有、内容不�
 | `PPVPN_PKG_R2_BUCKET` | 变量 | 环境 `desktop-release-stable` 或仓库 | `pkg.peakpassvpn.com` 背后的 bucket 名 |
 | `PPVPN_PKG_R2_ACCESS_KEY_ID` | secret | 环境 `desktop-release-stable` | 只对该 bucket 有读写权限的 R2 API token |
 | `PPVPN_PKG_R2_SECRET_ACCESS_KEY` | secret | 环境 `desktop-release-stable` | 同上 |
+
+`update_site.py build` 在写入文件前检查 `--site-base` 和 `--download-base`。两个地址都需要 HTTPS 和主机名，可带端口和路径前缀，
+不能含用户信息、空白、查询串或片段。纯桌面发行也执行这项检查。
 
 `DESKTOP_SITE_BASE`（仓库变量，`https://pkg.peakpassvpn.com`）保持不变。不再需要 GitHub Pages 和
 `github-pages` 环境。
@@ -162,6 +196,10 @@ macOS 从 0.6.2 起另有首次安装用的 `PPVPN-<版本>-macos-<架构>.pkg`�
 `<版本>/<构建号>` 目录）。这四项要么都有且都对，要么都没有；只允许出现在 macOS 上。后端遇到不全或不对的一组会让整个
 指针 503（下载和旧版更新源一起停），所以 `upload-downloads.sh` 在 `--plan` 阶段就按同样的规则拒绝，演练和 PR 的测试
 都能发现。有这四项时 `/download` 给 `.pkg`，后端的旧版更新源仍指向 DMG。
+
+正式发布和演练都会在 `release-files` 收齐文件后、创建 GitHub Release 前运行
+`tools/desktop/ci/upload-downloads.sh --plan release`。这一步只检查本地文件，按本次准备的版本和构建号核对
+官网安装包与各平台元数据，检查失败就停止发布。
 
 `downloads-deploy`（`tools/desktop/ci/upload-downloads.sh`）在 GitHub Release 发出之后，用同一批文件（artifact
 `release-files`）上传：先按 release-meta 核对每个安装包（长度、SHA-256 与 `ed_signature`），
@@ -207,6 +245,8 @@ Go 内核的构建、移动端产物和 Go 时代的发布流程见 tag `v0.5.21
 - 发行提交的 PR 上 `ci.yml` 全部通过，没有只改文档而跳过的步骤。
 - 源码归档包含 `LICENSE`、`THIRD_PARTY_NOTICES.md` 和对应版本的依赖清单。
 - 发行构建不含测试专用 feature（`tools/release-features-check.sh`）。
+- `release-files` 收集时检查当前版本的 Linux x86_64、Linux aarch64 和 macOS universal CLI 归档。
+  每个平台的程序包和符号包都要存在且非空，不能混入其他版本的 CLI 归档。
 - Profile golden 变化已人工审阅，文档示例与公开 API（`docs/host-integration.md`）同步。
 - 上层产品完成平台签名、公证/发布签名、权限声明和升级演练。
 - 发布环境不包含 Profile、会话密钥、本地代理状态或开发日志。

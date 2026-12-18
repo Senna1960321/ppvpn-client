@@ -2,7 +2,7 @@
 # process by Desktop and the CLI. The Go core it replaces is gone from main;
 # v0.5.21, its last release, keeps its tag and release files.
 [workspace]
-members = ["crates/core", "crates/cli", "crates/account", "crates/core-lab", "crates/engine-host", "crates/desktop", "crates/service", "crates/tunnel-host", "apps/flutter/rust", "apps/flutter/push-agent"]
+members = ["crates/core", "crates/cli", "crates/account", "crates/core-lab", "crates/engine-host", "crates/desktop", "crates/service", "crates/tunnel-host", "apps/flutter/rust"]
 # What a bare cargo command at the root builds, and so what ci.yml's
 # required jobs cover; the desktop crates and the service have their own
 # jobs there (desktop-*).
@@ -12,7 +12,7 @@ resolver = "2"
 [workspace.package]
 # One version for every crate the project ships (engine, account, CLI,
 # desktop, service): it goes on from the Go core's last, v0.5.21.
-version = "0.7.10"
+version = "0.7.11"
 edition = "2021"
 rust-version = "1.98.1"
 license = "GPL-3.0-or-later"

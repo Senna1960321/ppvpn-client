@@ -12,7 +12,6 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:forui/forui.dart';
 
 import '../app_state.dart';
 import '../distribution.dart';
@@ -41,7 +40,12 @@ class PhoneMe extends StatelessWidget {
       return ListView(
         padding: phoneScrollPadding(context),
         children: [
-          _AccountCard(app: app, snapshot: snapshot),
+          // Cancel old presses even if a logout and same-name login are
+          // coalesced into an identical snapshot.
+          ValueListenableBuilder(
+            valueListenable: app.teamSession,
+            builder: (_, session, _) => _AccountCard(key: ValueKey(session), app: app, snapshot: snapshot),
+          ),
           PhoneCaption(text: s('thisDevice')),
           PhoneCard(
             inset: 58,
@@ -87,28 +91,34 @@ class PhoneMe extends StatelessWidget {
                   );
                 },
               ),
-              ValueListenableBuilder(
-                valueListenable: Settings.language,
-                builder: (context, language, _) {
-                  // Each language in its own name.
-                  final options = [
-                    (rust.UiLanguage.system, s('sys')),
-                    (rust.UiLanguage.chinese, '中文'),
-                    (rust.UiLanguage.english, 'English'),
-                  ];
-                  return _Row(
-                    icon: AppIcons.languages,
-                    title: s('language'),
-                    value: _name(options, language),
-                    onPress: () => pushPhoneChoice(
-                      context,
-                      title: s('language'),
-                      options: options,
-                      value: language,
-                      onChanged: Settings.setLanguage,
-                    ),
-                  );
-                },
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ValueListenableBuilder(
+                    valueListenable: Settings.language,
+                    builder: (context, language, _) {
+                      // Each language in its own name.
+                      final options = [
+                        (rust.UiLanguage.system, s('sys')),
+                        (rust.UiLanguage.chinese, '中文'),
+                        (rust.UiLanguage.english, 'English'),
+                      ];
+                      return _Row(
+                        icon: AppIcons.languages,
+                        title: s('language'),
+                        value: _name(options, language),
+                        onPress: () => pushPhoneChoice(
+                          context,
+                          title: s('language'),
+                          options: options,
+                          value: language,
+                          onChanged: Settings.setLanguage,
+                        ),
+                      );
+                    },
+                  ),
+                  const PreferenceSaveError(),
+                ],
               ),
               // Network diagnostics (#521): its page says the DoH resolvers
               // are asked only when the user presses Run.
@@ -174,7 +184,7 @@ class PhoneMe extends StatelessWidget {
                       PhoneScaffold(
                         title: s('checkUpdates'),
                         back: true,
-                        child: const Padding(padding: EdgeInsets.all(16), child: VersionSettings()),
+                        child: const PhoneVersionSettings(),
                       ),
                     ),
                   ),
@@ -182,7 +192,7 @@ class PhoneMe extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 18),
-          _SignOut(onPress: () => unawaited(_confirmSignOut(context))),
+          _SignOut(onPress: () => unawaited(confirmSignOut(context, app))),
           if (Settings.version.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 14),
@@ -207,19 +217,6 @@ class PhoneMe extends StatelessWidget {
       debugPrint('siteUrl: $error');
     }
   }
-
-  Future<void> _confirmSignOut(BuildContext context) async {
-    final s = S.current;
-    final confirmed = await showFDialog<bool>(
-      context: context,
-      builder: (context, style, animation) => FDialog(
-        animation: animation,
-        semanticsLabel: s('signOutQ'),
-        builder: (context, style) => ConfirmContent(title: s('signOutQ'), body: s('signOutD'), confirm: s('signOut')),
-      ),
-    );
-    if (confirmed ?? false) await app.signOut();
-  }
 }
 
 String _name<T>(List<(T, String)> options, T value) =>
@@ -229,7 +226,7 @@ String _name<T>(List<(T, String)> options, T value) =>
 /// space) with the days left, white on the brand gradient. A press lists
 /// the teams to switch to (as the desktop's account menu, #443).
 class _AccountCard extends StatelessWidget {
-  const _AccountCard({required this.app, required this.snapshot});
+  const _AccountCard({super.key, required this.app, required this.snapshot});
 
   final AppState app;
   final rust.UiSnapshot snapshot;
@@ -242,13 +239,14 @@ class _AccountCard extends StatelessWidget {
     const soft = Color(0xC7FFFFFF);
     final name = snapshot.accountName ?? '';
     final initial = name.isEmpty ? '?' : name.characters.first.toUpperCase();
-    final days = _daysLeft(snapshot.expiresAt);
-    final until = snapshot.expiresAt == null ? null : DateTime.tryParse(snapshot.expiresAt!)?.toLocal();
+    final expired = snapshot.profile == rust.UiProfile.subscriptionExpired;
+    final days = expired ? null : _daysLeft(snapshot.expiresAt);
+    final until = subscriptionDate(snapshot.expiresAt);
     final team = snapshot.teamName ?? '—';
-    String two(int n) => n.toString().padLeft(2, '0');
+    final session = app.teamSession.value;
     return Pressable(
       key: const ValueKey('account'),
-      onPress: () => _teams(context),
+      onPress: () => _teams(context, session),
       label: '${s('account')}, $name, $team',
       radius: Tokens.phoneAccountRadius,
       builder: (context, _) => Container(
@@ -326,7 +324,7 @@ class _AccountCard extends StatelessWidget {
                       const Icon(AppIcons.chevronRight, size: 16, color: soft),
                     ],
                   ),
-                  if (until != null) ...[
+                  if (expired || until != null) ...[
                     const SizedBox(height: 14),
                     // Side by side, one under the other at large text sizes.
                     Wrap(
@@ -335,7 +333,7 @@ class _AccountCard extends StatelessWidget {
                       runSpacing: 2,
                       children: [
                         Text(
-                          s('validUntil', {'d': '${until.year}-${two(until.month)}-${two(until.day)}'}),
+                          until == null ? s('expiredT') : s(expired ? 'expiredOn' : 'validUntil', {'d': until}),
                           style: t.phoneNote.copyWith(fontSize: 12, color: soft),
                         ),
                         if (days != null)
@@ -354,7 +352,9 @@ class _AccountCard extends StatelessWidget {
 
   /// The teams, pushed: the current one checked, a disabled one greyed
   /// with 已停用; a press switches and goes back.
-  void _teams(BuildContext context) {
+  void _teams(BuildContext context, int session) {
+    // A press can end after an account change but before the next frame.
+    if (session != app.teamSession.value) return;
     unawaited(app.refreshTeams());
     unawaited(
       pushPhonePage<void>(
@@ -362,63 +362,42 @@ class _AccountCard extends StatelessWidget {
         PhoneScaffold(
           title: S.current('switchTeam'),
           back: true,
-          child: ValueListenableBuilder(
-            valueListenable: app.teams,
-            builder: (context, teams, _) {
+          child: ListenableBuilder(
+            listenable: Listenable.merge([app.teams, app.teamRefresh]),
+            builder: (context, _) {
               final t = Tokens.of(context);
               final current = app.snapshot.value.teamId;
-              if (teams.isEmpty) return Center(child: Spinner(color: t.accent, size: 20));
+              final teams = app.teams.value;
+              if (teams.isEmpty) {
+                final refresh = app.teamRefresh.value;
+                if (refresh == TeamRefresh.loading) return Center(child: Spinner(color: t.accent, size: 20));
+                final s = S.current;
+                return Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(s(refresh == TeamRefresh.failed ? 'teamsFailed' : 'teamsEmpty'), style: t.phoneBody),
+                      const SizedBox(height: 12),
+                      Button(
+                        kind: ButtonKind.secondary,
+                        height: 44,
+                        label: s('retry'),
+                        onPress: () {
+                          if (session == app.teamSession.value) unawaited(app.refreshTeams());
+                        },
+                      ),
+                    ],
+                  ),
+                );
+              }
               return ListView(
                 padding: phoneScrollPadding(context),
-                children: [
-                  Container(
-                    clipBehavior: Clip.antiAlias,
-                    decoration: t.phoneCardDecoration(),
-                    child: Column(
-                      children: [
-                        for (final (i, team) in teams.indexed)
-                          Pressable(
-                            key: ValueKey('team-${team.id}'),
-                            radius: 0,
-                            selected: team.id == current,
-                            label: team.personal ? S.current('personal') : team.name,
-                            onPress: !team.active || team.id == current
-                                ? null
-                                : () {
-                                    unawaited(app.switchTeam(team.id));
-                                    unawaited(Navigator.of(context).maybePop());
-                                  },
-                            builder: (context, pressed) => Container(
-                              constraints: const BoxConstraints(minHeight: Tokens.phoneRow),
-                              padding: const EdgeInsets.symmetric(horizontal: 16),
-                              decoration: BoxDecoration(
-                                color: pressed ? t.phonePress : null,
-                                border: i == 0 ? null : Border(top: BorderSide(color: t.line, width: 0.5)),
-                              ),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      team.personal ? S.current('personal') : team.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: t.phoneRowTitle,
-                                    ),
-                                  ),
-                                  if (!team.active) Text(S.current('teamDisabled'), style: t.phoneNote),
-                                  if (team.id == current) Icon(AppIcons.check, size: 18, color: t.accent),
-                                ],
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
+                children: [_TeamChoices(app: app, teams: teams, current: current)],
               );
             },
           ),
         ),
+        session: app.teamSession,
       ),
     );
   }
@@ -428,11 +407,11 @@ class _AccountCard extends StatelessWidget {
 int? _daysLeft(String? rfc3339) {
   final time = rfc3339 == null ? null : DateTime.tryParse(rfc3339);
   if (time == null) return null;
-  final days = time.difference(DateTime.now()).inDays;
-  return days < 0 ? null : days;
+  final remaining = time.difference(DateTime.now());
+  return remaining.isNegative ? null : remaining.inDays;
 }
 
-/// A 50 row: the 32 icon tile, the 17 title, the value in t3 (14), then
+/// A row at least 50 high: the 32 icon tile, the 17 title, the value in t3 (14), then
 /// the chevron, or ↗ for a web page.
 class _Row extends StatelessWidget {
   const _Row({required this.icon, required this.title, required this.onPress, this.value, this.web = false});
@@ -460,17 +439,18 @@ class _Row extends StatelessWidget {
             PhoneTile(icon: icon),
             const SizedBox(width: 12),
             Expanded(
-              child: Text(
-                title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: t.phoneRowTitle.copyWith(letterSpacing: -0.34),
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 2,
+                children: [
+                  Text(title, style: t.phoneRowTitle.copyWith(letterSpacing: -0.34)),
+                  if (value case final text?)
+                    Text(text, style: t.phoneBody.copyWith(fontSize: 14, height: 20 / 14, color: t.t3)),
+                ],
               ),
             ),
-            if (value case final text?) ...[
-              const SizedBox(width: 8),
-              Text(text, style: t.phoneBody.copyWith(fontSize: 14, height: 20 / 14, color: t.t3)),
-            ],
             const SizedBox(width: 6),
             Icon(web ? AppIcons.arrowUpRight : AppIcons.chevronRight, size: 16, color: t.t3),
           ],
@@ -503,6 +483,125 @@ class _SignOut extends StatelessWidget {
           S.current('signOut'),
           style: t.phoneBodyStrong.copyWith(fontSize: 15, height: 20 / 15, color: t.bad),
         ),
+      ),
+    );
+  }
+}
+
+class _TeamChoices extends StatefulWidget {
+  const _TeamChoices({required this.app, required this.teams, required this.current});
+
+  final AppState app;
+  final List<rust.UiTeam> teams;
+  final String? current;
+
+  @override
+  State<_TeamChoices> createState() => _TeamChoicesState();
+}
+
+class _TeamChoicesState extends State<_TeamChoices> {
+  late final int _session;
+  String? _pending;
+  String? _failedTeam;
+  String? _current;
+
+  @override
+  void initState() {
+    super.initState();
+    _session = widget.app.teamSession.value;
+    _current = widget.current;
+    widget.app.snapshot.addListener(_syncSelection);
+  }
+
+  @override
+  void dispose() {
+    widget.app.snapshot.removeListener(_syncSelection);
+    super.dispose();
+  }
+
+  // The switch result and the team snapshot arrive independently. A failed
+  // profile refresh can reach the picker before the new team does.
+  void _syncSelection() {
+    final team = widget.app.snapshot.value.teamId;
+    if (team == _current) return;
+    setState(() {
+      _current = team;
+      _failedTeam = null;
+    });
+  }
+
+  Future<void> _select(String id) async {
+    if (_session != widget.app.teamSession.value || _pending != null || _current == id) return;
+    setState(() {
+      _pending = id;
+      _failedTeam = null;
+    });
+    final switched = await widget.app.switchTeam(id);
+    if (!mounted || _session != widget.app.teamSession.value) return;
+    if (switched && ModalRoute.of(context)?.isCurrent == true) {
+      await Navigator.of(context).maybePop();
+      return;
+    }
+    setState(() {
+      _pending = null;
+      _failedTeam = switched || _current == id ? null : id;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Tokens.of(context);
+    final teams = widget.teams;
+    final current = _current;
+    return Container(
+      clipBehavior: Clip.antiAlias,
+      decoration: t.phoneCardDecoration(),
+      child: Column(
+        children: [
+          for (final (i, team) in teams.indexed)
+            Pressable(
+              key: ValueKey('team-${team.id}'),
+              radius: 0,
+              selected: team.id == current,
+              label: team.personal ? S.current('personal') : team.name,
+              onPress: !team.active || team.id == current || _pending != null
+                  ? null
+                  : () => unawaited(_select(team.id)),
+              builder: (context, pressed) => Container(
+                constraints: const BoxConstraints(minHeight: Tokens.phoneRow),
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                decoration: BoxDecoration(
+                  color: pressed ? t.phonePress : null,
+                  border: i == 0 ? null : Border(top: BorderSide(color: t.line, width: 0.5)),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            team.personal ? S.current('personal') : team.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: t.phoneRowTitle,
+                          ),
+                          if (team.id == _failedTeam)
+                            Semantics(
+                              liveRegion: true,
+                              child: Text(S.current('teamSwitchFailed'), style: t.phoneNote.copyWith(color: t.bad)),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (!team.active) Text(S.current('teamDisabled'), style: t.phoneNote),
+                    if (_pending == team.id) Spinner(color: t.accent, size: 18),
+                    if (team.id == current) Icon(AppIcons.check, size: 18, color: t.accent),
+                  ],
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

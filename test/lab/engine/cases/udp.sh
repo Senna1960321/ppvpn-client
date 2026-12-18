@@ -26,8 +26,8 @@ api stop >/dev/null
 
 # 3: UDP routed to us, whose node and ingress say udp=false. Go 0.5.21
 # routes it there anyway and sing-box carries it over the AnyTLS stream:
-# the capability is not enforced. The Rust engine refuses it (D4,
-# docs/rust-parity.md): no answer, neither through us nor any other way.
+# the capability is not enforced. The Rust engine refuses it (#214):
+# no answer, neither through us nor any other way.
 jq '.revision = "udp-to-tcp-only" | .routing.rules = [{"id":"udp-us","match":{"ip_cidrs":["198.51.100.50/32"],"protocols":["udp"]},"action":{"type":"proxy","target":"node","node_id":"us"}}] + .routing.rules' \
   /work/profile.json > /run/udp-us.json
 PROFILE=/run/udp-us.json apply >/dev/null && api start >/dev/null; sleep 1

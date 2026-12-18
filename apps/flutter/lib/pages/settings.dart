@@ -2,7 +2,7 @@
 // the overview's column, with three grouped cards. General: appearance,
 // language, routing mode, launch at login (step 4, the system's state), the
 // version with the update check and the automatic-check switch where the
-// app installs updates, or the Linux notice (step 5, updates.dart). Account: user, team, service expiry,
+// app installs updates (step 5, updates.dart). Account: user, team, service expiry,
 // sign out with a confirmation. Advanced: the API override (next launch)
 // and the system service's status (install and uninstall disabled:
 // enhanced mode is step 2). Appearance, language and the override are the
@@ -12,6 +12,7 @@ import '../icons.dart';
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' show max;
 
 import 'package:flutter/widgets.dart';
 import 'package:forui/forui.dart';
@@ -148,6 +149,7 @@ class _General extends StatelessWidget {
             ),
           ),
         ),
+        const PreferenceSaveError(),
         SettingRow(
           icon: AppIcons.split,
           title: s('routing'),
@@ -164,6 +166,27 @@ class _General extends StatelessWidget {
       ],
     );
   }
+}
+
+/// The same preference writer backs both the desktop and phone controls.
+class PreferenceSaveError extends StatelessWidget {
+  const PreferenceSaveError({super.key});
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: Settings.preferenceSaveFailed,
+    builder: (context, failed, _) {
+      if (!failed) return const SizedBox.shrink();
+      final t = Tokens.of(context);
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+        child: Semantics(
+          liveRegion: true,
+          child: Text(S.current('preferencesSaveFailed'), style: t.note.copyWith(color: t.bad)),
+        ),
+      );
+    },
+  );
 }
 
 /// Launch at login: the switch, then, while the system holds the entry
@@ -260,9 +283,22 @@ class _LaunchAtLoginState extends State<_LaunchAtLogin> with WindowListener {
   }
 }
 
-/// The version, with 「检查更新…」 where the app checks; the 「自动更新」
-/// switch where it installs updates (#548); on Linux the newer
-/// build's notice with the upgrade command, and how a check ended.
+/// Both phone entry points push this as a full page, outside the tab's scroll view.
+class PhoneVersionSettings extends StatelessWidget {
+  const PhoneVersionSettings({super.key});
+
+  @override
+  Widget build(BuildContext context) => MediaQuery.withClampedTextScaling(
+    maxScaleFactor: Tokens.phoneTextMax,
+    child: const SafeArea(
+      top: false,
+      child: SingleChildScrollView(padding: EdgeInsets.all(16), child: VersionSettings()),
+    ),
+  );
+}
+
+/// The version row, with the update check action, the automatic-update
+/// switch where the app installs updates (#548), and APK check status.
 class VersionSettings extends StatelessWidget {
   const VersionSettings({super.key});
 
@@ -275,30 +311,44 @@ class VersionSettings extends StatelessWidget {
         LayoutBuilder(
           builder: (context, constraints) {
             final narrow = constraints.maxWidth < 420;
-            final canCheck = Updates.installs || Updates.notices;
-            final checkButton = Button(
-              kind: ButtonKind.text,
-              height: Tokens.smallButtonHeight,
-              fontSize: 12,
-              label: s('checkUpdates'),
-              onPress: () => unawaited(Updates.check()),
+            final canCheck = Updates.installs;
+            final checkButton = ValueListenableBuilder(
+              valueListenable: Updates.apkStatus,
+              builder: (context, status, _) => Button(
+                kind: ButtonKind.text,
+                height: Tokens.smallButtonHeight,
+                fontSize: 12,
+                label: s(status == ApkStatus.checking ? 'checkingUpdates' : 'checkUpdates'),
+                onPress: status?.busy == true ? null : () => unawaited(Updates.check()),
+              ),
             );
-            return Column(
-              children: [
-                SettingRow(
-                  icon: AppIcons.info,
-                  title: s('versionT'),
-                  divider: true,
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _Value(Settings.version.isEmpty ? '—' : Settings.version, mono: true),
-                      if (canCheck && !narrow) ...[const SizedBox(width: 8), checkButton],
-                    ],
+            final version = _Value(Settings.version.isEmpty ? '—' : Settings.version, mono: true);
+            if (narrow) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    spacing: 12,
+                    runSpacing: 6,
+                    children: [Text(s('versionT'), style: t.rowTitle), version],
                   ),
-                ),
-                if (canCheck && narrow) _SubRow(children: [const Spacer(), checkButton]),
-              ],
+                  if (canCheck) Align(alignment: Alignment.centerRight, child: checkButton),
+                  const SizedBox(height: 12),
+                ],
+              );
+            }
+            return SettingRow(
+              icon: AppIcons.info,
+              title: s('versionT'),
+              divider: true,
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  version,
+                  if (canCheck) ...[const SizedBox(width: 8), checkButton],
+                ],
+              ),
             );
           },
         ),
@@ -321,57 +371,35 @@ class VersionSettings extends StatelessWidget {
                     _ => const SizedBox.shrink(),
                   },
                 )
-              : _SubRow(
-                  children: [
-                    Icon(AppIcons.arrowDown, size: 14, color: t.accent),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(s('updAvailT', {'v': notice.version}), style: t.note),
-                          if (notice.command != null) ...[
-                            Text(s('updAvailD'), style: t.note),
-                            Text(notice.command!, style: t.monoText(12, color: t.t2)),
-                          ],
-                        ],
+              : _AvailableUpdate(
+                  notice: notice,
+                  actions: [
+                    ValueListenableBuilder(
+                      valueListenable: Updates.apkStatus,
+                      builder: (context, status, _) => Button(
+                        kind: ButtonKind.primary,
+                        label: s(status == ApkStatus.downloading ? 'apkDownloading' : 'apkInstall'),
+                        onPress: status?.busy == true ? null : () => unawaited(Updates.installApk()),
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    if (notice.command != null)
-                      CopyButton(text: notice.command!, label: s('copyCommand'))
-                    else
-                      ValueListenableBuilder(
-                        valueListenable: Updates.busy,
-                        builder: (context, busy, _) => Button(
-                          kind: ButtonKind.primary,
-                          label: s(busy ? 'apkDownloading' : 'apkInstall'),
-                          onPress: busy ? null : () => unawaited(Updates.installApk()),
-                        ),
-                      ),
                   ],
                 ),
         ),
         ValueListenableBuilder(
-          valueListenable: Updates.installPermission,
-          builder: (context, needed, _) => needed
-              ? _SubRow(
-                  children: [Expanded(child: Text(s('apkPermission'), style: t.note))],
-                )
-              : const SizedBox.shrink(),
-        ),
-        ValueListenableBuilder(
-          valueListenable: Updates.checked,
-          builder: (context, checked, _) =>
-              checked == CheckResult.failed && Updates.notice.value?.command == null && Updates.notice.value != null
-              ? _SubRow(
-                  children: [
-                    Expanded(
-                      child: Text(s('apkInstallFailed'), style: t.note.copyWith(color: t.bad)),
-                    ),
-                  ],
-                )
-              : const SizedBox.shrink(),
+          valueListenable: Updates.apkStatus,
+          builder: (context, status, _) => switch (status) {
+            ApkStatus.permissionRequired => _SubRow(
+              children: [Expanded(child: Text(s('apkPermission'), style: t.note))],
+            ),
+            ApkStatus.installFailed => _SubRow(
+              children: [
+                Expanded(
+                  child: Text(s('apkInstallFailed'), style: t.note.copyWith(color: t.bad)),
+                ),
+              ],
+            ),
+            _ => const SizedBox.shrink(),
+          },
         ),
         ValueListenableBuilder(
           valueListenable: Updates.autoUpdate,
@@ -394,6 +422,37 @@ class VersionSettings extends StatelessWidget {
   }
 }
 
+/// Keep the entire version readable when the action needs most of the row.
+class _AvailableUpdate extends StatelessWidget {
+  const _AvailableUpdate({required this.notice, required this.actions});
+
+  final UpdateNotice notice;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Tokens.of(context);
+    final s = S.current;
+    final description = Row(
+      children: [
+        Icon(AppIcons.arrowDown, size: 14, color: t.accent),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(s('updAvailT', {'v': notice.version}), style: t.note),
+        ),
+      ],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) => constraints.maxWidth < 420
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [description, const SizedBox(height: 10), ...actions, const SizedBox(height: 12)],
+            )
+          : _SubRow(children: [Expanded(child: description), const SizedBox(width: 8), ...actions]),
+    );
+  }
+}
+
 /// A line under a row, aligned with the row's title.
 class _SubRow extends StatelessWidget {
   const _SubRow({required this.children});
@@ -405,14 +464,6 @@ class _SubRow extends StatelessWidget {
     padding: const EdgeInsets.fromLTRB(20 + Tokens.rowIconSize + 14, 0, 20, 12),
     child: Row(children: children),
   );
-}
-
-/// RFC 3339 as the local date, YYYY-MM-DD.
-String _date(String? rfc3339) {
-  final time = rfc3339 == null ? null : DateTime.tryParse(rfc3339)?.toLocal();
-  if (time == null) return '—';
-  String two(int n) => n.toString().padLeft(2, '0');
-  return '${time.year}-${two(time.month)}-${two(time.day)}';
 }
 
 class _Account extends StatelessWidget {
@@ -438,7 +489,7 @@ class _Account extends StatelessWidget {
           icon: AppIcons.calendar,
           title: s('expires'),
           divider: true,
-          trailing: _Value(_date(snapshot.expiresAt), mono: true),
+          trailing: _Value(subscriptionDate(snapshot.expiresAt) ?? '—', mono: true),
         ),
         SettingRow(
           icon: AppIcons.logOut,
@@ -447,25 +498,42 @@ class _Account extends StatelessWidget {
           trailing: Button(
             kind: ButtonKind.secondary,
             label: s('signOutBtn'),
-            onPress: () => _confirmSignOut(context),
+            onPress: () => confirmSignOut(context, app),
           ),
         ),
       ],
     );
   }
+}
 
-  Future<void> _confirmSignOut(BuildContext context) async {
-    final s = S.current;
-    final confirmed = await showFDialog<bool>(
-      context: context,
-      builder: (context, style, animation) => FDialog(
-        animation: animation,
-        semanticsLabel: s('signOutQ'),
-        builder: (context, style) => ConfirmContent(title: s('signOutQ'), body: s('signOutD'), confirm: s('signOut')),
-      ),
-    );
-    if (confirmed ?? false) await app.signOut();
-  }
+/// A dialog route can outlive the page below it, even across a sign-in.
+/// Use the same session boundary that retires the account's inbox.
+Future<void> confirmSignOut(BuildContext context, AppState app) async {
+  final session = app.messages.session;
+  final initial = session.value;
+  final s = S.current;
+  final confirmed = await showFDialog<bool>(
+    context: context,
+    builder: (context, style, animation) => ValueListenableBuilder(
+      valueListenable: session,
+      builder: (context, current, _) {
+        if (current != initial) {
+          final route = ModalRoute.of(context);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            // A later dialog may already be above this one.
+            if (route != null && route.isActive) route.navigator?.removeRoute(route);
+          });
+          return const SizedBox.shrink();
+        }
+        return FDialog(
+          animation: animation,
+          semanticsLabel: s('signOutQ'),
+          builder: (context, style) => ConfirmContent(title: s('signOutQ'), body: s('signOutD'), confirm: s('signOut')),
+        );
+      },
+    ),
+  );
+  if (confirmed == true && session.value == initial) await app.signOut();
 }
 
 /// A confirmation's content: title, text, Cancel and the action. Pops
@@ -480,28 +548,34 @@ class ConfirmContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    return Padding(
+    // This route can inherit a larger scale than the page underneath it.
+    final line = MediaQuery.textScalerOf(context).scale(t.control.fontSize!) * t.control.height!;
+    final height = max(Tokens.controlHeight, line.ceilToDouble() + 2);
+    return SingleChildScrollView(
       padding: Tokens.dialogPadding,
       child: Column(
         mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Semantics(header: true, child: Text(title, style: t.bodyStrong.copyWith(fontSize: 15))),
           const SizedBox(height: 6),
           Text(body, style: t.sub),
           const SizedBox(height: 20),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
+          OverflowBar(
+            alignment: MainAxisAlignment.end,
+            overflowAlignment: OverflowBarAlignment.end,
+            spacing: 8,
+            overflowSpacing: 8,
             children: [
               Button(
                 kind: ButtonKind.secondary,
+                height: height,
                 label: S.current('cancel'),
                 onPress: () => Navigator.of(context).pop(false),
               ),
-              const SizedBox(width: 8),
               Button(
                 kind: ButtonKind.primary,
-                height: Tokens.controlHeight,
+                height: height,
                 label: confirm,
                 onPress: () => Navigator.of(context).pop(true),
               ),
@@ -533,13 +607,14 @@ class _Advanced extends StatelessWidget {
           title: s('service'),
           description: s('laterStep'),
           divider: true,
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
+          trailing: Wrap(
+            spacing: 10,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Container(
-                height: 22,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                alignment: Alignment.center,
+                constraints: const BoxConstraints(minHeight: 22),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
                   color: installed ? t.okSoft : t.sunk,
                   borderRadius: BorderRadius.circular(11),
@@ -549,7 +624,6 @@ class _Advanced extends StatelessWidget {
                   style: t.note.copyWith(fontWeight: FontWeight.w500, color: installed ? t.ok : t.t3),
                 ),
               ),
-              const SizedBox(width: 10),
               // Enhanced mode is a later step: shown, not pressable.
               Button(
                 kind: ButtonKind.secondary,
@@ -625,26 +699,25 @@ class _ApiOverride extends StatefulWidget {
 }
 
 class _ApiOverrideState extends State<_ApiOverride> {
-  bool _invalid = false;
-  bool _saved = false;
+  ApiOverrideResult? _result;
 
   void _submit(String text) {
-    if (text.trim() == Settings.apiOverride.value) {
-      setState(() => _invalid = false);
-      return;
-    }
-    final ok = Settings.setApiOverride(text);
-    setState(() {
-      _invalid = !ok;
-      _saved = ok;
-    });
+    if (text.trim() == Settings.apiOverride.value) return;
+    final result = Settings.setApiOverride(text);
+    setState(() => _result = result);
   }
 
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
     final s = S.current;
-    final hint = _invalid ? s('apiInvalid') : (_saved ? s('apiSaved') : s('apiHintNext'));
+    final hint = switch (_result) {
+      ApiOverrideResult.saved => s('apiSaved'),
+      ApiOverrideResult.invalid => s('apiInvalid'),
+      ApiOverrideResult.failed => s('preferencesSaveFailed'),
+      null => s('apiHintNext'),
+    };
+    final failed = _result == ApiOverrideResult.invalid || _result == ApiOverrideResult.failed;
     return Padding(
       padding: Tokens.fieldBlockPadding,
       child: Row(
@@ -665,13 +738,16 @@ class _ApiOverrideState extends State<_ApiOverride> {
                   label: s('apiOverride'),
                   initial: Settings.apiOverride.value,
                   placeholder: s('apiPh'),
-                  invalid: _invalid,
+                  invalid: _result == ApiOverrideResult.invalid,
+                  onChanged: (_) {
+                    if (_result != null) setState(() => _result = null);
+                  },
                   onSubmit: _submit,
                 ),
                 const SizedBox(height: 6),
                 Semantics(
-                  liveRegion: _invalid || _saved,
-                  child: Text(hint, style: t.note.copyWith(color: _invalid ? t.bad : null)),
+                  liveRegion: _result != null,
+                  child: Text(hint, style: t.note.copyWith(color: failed ? t.bad : null)),
                 ),
               ],
             ),

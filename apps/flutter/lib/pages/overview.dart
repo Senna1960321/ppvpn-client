@@ -25,6 +25,7 @@ import '../strings.dart';
 import '../theme.dart';
 import '../update_notices.dart';
 import '../widgets.dart';
+import 'diagnostics.dart';
 
 /// Busy phases: the switch shows its in-between state.
 bool isBusy(rust.UiPhase phase) => switch (phase) {
@@ -126,10 +127,15 @@ class OverviewPage extends StatelessWidget {
     builder: (context, snapshot, _) {
       final limited = LimitedAccess.of(snapshot);
       final loading = snapshot.profile == rust.UiProfile.loading;
+      final needsNodes = loading || LoadingNodes.needsRecovery(snapshot);
       return Swap(
-        id: limited != null || loading ? snapshot.profile : null,
+        id: limited != null || needsNodes ? snapshot.profile : null,
         expand: true,
-        child: limited ?? (loading ? const LoadingNodes() : _page(snapshot)),
+        child:
+            limited ??
+            (needsNodes
+                ? LoadingNodes(snapshot: snapshot, onRetry: app.refreshNodes)
+                : _page(snapshot)),
       );
     },
   );
@@ -173,25 +179,57 @@ class OverviewPage extends StatelessWidget {
               const SizedBox(height: Tokens.cardGap),
               _Modes(app: app, snapshot: snapshot),
               const SizedBox(height: Tokens.cardGap),
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(child: TrafficCard(app: app)),
-                    const SizedBox(width: Tokens.cardGap),
-                    Expanded(
-                      child: _LocalProxy(
-                        app: app,
-                        nodeId: snapshot.selectedNodeId,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+              DesktopSummaryCards(app: app, nodeId: snapshot.selectedNodeId),
             ],
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Desktop Overview's live traffic chart and companion card.
+class DesktopSummaryCards extends StatelessWidget {
+  const DesktopSummaryCards({
+    super.key,
+    required this.app,
+    required this.nodeId,
+  });
+
+  final AppState app;
+  final String? nodeId;
+
+  @override
+  Widget build(BuildContext context) {
+    final traffic = TrafficCard(app: app);
+    final details = _LocalProxy(app: app, nodeId: nodeId);
+    // Leave about 15 scaled note characters per card for the two rate
+    // labels, their swatches and padding. Stacking keeps the chart readable.
+    final noteSize = Tokens.of(context).note.fontSize!;
+    final minCardWidth = 15 * MediaQuery.textScalerOf(context).scale(noteSize);
+    return LayoutBuilder(
+      builder: (context, box) {
+        if (box.maxWidth < 2 * minCardWidth + Tokens.cardGap) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              traffic,
+              const SizedBox(height: Tokens.cardGap),
+              details,
+            ],
+          );
+        }
+        return IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(child: traffic),
+              const SizedBox(width: Tokens.cardGap),
+              Expanded(child: details),
+            ],
+          ),
+        );
+      },
     );
   }
 }
@@ -501,7 +539,7 @@ class RouteLine extends StatelessWidget {
   final int current;
   final bool connected;
 
-  /// The phone's: 24 high hops of 11 · 600, no icons, centred, short links.
+  /// The phone's: 24 minimum height, 11 · 600, no icons, centred, short links.
   final bool compact;
 
   @override
@@ -509,6 +547,7 @@ class RouteLine extends StatelessWidget {
     final t = Tokens.of(context);
     final tone = connected ? t.ok : t.accent;
     final reached = current + 1;
+
     Widget hop(
       String text, {
       IconData? icon,
@@ -516,7 +555,7 @@ class RouteLine extends StatelessWidget {
       bool wait = false,
       bool mono = false,
     }) => Container(
-      height: compact ? 24 : 26,
+      constraints: BoxConstraints(minHeight: compact ? 24 : 26),
       padding: EdgeInsets.symmetric(horizontal: compact ? 9 : 10),
       decoration: BoxDecoration(
         color: wait ? null : t.hop,
@@ -532,47 +571,69 @@ class RouteLine extends StatelessWidget {
             Icon(icon, size: 13, color: wait ? t.t3 : t.t2),
             const SizedBox(width: 6),
           ],
-          Text(
-            text,
-            style: compact
-                ? (mono
-                          ? t.monoText(
-                              11,
-                              weight: FontWeight.w600,
-                              color: lit ? tone : (wait ? t.t3 : t.t2),
-                            )
-                          : t.label)
-                      .copyWith(color: lit ? tone : (wait ? t.t3 : t.t2))
-                : mono
-                ? t.monoText(
-                    12,
-                    weight: FontWeight.w500,
-                    color: lit ? tone : (wait ? t.t3 : t.t2),
-                  )
-                : t.note.copyWith(
-                    fontWeight: FontWeight.w500,
-                    color: wait ? t.t3 : t.t2,
-                  ),
+          Flexible(
+            child: Text(
+              text,
+              style: compact
+                  ? (mono
+                            ? t.monoText(
+                                11,
+                                weight: FontWeight.w600,
+                                color: lit ? tone : (wait ? t.t3 : t.t2),
+                              )
+                            : t.label)
+                        .copyWith(color: lit ? tone : (wait ? t.t3 : t.t2))
+                  : mono
+                  ? t.monoText(
+                      12,
+                      weight: FontWeight.w500,
+                      color: lit ? tone : (wait ? t.t3 : t.t2),
+                    )
+                  : t.note.copyWith(
+                      fontWeight: FontWeight.w500,
+                      color: wait ? t.t3 : t.t2,
+                    ),
+            ),
           ),
         ],
       ),
     );
-    Widget link(bool wait) => Flexible(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: compact ? 22 : 72),
-        child: Container(
-          height: 2,
-          margin: EdgeInsets.symmetric(horizontal: compact ? 3 : 4),
-          child: CustomPaint(
-            painter: _Dashes(
-              wait ? t.t3.withValues(alpha: 0.4) : tone.withValues(alpha: 0.55),
-              wait,
-            ),
+    // Keep a connector with its destination as labels wrap.
+    List<Widget> via(bool wait, Widget destination) {
+      final dash = Container(
+        height: 2,
+        margin: EdgeInsets.symmetric(horizontal: compact ? 3 : 4),
+        child: CustomPaint(
+          painter: _Dashes(
+            wait ? t.t3.withValues(alpha: 0.4) : tone.withValues(alpha: 0.55),
+            wait,
           ),
         ),
-      ),
-    );
+      );
+      return [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(width: compact ? 22 : 24, child: dash),
+            Flexible(child: destination),
+          ],
+        ),
+      ];
+    }
+
     final shown = lines.take(3).toList();
+    final path = [
+      hop(S.current('thisDevice'), icon: AppIcons.monitor),
+      for (var i = 0; i < shown.length; i++)
+        ...via(
+          i >= reached,
+          hop(shown[i], lit: i < reached, wait: i >= reached, mono: true),
+        ),
+      ...via(
+        !connected,
+        hop(S.current('internet'), icon: AppIcons.globe, wait: !connected),
+      ),
+    ];
     return Semantics(
       label: [
         S.current('thisDevice'),
@@ -580,19 +641,11 @@ class RouteLine extends StatelessWidget {
         S.current('internet'),
       ].join(' → '),
       child: ExcludeSemantics(
-        child: Row(
-          mainAxisAlignment: compact
-              ? MainAxisAlignment.center
-              : MainAxisAlignment.start,
-          children: [
-            hop(S.current('thisDevice'), icon: AppIcons.monitor),
-            for (var i = 0; i < shown.length; i++) ...[
-              link(i >= reached),
-              hop(shown[i], lit: i < reached, wait: i >= reached, mono: true),
-            ],
-            link(!connected),
-            hop(S.current('internet'), icon: AppIcons.globe, wait: !connected),
-          ],
+        child: Wrap(
+          alignment: compact ? WrapAlignment.center : WrapAlignment.start,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: path,
         ),
       ),
     );
@@ -703,6 +756,7 @@ class NodePicker extends StatelessWidget {
               children: [
                 for (final node in nodes)
                   FItem(
+                    key: ValueKey(node.id),
                     selected: node.id == selectedId,
                     prefix: Flag(countryCode: node.exitCountryCode),
                     title: NodeInlineName(node: node),
@@ -1425,7 +1479,10 @@ class LimitedAccess extends StatelessWidget {
       rust.UiProfile.subscriptionExpired => LimitedAccess._(
         icon: AppIcons.clock,
         title: s('expiredT'),
-        description: s('expiredD', {'d': snapshot.expiresAt ?? '—'}),
+        description: switch (subscriptionDate(snapshot.expiresAt)) {
+          final date? => s('expiredD', {'d': date}),
+          null => s('expiredNoDateD'),
+        },
       ),
       rust.UiProfile.teamDisabled => LimitedAccess._(
         icon: AppIcons.circleAlert,
@@ -1464,24 +1521,157 @@ class LimitedAccess extends StatelessWidget {
   }
 }
 
-class LoadingNodes extends StatelessWidget {
-  const LoadingNodes({super.key});
+class LoadingNodes extends StatefulWidget {
+  const LoadingNodes({
+    super.key,
+    required this.snapshot,
+    required this.onRetry,
+  });
+
+  final rust.UiSnapshot snapshot;
+  final Future<bool> Function() onRetry;
+
+  // A rejected first profile leaves nothing to connect with. Keep live
+  // connections, their error actions and any usable fallback on Overview.
+  static bool needsRecovery(rust.UiSnapshot snapshot) =>
+      _noFallback(snapshot) && snapshot.phase == rust.UiPhase.off;
+
+  static bool _noFallback(rust.UiSnapshot snapshot) =>
+      snapshot.profile == rust.UiProfile.invalid && !snapshot.profilePrevious;
+
+  @override
+  State<LoadingNodes> createState() => _LoadingNodesState();
+}
+
+class _LoadingNodesState extends State<LoadingNodes> {
+  bool _retrying = false;
+  bool _failed = false;
+
+  Future<void> _retry() async {
+    if (_retrying) return;
+    setState(() {
+      _retrying = true;
+      _failed = false;
+    });
+    var ok = false;
+    try {
+      ok = await widget.onRetry();
+    } finally {
+      if (mounted) {
+        setState(() {
+          _retrying = false;
+          _failed = !ok;
+        });
+      }
+    }
+  }
+
+  static (String title, String description, bool network) _copy(
+    rust.UiError error,
+  ) {
+    final s = S.current;
+    final forbidden =
+        error.code == 'RequestRejected' ||
+        (error.code == 'ProfileFetchFailed' &&
+            error.detail.contains('HTTP 403'));
+    if (forbidden) {
+      return (s('loadNodesErrT'), s('loadNodesForbiddenD'), false);
+    }
+    return switch (error.code) {
+      'NetworkUnreachable' => (s('errNetT'), s('errNetD'), true),
+      'ServerUnavailable' => (s('loadNodesErrT'), s('loadNodesServerD'), true),
+      'RateLimited' => (s('loadNodesErrT'), s('loadNodesRateLimitD'), false),
+      _ => (s('loadNodesErrT'), s('loadNodesErrD'), false),
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Spinner(color: t.accent, size: 24),
-          const SizedBox(height: 12),
-          Text(S.current('loadingT'), style: t.sectionTitle),
-          const SizedBox(height: 4),
-          Text(S.current('loadingD'), style: t.sub),
-        ],
+    final s = S.current;
+    final snapshot = widget.snapshot;
+    final invalid = LoadingNodes._noFallback(snapshot);
+    final error = snapshot.profile == rust.UiProfile.loading
+        ? snapshot.error
+        : null;
+    if (!invalid && error == null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Spinner(color: t.accent, size: 24),
+            const SizedBox(height: 12),
+            Text(s('loadingT'), style: t.sectionTitle),
+            const SizedBox(height: 4),
+            Text(s('loadingD'), style: t.sub),
+          ],
+        ),
+      );
+    }
+    final (title, description, network) = invalid
+        ? (s('invalidT'), s('invalidD'), false)
+        : _copy(error!);
+    final warn = error?.code == 'NetworkUnreachable';
+    final label = invalid
+        ? s(_retrying ? 'refreshingNodes' : 'refreshNodes')
+        : s(_retrying ? 'retrying' : 'retry');
+    final page = Center(
+      child: SingleChildScrollView(
+        padding: Tokens.pagePadding,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                AppIcons.circleAlert,
+                size: 44,
+                color: warn ? t.warn : t.bad,
+              ),
+              const SizedBox(height: 12),
+              Semantics(
+                header: true,
+                child: Text(
+                  title,
+                  style: t.heroTitle,
+                  textAlign: TextAlign.center,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(description, style: t.sub, textAlign: TextAlign.center),
+              if (invalid && _failed) ...[
+                const SizedBox(height: 8),
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    s('refreshFailed'),
+                    style: t.sub.copyWith(color: t.bad),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+              Wrap(
+                alignment: WrapAlignment.center,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  Button(
+                    key: const ValueKey('loading-nodes-retry'),
+                    kind: ButtonKind.primary,
+                    height: invalid ? 44 : Tokens.controlHeight,
+                    label: label,
+                    onPress: _retrying ? null : () => unawaited(_retry()),
+                  ),
+                  if (network) const DiagnosticsButton(),
+                ],
+              ),
+            ],
+          ),
+        ),
       ),
     );
+    return SafeArea(top: false, child: page);
   }
 }
 

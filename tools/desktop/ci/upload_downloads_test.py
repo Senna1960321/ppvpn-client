@@ -137,6 +137,13 @@ class UploadDownloads(unittest.TestCase):
         self.assertIn(f"pointer  {POINTERS}/release-meta-macos-arm64.json", lines)
         self.assertEqual(self.calls("head-object"), [])
 
+    def test_plan_refuses_a_consistent_release_from_a_previous_build(self):
+        # All three installers agree on build 117. The current run expects 118.
+        result = self.run_script("--plan", BUILD="118")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("build is 0.6.0.117, not 0.6.0.118", result.stderr)
+        self.assertFalse((self.bucket / ".calls").exists())
+
     def test_upload_puts_the_release_objects_then_the_pointers(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -171,6 +178,49 @@ class UploadDownloads(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls("put-object"), [f"{POINTERS}/release-meta-{p}.json" for p in PLATFORMS])
         self.assertIn("uploaded 0 release objects to clients-bucket, kept 6 already there", result.stdout)
+
+    def test_last_platform_ahead_blocks_every_write_and_allows_deliberate_rollback(self):
+        pointer = self.bucket / "objects" / POINTERS / "release-meta-windows-x64.json"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text(json.dumps(dict(version="0.6.1", build="0.6.1.1")))
+        for args in ((), ("--check",)):
+            result = self.run_script(*args, ALLOW_DOWNGRADE="false")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("older", result.stderr)
+            self.assertIn("windows-x64", result.stderr)
+            self.assertEqual(self.calls("put-object"), [])
+
+        result = self.run_script(ALLOW_DOWNGRADE="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(pointer.read_text())["build"], "0.6.0.117")
+
+    def test_numeric_build_order_and_partial_retry(self):
+        pointer = self.bucket / "objects" / POINTERS / "release-meta-macos-arm64.json"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text(json.dumps(dict(version="0.6.0", build="0.6.0.10")))
+        for platform in PLATFORMS:
+            self.write_meta(platform, build="0.6.0.9")
+        result = self.run_script(BUILD="9")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("older", result.stderr)
+        self.assertEqual(self.calls("put-object"), [])
+
+        for platform in PLATFORMS:
+            self.write_meta(platform, build="0.6.0.10")
+        result = self.run_script(BUILD="10")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for platform in PLATFORMS:
+            path = pointer.parent / f"release-meta-{platform}.json"
+            self.assertEqual(json.loads(path.read_text())["build"], "0.6.0.10")
+
+    def test_bad_live_build_stops_upload(self):
+        pointer = self.bucket / "objects" / POINTERS / "release-meta-macos-x64.json"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text(json.dumps(dict(version="0.6.1", build="0.6.0.1")))
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("macos-x64", result.stderr)
+        self.assertEqual(self.calls("put-object"), [])
 
     def test_a_release_object_with_other_content_is_refused_before_anything_is_written(self):
         # Uploaded some other way (no sha256 metadata): the content itself is compared.
@@ -245,6 +295,19 @@ class UploadDownloads(unittest.TestCase):
                 self.assertEqual(self.objects(), [])
                 for name, text in originals.items():
                     (self.release / name).write_text(text)
+
+    def test_invalid_release_time_stops_before_any_bucket_request(self):
+        path = self.release / "release-meta-macos-arm64.json"
+        metadata = json.loads(path.read_text())
+        del metadata["published_at"]
+        for value in (None, "", "yesterday", "2026-10-12", "2026-02-30T12:00:00Z"):
+            with self.subTest(value=value):
+                candidate = metadata if value is None else {**metadata, "published_at": value}
+                path.write_text(json.dumps(candidate))
+                result = self.run_script()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("published_at", result.stderr)
+                self.assertFalse((self.bucket / ".calls").exists())
 
     def add_packages(self, signed=False):
         """The first-install packages of a release from 0.6.2 on, in both macOS metas;

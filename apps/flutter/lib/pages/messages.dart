@@ -27,6 +27,17 @@ import '../strings.dart';
 import '../theme.dart';
 import '../widgets.dart';
 
+/// The outgoing page can still be mounted during the shell's cross-fade.
+/// Leave a click queued for the next inbox instead of opening it there.
+class InboxClickScope extends InheritedWidget {
+  const InboxClickScope({super.key, required this.active, required super.child});
+
+  final bool active;
+
+  @override
+  bool updateShouldNotify(InboxClickScope oldWidget) => active != oldWidget.active;
+}
+
 class MessagesPage extends StatefulWidget {
   const MessagesPage({super.key, required this.app});
 
@@ -40,8 +51,9 @@ class _MessagesPageState extends State<MessagesPage> {
   final _scroll = ScrollController();
   final _selection = FocusNode();
 
-  /// The message the detail shows, else the list.
-  int? _open;
+  /// The selected inbox ID, stable when a reload changes the row order.
+  int? _openId;
+  int _navigation = 0;
 
   /// A clicked notification's push the detail shows read-only, else the
   /// list.
@@ -51,6 +63,8 @@ class _MessagesPageState extends State<MessagesPage> {
   Timer? _tick;
 
   MessagesState get messages => widget.app.messages;
+  late final int _session = messages.session.value;
+  bool get _current => mounted && _session == messages.session.value;
 
   @override
   void initState() {
@@ -72,16 +86,20 @@ class _MessagesPageState extends State<MessagesPage> {
   }
 
   void _nearEnd() {
-    if (_scroll.hasClients && _scroll.position.extentAfter <= Tokens.loadMoreDistance) {
+    if (_current && _scroll.hasClients && _scroll.position.extentAfter <= Tokens.loadMoreDistance) {
       unawaited(messages.loadMore());
     }
   }
 
+  void _showId(int id) => _show(messages.view.value.items.indexWhere((message) => message.id == id));
+
   void _show(int index) {
+    if (!_current) return;
     final items = messages.view.value.items;
     if (index < 0 || index >= items.length) return;
     setState(() {
-      _open = index;
+      _navigation++;
+      _openId = items[index].id;
       _push = null;
     });
     unawaited(messages.setRead(items[index], true));
@@ -89,28 +107,62 @@ class _MessagesPageState extends State<MessagesPage> {
     if (index >= items.length - 2) unawaited(messages.loadMore());
   }
 
+  ({int id, VoidCallback show})? _adjacent(List<rust.UiMessage> items, int index, int step) {
+    final target = index + step;
+    if (target < 0 || target >= items.length) return null;
+    final source = items[index].id;
+    final id = items[target].id;
+    return (id: id, show: () {
+      // A response can arrive before the button is rebuilt with its new key.
+      if (!_current || _openId != source) return;
+      final latest = messages.view.value.items;
+      final current = latest.indexWhere((item) => item.id == source);
+      final next = current + step;
+      if (current >= 0 && next >= 0 && next < latest.length && latest[next].id == id) _show(next);
+    });
+  }
+
   void _back() => setState(() {
-    _open = null;
+    _navigation++;
+    _openId = null;
     _push = null;
   });
 
-  void _onOpenRequest() => unawaited(_openRequested());
+  void _onOpenRequest() {
+    if (context.getInheritedWidgetOfExactType<InboxClickScope>()?.active == false) return;
+    unawaited(_openRequested());
+  }
 
   /// A notification click's message: found in the list (loading pages as
   /// needed), else its push, read-only.
   Future<void> _openRequested() async {
+    if (!_current) return;
     final request = messages.takeOpen();
     if (request == null) return;
+    final click = messages.openRequests.value;
+    final navigation = _navigation;
     final id = request.messageId;
     final index = id == null ? null : await messages.locate(id);
-    if (!mounted) return;
+    // A later notification or manual navigation (including Back) owns
+    // both the visible detail and the read action performed by _show.
+    if (!_current || click != messages.openRequests.value || navigation != _navigation) return;
     if (index != null) {
       _show(index);
     } else {
       setState(() {
-        _open = null;
+        _openId = null;
         _push = request.push;
       });
+      // A team/account reset can keep this page mounted. Its cleared list
+      // needs a fresh load because initState will not run again.
+      final view = messages.view.value;
+      if (id == null &&
+          request.push == null &&
+          !view.loaded &&
+          !view.loading &&
+          widget.app.snapshot.value.auth == rust.UiAuth.signedIn) {
+        unawaited(messages.reload());
+      }
     }
   }
 
@@ -120,12 +172,16 @@ class _MessagesPageState extends State<MessagesPage> {
     builder: (context, snapshot, _) => ValueListenableBuilder(
       valueListenable: messages.view,
       builder: (context, view, _) {
+        // A previous page can still be fading out when a new login arrives.
+        if (!_current) return const SizedBox.shrink();
         // A short list does not scroll: load on until it does or ends.
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _nearEnd();
         });
         final unread = widget.app.fixed ? view.items.where((message) => !message.read).length : snapshot.unread;
-        final open = _open != null && _open! < view.items.length ? _open : null;
+        final selected = _openId == null ? -1 : view.items.indexWhere((message) => message.id == _openId);
+        final open = selected < 0 ? null : selected;
+        if (open == null) _openId = null;
         final push = _push;
         return Padding(
           padding: Tokens.messagesPadding,
@@ -141,7 +197,7 @@ class _MessagesPageState extends State<MessagesPage> {
                     unread: unread,
                     scroll: _scroll,
                     messages: messages,
-                    onOpen: _show,
+                    onOpen: _showId,
                   ),
                   if (open != null)
                     _Detail(
@@ -149,8 +205,8 @@ class _MessagesPageState extends State<MessagesPage> {
                       position: (index: open, total: view.total > view.items.length ? view.total : view.items.length),
                       selection: _selection,
                       onBack: _back,
-                      onPrevious: open > 0 ? () => _show(open - 1) : null,
-                      onNext: open + 1 < view.items.length ? () => _show(open + 1) : null,
+                      previous: _adjacent(view.items, open, -1),
+                      next: _adjacent(view.items, open, 1),
                       onToggleRead: () => unawaited(messages.setRead(view.items[open], !view.items[open].read)),
                       onLink: () => messages.openLink(view.items[open]),
                     )
@@ -201,10 +257,17 @@ class _List extends StatelessWidget {
         itemCount: view.items.length + 1,
         itemBuilder: (context, index) => index < view.items.length
             ? _Row(
+                // Replacing a row must also retire its pending gestures.
+                key: ValueKey(view.items[index].id),
+                isCurrent: () {
+                  // A response can arrive before the next frame rebuilds the list.
+                  final items = messages.view.value.items;
+                  return index < items.length && items[index].id == view.items[index].id;
+                },
                 message: view.items[index],
                 first: index == 0,
                 now: now,
-                onOpen: () => onOpen(index),
+                onOpen: () => onOpen(view.items[index].id),
                 onMarkRead: () => unawaited(messages.setRead(view.items[index], true)),
                 onLink: () => messages.openLink(view.items[index]),
               )
@@ -330,6 +393,8 @@ class _SeverityBar extends StatelessWidget {
 
 class _Row extends StatelessWidget {
   const _Row({
+    super.key,
+    required this.isCurrent,
     required this.message,
     required this.first,
     required this.now,
@@ -339,11 +404,16 @@ class _Row extends StatelessWidget {
   });
 
   final rust.UiMessage message;
+  final bool Function() isCurrent;
   final bool first;
   final DateTime now;
   final VoidCallback onOpen;
   final VoidCallback onMarkRead;
   final VoidCallback onLink;
+
+  VoidCallback _ifCurrent(VoidCallback action) => () {
+    if (isCurrent()) action();
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -356,7 +426,7 @@ class _Row extends StatelessWidget {
     final time = relativeTime(_parse(message.createdAt), now);
     return Pressable(
       radius: 0,
-      onPress: onOpen,
+      onPress: _ifCurrent(onOpen),
       label: [if (unread) s('unread'), message.title, type, ?severity, time].join(', '),
       builder: (context, hovered) => AnimatedContainer(
         duration: Tokens.motion(context, Tokens.motionFast),
@@ -440,7 +510,7 @@ class _Row extends StatelessWidget {
                                   height: Tokens.smallButtonHeight,
                                   fontSize: 12,
                                   label: '${s('viewDetails')} ↗',
-                                  onPress: onLink,
+                                  onPress: _ifCurrent(onLink),
                                 ),
                               const Spacer(),
                               if (unread && hovered)
@@ -450,7 +520,7 @@ class _Row extends StatelessWidget {
                                   fontSize: 12,
                                   icon: AppIcons.check,
                                   label: s('markRead'),
-                                  onPress: onMarkRead,
+                                  onPress: _ifCurrent(onMarkRead),
                                 ),
                               const SizedBox(width: 4),
                               Icon(AppIcons.chevronRight, size: 16, color: t.t3),
@@ -670,8 +740,8 @@ class _Detail extends StatelessWidget {
     this.position,
     required this.selection,
     required this.onBack,
-    this.onPrevious,
-    this.onNext,
+    this.previous,
+    this.next,
     this.onToggleRead,
     this.onLink,
   });
@@ -684,8 +754,8 @@ class _Detail extends StatelessWidget {
   /// The full text's selection.
   final FocusNode selection;
   final VoidCallback onBack;
-  final VoidCallback? onPrevious;
-  final VoidCallback? onNext;
+  final ({int id, VoidCallback show})? previous;
+  final ({int id, VoidCallback show})? next;
   final VoidCallback? onToggleRead;
   final VoidCallback? onLink;
 
@@ -740,16 +810,18 @@ class _Detail extends StatelessWidget {
                       Button(
                         kind: ButtonKind.icon,
                         height: 26,
+                        gestureKey: ValueKey((message.id, previous?.id, 'previous')),
                         icon: AppIcons.chevronUp,
                         semanticsLabel: s('prevMsg'),
-                        onPress: onPrevious,
+                        onPress: previous?.show,
                       ),
                       Button(
                         kind: ButtonKind.icon,
                         height: 26,
+                        gestureKey: ValueKey((message.id, next?.id, 'next')),
                         icon: AppIcons.chevronDown,
                         semanticsLabel: s('nextMsg'),
-                        onPress: onNext,
+                        onPress: next?.show,
                       ),
                     ],
                   ],
@@ -757,6 +829,9 @@ class _Detail extends StatelessWidget {
               ),
               Expanded(
                 child: SingleChildScrollView(
+                  // Inbox and broadcast IDs are independent. Only retain the
+                  // scroll position while reading the same article.
+                  key: ValueKey((message.id, position == null)),
                   padding: Tokens.messageDetailPadding,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,

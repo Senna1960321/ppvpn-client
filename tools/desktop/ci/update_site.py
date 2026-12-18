@@ -65,15 +65,12 @@ import re
 import shutil
 import sys
 from email.utils import format_datetime
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
 import android_release
 
 PLATFORMS = ("macos-arm64", "macos-x64", "windows-x64")
-# Releases through v0.7.7 also wrote Linux desktop package entries into the
-# channel pointer; accepted only when validating an already-published --current
-# pointer so the first 3-platform release can supersede it cleanly.
-LEGACY_PLATFORMS = ("linux-x64-deb", "linux-x64-rpm")
 # Updated through Sparkle (macOS) and WinSparkle: an EdDSA signature and a feed each.
 SPARKLE = ("macos-arm64", "macos-x64", "windows-x64")
 CHANNELS = ("dev", "stable")
@@ -210,7 +207,7 @@ def build_pointer(metas, tag, channel, download_base, site_base, installers_on_s
     return pointer
 
 
-def check_pointer(pointer, channel, allow_legacy_platforms=False):
+def check_pointer(pointer, channel):
     """The readers' rules; raises Refused on the first one broken."""
 
     def need(condition, message):
@@ -229,15 +226,8 @@ def check_pointer(pointer, channel, allow_legacy_platforms=False):
         need(isinstance(pointer.get(key), str) and pointer[key].startswith("https://"), f"{key} is not an https URL")
     platforms = pointer.get("platforms")
     need(isinstance(platforms, dict), "platforms is not an object")
-    if allow_legacy_platforms:
-        allowed = set(PLATFORMS) | set(LEGACY_PLATFORMS)
-        need(set(PLATFORMS).issubset(platforms) and set(platforms).issubset(allowed),
-             "platforms do not contain the required desktop platforms")
-        checked_platforms = tuple(p for p in (*PLATFORMS, *LEGACY_PLATFORMS) if p in platforms)
-    else:
-        need(set(platforms) == set(PLATFORMS), "platforms are not exactly the three desktop platforms")
-        checked_platforms = PLATFORMS
-    for platform in checked_platforms:
+    need(set(platforms) == set(PLATFORMS), "platforms are not exactly the three desktop platforms")
+    for platform in PLATFORMS:
         entry = platforms[platform]
         need(isinstance(entry, dict), f"{platform} is not an object")
         need(isinstance(entry.get("file"), str) and entry["file"], f"{platform}: file is missing")
@@ -322,7 +312,7 @@ def release_order(pointer):
 
 def refuse_downgrade(pointer, current, channel):
     """`current` is the channel's published pointer; `pointer` must be newer."""
-    check_pointer(current, channel, allow_legacy_platforms=True)
+    check_pointer(current, channel)
     if release_order(pointer) <= release_order(current):
         raise Refused(
             f"{pointer['version']} build {pointer['build']} is not newer than the published "
@@ -333,10 +323,19 @@ def build(assets, tag, channel, download_base, site_base, out, current=None, all
           installers_on_site=False):
     """Writes the pointer and the feeds (and with installers_on_site the Sparkle
     installers); nothing is written unless all of it can be."""
+    # Paths are appended to the base. Even an empty query or fragment
+    # delimiter would make the appended path part of the wrong component.
     for name, url in (("download-base", download_base), ("site-base", site_base)):
-        if not url.startswith("https://"):
-            raise Refused(f"--{name} is not an https URL")
+        try:
+            base = urlsplit(url)
+            port = base.port  # urlsplit validates the port only on access.
+        except ValueError:
+            raise Refused(f"--{name} has an invalid host or port") from None
+        if (not url.startswith("https://") or not base.hostname or base.username is not None
+                or port == 0 or "?" in url or "#" in url or any(c.isspace() for c in url)):
+            raise Refused(f"--{name} must be an HTTPS base URL without a query or fragment")
     metas = load_release(assets)
+    pointer = build_pointer(metas, tag, channel, download_base, site_base, installers_on_site)
     copies = {}
     if installers_on_site:
         for platform in SPARKLE:
@@ -344,15 +343,13 @@ def build(assets, tag, channel, download_base, site_base, out, current=None, all
             source = os.path.join(assets, meta["file"])
             if not os.path.isfile(source):
                 raise Refused(f"{platform}: {meta['file']} is missing: --installers-on-site puts it in the site")
-            build_number = meta["build"][len(meta["version"]) + 1:]
-            copies[installer_path(channel, meta["version"], build_number, meta["file"])] = source
+            copies[installer_path(channel, pointer["version"], pointer["build"], meta["file"])] = source
             package = signed_package(meta)
             if package:
                 source = os.path.join(assets, package)
                 if not os.path.isfile(source):
                     raise Refused(f"{platform}: {package} is missing: --installers-on-site puts it in the site")
-                copies[installer_path(channel, meta["version"], build_number, package)] = source
-    pointer = build_pointer(metas, tag, channel, download_base, site_base, installers_on_site)
+                copies[installer_path(channel, pointer["version"], pointer["build"], package)] = source
     if current is not None and not allow_downgrade:
         refuse_downgrade(pointer, current, channel)
     files = {f"desktop/channels/{channel}.json": json.dumps(pointer, indent=2, ensure_ascii=False) + "\n"}
@@ -360,6 +357,11 @@ def build(assets, tag, channel, download_base, site_base, out, current=None, all
         files[f"desktop/{channel}/appcast-{platform}.xml"] = appcast(pointer, platform)
     android_files, android_copies = android_release.site_files(
         assets, site_base, channel, pointer["version"], pointer["build"])
+    # The uploader walks the entire directory, not just the files returned
+    # here. A desktop-only build must not republish an earlier APK pointer.
+    android_pointer = f"android/{channel}/latest.json"
+    if not android_files and os.path.lexists(os.path.join(out, android_pointer)):
+        raise Refused(f"previous {android_pointer} in desktop-only output: use a clean site directory")
     files.update(android_files)
     copies.update(android_copies)
     for relative, source in copies.items():

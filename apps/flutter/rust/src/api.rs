@@ -154,6 +154,8 @@ pub enum UiProbeMethod {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiProbe {
+    /// Test All invocation from [`begin_probe`].
+    pub batch: i64,
     pub node_id: String,
     pub success: bool,
     pub latency_ms: Option<u32>,
@@ -177,10 +179,14 @@ pub struct UiTraffic {
     pub down: i64,
 }
 
+#[frb]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UiEvents {
     pub snapshot: Option<UiSnapshot>,
     pub traffic: Option<UiTraffic>,
+    /// A signed-out state occurred, even if a later snapshot replaced it.
+    #[frb(default = false)]
+    pub reset_traffic: bool,
     /// Speed-test results since the previous call, the latest per node.
     pub probes: Vec<UiProbe>,
 }
@@ -269,12 +275,25 @@ pub async fn pin_ingress(node_id: String, endpoint_key: Option<String>) -> Resul
         .await
 }
 
+/// Reserve the next Test All invocation before queuing its async work. The
+/// sequence belongs to the running client, even when Dart restarts.
+#[frb(sync)]
+pub fn begin_probe() -> Result<i64, String> {
+    Ok(bridge::get()?.events.begin_probe())
+}
+
 /// Tests every node; results arrive in [`next_events`]. Fails until the
 /// standard-mode core is ready.
-pub async fn probe_all(method: UiProbeMethod) -> Result<(), String> {
+pub async fn probe_all(method: UiProbeMethod, batch: i64) -> Result<(), String> {
+    let bridge = bridge::get()?;
     let method = bridge::probe_method(method);
-    bridge::get()?
-        .call(move |client| async move { client.probe(method, Vec::new()).await })
+    bridge
+        .call(move |client| async move {
+            bridge
+                .events
+                .run_probe(batch, client.probe(method, Vec::new()))
+                .await
+        })
         .await
 }
 
@@ -354,13 +373,27 @@ pub fn open_url(url: String) -> bool {
     crate::hooks::open_url(&url)
 }
 
-/// Phones: hands over the APNs device token (iOS) or FCM registration
-/// token (Android) and the app's bundle id / package name. Call it whenever
-/// the OS gives one (every launch and on rotation); the core registers the
-/// device while signed in and unregisters it at sign-out (#539).
+/// Hands over the APNs device token (iOS/macOS) or FCM registration
+/// token (Android), the app's bundle id / package name, and on Apple
+/// platforms the signed APNs environment (`sandbox` / `production`) (#539).
 #[frb(sync)]
-pub fn set_push_token(token: String, bundle_id: Option<String>) -> Result<(), String> {
-    bridge::get()?.client.set_push_token(token, bundle_id);
+pub fn set_push_token(
+    token: String,
+    bundle_id: Option<String>,
+    environment: Option<String>,
+) -> Result<(), String> {
+    bridge::get()?
+        .client
+        .set_push_token_with_environment(token, bundle_id, environment);
+    Ok(())
+}
+
+/// Official-push hosts: poll the unread badge only while the app is in the foreground.
+#[frb(sync)]
+pub fn set_notification_foreground(foreground: bool) -> Result<(), String> {
+    bridge::get()?
+        .client
+        .set_notification_foreground(foreground);
     Ok(())
 }
 
@@ -530,6 +563,15 @@ pub async fn mark_all_notifications_read() -> Result<(), String> {
         .await
 }
 
+/// Resolves an Apple push `delivery_id` (`push:<id>`) to the current
+/// signed-in account's authorized inbox message (#539).
+pub async fn notification_by_delivery(delivery_id: String) -> Result<Option<UiMessage>, String> {
+    let found = bridge::get()?
+        .fetch(move |client| async move { client.notification_by_delivery(delivery_id).await })
+        .await?;
+    Ok(found.map(crate::messages::ui_message))
+}
+
 // --- notification clicks, one instance ---
 
 /// A push the push agent showed as an OS notification.
@@ -557,9 +599,14 @@ pub fn shown_push(push_id: i64) -> Result<Option<UiPush>, String> {
 /// A notification click, or another launch of the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiActivation {
-    /// The clicked notification's push id ([`shown_push`]); `None`: only
-    /// show the window.
+    /// The clicked notification's numeric push id ([`shown_push`]), if the
+    /// launch carried one; `None` for non-numeric `ppvpn://push/<ref>` or
+    /// plain window activations.
     pub push_id: Option<i64>,
+    /// True when the launch came from a validated notification activation
+    /// (`ppvpn://push/<ref>` or COM toast callback) and the app should open
+    /// and refresh the authenticated message center.
+    pub open_messages: bool,
     /// The installer asks the app to quit (Windows): quit as the tray's
     /// Quit does, `push_id` is `None`.
     pub quit: bool,
@@ -569,8 +616,8 @@ pub struct UiActivation {
     pub update: bool,
 }
 
-/// Makes this process the app's one instance (Windows and Linux; on macOS
-/// the system keeps one, and clicks come through the runner). False when
+/// Makes this process the app's one instance on Windows (on macOS the
+/// system keeps one, and clicks come through the runner). False when
 /// another one runs: it got this launch's arguments and shows its window,
 /// so quit at once. Call once, before [`start`].
 ///
@@ -584,8 +631,8 @@ pub fn claim_instance() -> bool {
     crate::instance::claim()
 }
 
-/// Waits for the next notification click or launch of the app (Windows
-/// and Linux), the first launch's own click included.
+/// Waits for the next notification click or launch of the app on Windows,
+/// the first launch's own click included.
 pub async fn next_activation() -> UiActivation {
     crate::instance::next().await
 }
@@ -632,7 +679,7 @@ pub fn api_override_allowed() -> bool {
 }
 
 /// Whether this build honours end-to-end test environment variables
-/// (`PPVPN_FLUTTER_E2E`, `PPVPN_FLUTTER_HOME`, `PPVPN_API_BASE` override):
+/// (`PPVPN_FLUTTER_HOME`, `PPVPN_API_BASE` override):
 /// debug and CI test builds only; off in shipping release builds.
 #[frb(sync)]
 pub fn test_env_allowed() -> bool {
@@ -682,14 +729,14 @@ pub struct UiLaunchAtLogin {
     pub needs_approval: bool,
 }
 
-/// Read again whenever it is shown: the system can change it. Windows and
-/// Linux: on macOS lib/settings.dart asks the runner (ppvpn/login-item).
+/// Read again whenever it is shown: the system can change it. Windows:
+/// on macOS lib/settings.dart asks the runner (ppvpn/login-item).
 #[frb(sync)]
 pub fn launch_at_login() -> Result<UiLaunchAtLogin, String> {
     crate::autostart::state()
 }
 
-/// Registers or removes the login entry (Windows and Linux start the app
+/// Registers or removes the login entry (Windows starts the app
 /// with `--background`). Read [`launch_at_login`] again after either.
 #[frb(sync)]
 pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
@@ -697,7 +744,7 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
 }
 
 /// Where the system holds the entry back: Login Items (macOS), Startup
-/// apps (Windows). Nothing on Linux.
+/// apps (Windows).
 #[frb(sync)]
 pub fn open_launch_at_login_settings() -> Result<(), String> {
     crate::autostart::open_settings()
@@ -729,13 +776,6 @@ pub struct UiUpdater {
     /// Windows: WinSparkle checks on its own schedule
     /// ([`set_auto_check_updates`]).
     pub auto_check: bool,
-    /// Linux: the repository's latest.json, to compare with `build` (a
-    /// notice, the package manager upgrades); `None` in a development build.
-    pub notice_feed: Option<String>,
-    /// This build, `<version>.<build number>`, as latest.json's `build`.
-    pub build: String,
-    /// Linux: the upgrade command for this install's package format.
-    pub upgrade_command: String,
 }
 
 /// Loads the updater (Windows: WinSparkle; checks wait for the initial policy) and

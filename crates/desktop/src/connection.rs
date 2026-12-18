@@ -2,8 +2,8 @@
 //! privileged service) or compatible mode (OS system proxy), which are
 //! mutually exclusive, and folds both into [`ConnectionState`].
 //!
-//! The mode is persisted in `<data_dir>/client-settings.json` (migrated once
-//! from the apps' `settings.json`, see [`load_mode`]).
+//! The mode is persisted in `<data_dir>/client-settings.json` (see
+//! [`load_mode`]).
 
 use std::path::Path;
 
@@ -16,7 +16,7 @@ use crate::{
     Client, ConnectionDetail, ConnectionMode, ConnectionPhase, ConnectionState, EnhancedState,
 };
 
-use crate::storage::{CLIENT_SETTINGS_FILE, LEGACY_SETTINGS_FILE};
+use crate::storage::CLIENT_SETTINGS_FILE;
 
 #[derive(Serialize, Deserialize, Default)]
 struct Settings {
@@ -47,25 +47,9 @@ fn parse_mode(name: Option<&str>) -> ConnectionMode {
 }
 
 /// The persisted mode; Enhanced when unset or unreadable.
-///
-/// Earlier builds wrote it into `settings.json`, which the apps own: when
-/// `client-settings.json` does not exist yet and `settings.json` carries a
-/// `connection_mode`, it is copied over once (`settings.json` is left as is).
 pub(crate) fn load_mode(data_dir: &str) -> ConnectionMode {
-    let dir = Path::new(data_dir);
-    if let Some(settings) = read_settings(&dir.join(CLIENT_SETTINGS_FILE)) {
-        return parse_mode(settings.connection_mode.as_deref());
-    }
-    let legacy = read_settings(&dir.join(LEGACY_SETTINGS_FILE))
-        .and_then(|settings| settings.connection_mode);
-    let mode = parse_mode(legacy.as_deref());
-    if legacy.is_some() {
-        match save_mode(data_dir, mode) {
-            Ok(()) => tracing::info!("storage: connection mode moved to {CLIENT_SETTINGS_FILE}"),
-            Err(detail) => tracing::warn!("storage: migrate connection mode: {detail}"),
-        }
-    }
-    mode
+    let settings = read_settings(&Path::new(data_dir).join(CLIENT_SETTINGS_FILE));
+    parse_mode(settings.and_then(|s| s.connection_mode).as_deref())
 }
 
 fn save_mode(data_dir: &str, mode: ConnectionMode) -> Result<(), String> {
@@ -492,6 +476,7 @@ impl Client {
         let result = async {
             self.standard.reapply().await?;
             self.reapply_tunnel_routing().await?;
+            let _settings = self.settings_change.lock().await;
             save_routing_mode(&self.config.data_dir, mode)
                 .map_err(|detail| ClientError::failed(ErrorCode::LocalStorageFailed, detail))
         }
@@ -534,6 +519,7 @@ impl Client {
     /// connects again in the new mode.
     pub(crate) async fn change_mode(&self, mode: ConnectionMode) -> Result<(), ClientError> {
         let _switch = self.mode_switch.lock().await;
+        let settings = self.settings_change.lock().await;
         let (current, phase) = self
             .snapshot
             .lock()
@@ -544,6 +530,8 @@ impl Client {
         }
         save_mode(&self.config.data_dir, mode)
             .map_err(|detail| ClientError::failed(ErrorCode::LocalStorageFailed, detail))?;
+        // A refresh may have to restart the standard core while we reconnect.
+        drop(settings);
         tracing::info!(
             "connection mode: {} -> {}",
             mode_name(current),
@@ -726,35 +714,6 @@ mod tests {
         parts.enhanced.phase = ConnectionPhase::On;
         parts.enhanced.reason = None;
         assert!(!compose(ConnectionMode::Enhanced, &parts).suggest_compatible);
-    }
-
-    #[test]
-    fn mode_moves_out_of_the_apps_settings_file_once() {
-        let dir = crate::test_backend::temp_dir("ppvpn-mode");
-        std::fs::create_dir_all(&dir).unwrap();
-        let app_file = Path::new(&dir).join(LEGACY_SETTINGS_FILE);
-        let app_settings = r#"{"theme":"dark","connection_mode":"compatible"}"#;
-        std::fs::write(&app_file, app_settings).unwrap();
-
-        assert_eq!(load_mode(&dir), ConnectionMode::Compatible);
-        assert!(Path::new(&dir).join(CLIENT_SETTINGS_FILE).is_file());
-        // The app's file is untouched, then and on later saves.
-        save_mode(&dir, ConnectionMode::Enhanced).unwrap();
-        assert_eq!(std::fs::read_to_string(&app_file).unwrap(), app_settings);
-        assert_eq!(load_mode(&dir), ConnectionMode::Enhanced);
-
-        // An app file without the key migrates nothing.
-        let other = crate::test_backend::temp_dir("ppvpn-mode");
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(
-            Path::new(&other).join(LEGACY_SETTINGS_FILE),
-            r#"{"theme":"dark"}"#,
-        )
-        .unwrap();
-        assert_eq!(load_mode(&other), ConnectionMode::Enhanced);
-        assert!(!Path::new(&other).join(CLIENT_SETTINGS_FILE).exists());
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(other);
     }
 
     #[test]

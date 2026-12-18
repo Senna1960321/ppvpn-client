@@ -1,11 +1,12 @@
-//! PPVPN desktop client logic: the Flutter app's bridge and push agent
-//! (apps/flutter) link it, the macOS app and push agent use it through UniFFI.
+//! PPVPN desktop and mobile client logic, linked directly by the Flutter app's
+//! Rust bridge (`apps/flutter/rust`).
 //!
 //! The UI owns nothing but presentation: every state change arrives as a full
 //! [`ClientSnapshot`] through [`ClientListener::on_snapshot`], and everything
 //! platform-specific (credential storage, opening the browser, installing the
 //! privileged service) is injected through [`PlatformHooks`].
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -29,8 +30,6 @@ mod core_ipc;
 mod cores;
 mod detect;
 mod device;
-#[cfg(all(test, target_os = "linux", feature = "linux-e2e"))]
-mod e2e_linux;
 mod engine;
 mod enhanced;
 mod errors;
@@ -38,7 +37,6 @@ mod ingress;
 mod logging;
 mod monitor;
 mod notifications;
-mod push_agent;
 mod push_shown;
 mod reachability;
 mod routing;
@@ -57,6 +55,8 @@ mod storage;
 mod sysproxy;
 #[cfg(test)]
 mod test_backend;
+#[cfg(test)]
+mod test_dir;
 mod testmode;
 mod traffic;
 mod tunnel;
@@ -64,15 +64,13 @@ mod tunnel_mode;
 
 pub use detect::ConflictReport;
 pub use errors::{ClientError, ClientErrorInfo, ErrorCode};
-pub use push_agent::{PushAgent, PushAgentConfig, PushAgentListener, PushAgentState, PushMessage};
-
-uniffi::setup_scaffolding!();
+pub use push_shown::PushMessage;
 
 // ---------------------------------------------------------------------------
 // Configuration and platform hooks
 // ---------------------------------------------------------------------------
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClientConfig {
     /// Backend base URL, e.g. `https://www.example.com`.
     pub api_base: String,
@@ -90,7 +88,6 @@ pub struct ClientConfig {
 }
 
 /// Implemented by the native app. Called from background threads.
-#[uniffi::export(with_foreign)]
 pub trait PlatformHooks: Send + Sync {
     /// The single credential blob (JSON bytes) or `None` when signed out.
     ///
@@ -105,9 +102,7 @@ pub trait PlatformHooks: Send + Sync {
     ///
     /// Because of those retries, an implementation must not show an unlock
     /// prompt on every call: after the user dismisses one, keep failing with
-    /// `Locked` without prompting until the store is unlocked some other way
-    /// (or the app's own "retry" action decides to allow one more prompt; see
-    /// [`Client::retry_credential_restore`]).
+    /// `Locked` without prompting until the store is unlocked some other way.
     fn credential_load(&self) -> Result<Option<Vec<u8>>, PlatformError>;
     /// Replace the saved blob. Fails with [`PlatformError::Locked`] when the
     /// store is locked, [`PlatformError::Failed`] otherwise.
@@ -123,7 +118,7 @@ pub trait PlatformHooks: Send + Sync {
     fn uninstall_privileged_service(&self) -> Result<(), PlatformError>;
 }
 
-#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
     #[error("{message}")]
     Failed { message: String },
@@ -137,18 +132,11 @@ pub enum PlatformError {
     Locked { message: String },
 }
 
-impl From<uniffi::UnexpectedUniFFICallbackError> for PlatformError {
-    fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
-        Self::Failed {
-            message: error.reason,
-        }
-    }
-}
-
 /// Implemented by the native app. Called from background threads; hop to the
 /// main thread before touching UI.
-#[uniffi::export(with_foreign)]
 pub trait ClientListener: Send + Sync {
+    /// Distinct snapshots arrive in commit order, one callback at a time.
+    /// A change made from the callback is delivered after it returns.
     fn on_snapshot(&self, snapshot: ClientSnapshot);
     /// One result per requested node while a speed test runs; every node gets
     /// exactly one, before the `probe` call returns.
@@ -161,7 +149,7 @@ pub trait ClientListener: Send + Sync {
 // Snapshot
 // ---------------------------------------------------------------------------
 
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClientSnapshot {
     pub auth: AuthState,
     pub account: Option<Account>,
@@ -203,14 +191,12 @@ pub struct ClientSnapshot {
     /// Some(false)` is down: the core does not switch away from it.
     pub node_ingresses: Vec<NodeIngresses>,
     /// Pins a profile refresh dropped because the node no longer has that
-    /// ingress (the node is back on automatic failover). Shown once; cleared
-    /// by `Client::dismiss_cleared_ingress_pins`.
+    /// ingress (the node is back on automatic failover).
     pub cleared_ingress_pins: Vec<IngressPin>,
     /// The standard-mode core rebuilt the local proxy credentials when it
     /// was created (its saved credentials were damaged, or other users
     /// could read them): apps that use the local proxy with the old user
     /// name and password (e.g. a browser extension) must copy them again.
-    /// Shown once; cleared by `Client::dismiss_local_proxy_credentials_reset`.
     pub local_proxy_credentials_reset: bool,
     /// macOS, enhanced mode on: another VPN's routes the TUN replaced for
     /// now, as the core reports them (e.g. `route 128.0.0.0/1 via 192.0.2.1
@@ -221,14 +207,14 @@ pub struct ClientSnapshot {
 }
 
 /// A node fixed to one of its ingresses (`Replica::endpoint_key`).
-#[derive(uniffi::Record, serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct IngressPin {
     pub node_id: String,
     pub endpoint_key: String,
 }
 
 /// One node's ingresses as the core reports them (`GetStatus.nodes`).
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeIngresses {
     pub node_id: String,
     /// `None`: automatic failover.
@@ -236,7 +222,7 @@ pub struct NodeIngresses {
     pub ingresses: Vec<IngressHealth>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IngressHealth {
     pub endpoint_key: String,
     /// `primary` / `backup`.
@@ -252,7 +238,7 @@ pub struct IngressHealth {
 /// Which traffic goes through the proxy (Settings; persisted on this device,
 /// never synced). Both keep the profile's baseline rules (private networks,
 /// the official API) direct.
-#[derive(uniffi::Enum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RoutingMode {
     /// The profile's routing rules (e.g. domestic sites direct).
     #[default]
@@ -262,7 +248,7 @@ pub enum RoutingMode {
 }
 
 /// How the client connects. Mutually exclusive; the choice is persisted.
-#[derive(uniffi::Enum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConnectionMode {
     /// Transparent routing of all traffic (TUN) through the privileged
     /// service; installs it on first use (admin prompt).
@@ -275,7 +261,7 @@ pub enum ConnectionMode {
 }
 
 /// The connection in the selected mode.
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConnectionState {
     /// Enhanced uses every phase; Compatible only Off / Connecting / On /
     /// Disconnecting / Error.
@@ -309,7 +295,7 @@ pub struct ConnectionState {
 
 /// The path to the current node: through the enhanced-mode core while it is
 /// on, otherwise through the standard-mode core (system proxy / local proxy).
-#[derive(uniffi::Record, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectionDetail {
     /// Replica (endpoint key) in use, when the core reports it.
     pub endpoint_key: Option<String>,
@@ -323,7 +309,7 @@ pub struct ConnectionDetail {
     pub latency_ms: Option<u32>,
 }
 
-#[derive(uniffi::Enum, Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum AuthState {
     /// Restoring saved credentials at launch.
     #[default]
@@ -336,7 +322,7 @@ pub enum AuthState {
     SignedIn,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeviceCode {
     pub user_code: String,
     pub verification_url: String,
@@ -344,7 +330,7 @@ pub struct DeviceCode {
     pub browser_opened: bool,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Account {
     pub id: String,
     pub name: String,
@@ -353,7 +339,7 @@ pub struct Account {
     pub email: Option<String>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Team {
     pub id: String,
     pub name: String,
@@ -363,7 +349,7 @@ pub struct Team {
     pub active: bool,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProfileSummary {
     pub revision: String,
     /// Service paid-until, RFC 3339.
@@ -371,9 +357,9 @@ pub struct ProfileSummary {
     pub node_count: u32,
 }
 
-/// A backend message (inbox entry). OS pop-ups come from the push agent
-/// ([`PushAgent`]), not from the inbox.
-#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+/// A backend message (inbox entry). OS notifications arrive through official
+/// platform push channels (APNs, FCM, WNS).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InboxMessage {
     pub id: u64,
     pub title: String,
@@ -397,7 +383,7 @@ pub struct InboxMessage {
 }
 
 /// What a backend message is about.
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageCategory {
     /// `subscription.expire_reminder_*`.
@@ -415,7 +401,7 @@ pub enum MessageCategory {
     Other,
 }
 
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageSeverity {
     Critical,
@@ -426,7 +412,7 @@ pub enum MessageSeverity {
 }
 
 /// One page of the message list, newest first.
-#[derive(uniffi::Record, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct InboxPage {
     pub items: Vec<InboxMessage>,
     /// All messages of the account.
@@ -434,7 +420,7 @@ pub struct InboxPage {
 }
 
 /// State of the current team's proxy profile.
-#[derive(uniffi::Enum, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ProfileStatus {
     /// Signed out, or signed in and the first download for this team (after
     /// sign-in or a team switch) has not finished.
@@ -443,7 +429,7 @@ pub enum ProfileStatus {
     /// A valid profile is loaded (`ClientSnapshot::profile`).
     Ready,
     /// The team has no active subscription (the steady state for a new
-    /// user); offer `Client::purchase_url`. No profile, both cores stopped.
+    /// user); offer [`Client::site_url`]. No profile, both cores stopped.
     NoSubscription,
     /// The team's subscription expired (`expired_at`: RFC 3339, when the
     /// backend says). No profile, both cores stopped.
@@ -466,7 +452,7 @@ pub enum ProfileStatus {
     NodesNotReady,
 }
 
-#[derive(uniffi::Enum, Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum StandardState {
     #[default]
     Stopped,
@@ -495,7 +481,7 @@ pub(crate) struct EnhancedState {
 }
 
 /// Phase of the connection.
-#[derive(uniffi::Enum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConnectionPhase {
     #[default]
     Off,
@@ -516,7 +502,7 @@ pub enum ConnectionPhase {
 /// One entry of one instance (instance × entry). Different entries of the
 /// same instance are different nodes; the client never fails over between
 /// nodes, only between a node's replicas.
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub id: String,
     pub name: String,
@@ -531,7 +517,7 @@ pub struct Node {
     pub replicas: Vec<Replica>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Replica {
     /// Stable endpoint id, unique within the profile.
     pub endpoint_key: String,
@@ -543,7 +529,7 @@ pub struct Replica {
     pub label: Option<String>,
 }
 
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeMethod {
     Icmp,
     Tcp,
@@ -551,7 +537,7 @@ pub enum ProbeMethod {
     Connect,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProbeResult {
     pub node_id: String,
     pub method: ProbeMethod,
@@ -562,7 +548,7 @@ pub struct ProbeResult {
     pub error: Option<ClientErrorInfo>,
 }
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LocalProxy {
     pub node_id: String,
     pub host: String,
@@ -576,7 +562,7 @@ pub struct LocalProxy {
 /// proxies (standard-mode core) plus enhanced mode when it is on. Despite the
 /// `_bps` suffix (kept for source compatibility), rates are **bytes** per
 /// second, not bits.
-#[derive(uniffi::Record, Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrafficSample {
     /// Upload rate in bytes per second over the last sample interval.
     pub up_bps: u64,
@@ -593,7 +579,13 @@ pub struct TrafficSample {
 // Client
 // ---------------------------------------------------------------------------
 
-#[derive(uniffi::Object)]
+#[derive(Default)]
+struct SnapshotDelivery {
+    last_sent: Option<ClientSnapshot>,
+    // The front stays in the queue while the listener is running.
+    pending: VecDeque<ClientSnapshot>,
+}
+
 pub struct Client {
     config: ClientConfig,
     platform: Arc<dyn PlatformHooks>,
@@ -602,8 +594,7 @@ pub struct Client {
     snapshot: Mutex<ClientSnapshot>,
     /// Invalidates diagnostics that span a connection transition, even Off → On → Off.
     connection_revision: AtomicU64,
-    /// Last snapshot handed to the listener; identical ones are not re-sent.
-    last_sent: Mutex<Option<ClientSnapshot>>,
+    delivery: Mutex<SnapshotDelivery>,
     /// Handed to background tasks (see `session::ClientRef`).
     this: Weak<Client>,
     /// Device login and the saved credential.
@@ -625,23 +616,27 @@ pub struct Client {
     ingress_pins: ingress::PinsCell,
     /// Both modes' states, folded into `snapshot.connection`.
     connection: Mutex<connection::ConnectionParts>,
-    /// Serialises `set_connection_mode`.
+    /// Serialises mode switches, including disconnect and reconnect.
     mode_switch: tokio::sync::Mutex<()>,
     /// Serialises core reconfiguration (see `cores`).
     cores: tokio::sync::Mutex<cores::CoreSync>,
+    /// Serialises client-settings.json edits and the pins read by the next
+    /// edit. Acquire after `cores` if needed and release before awaiting a core.
+    settings_change: tokio::sync::Mutex<()>,
     /// Set by `shutdown`; no core is started afterwards.
     shut_down: AtomicBool,
-    /// Background re-read of a credential store that failed at launch.
-    credential_retry: session::CredentialRetry,
+    /// Official-push hosts pause the unread poll while their UI is in the background.
+    notification_foreground: AtomicBool,
+    /// Serialises push device registration, token rotation and logout unbinding.
+    device_registration: tokio::sync::Mutex<()>,
+    push_generation: std::sync::atomic::AtomicU64,
 }
 
-#[uniffi::export(async_runtime = "tokio")]
 impl Client {
     /// Starts restoring saved credentials immediately; watch `on_snapshot`.
     /// The initial state (`AuthState::Restoring`) is not pushed: read
     /// `snapshot()` right after construction. `on_snapshot` only reports
     /// changes; an unchanged snapshot is never sent twice.
-    #[uniffi::constructor]
     pub fn new(
         config: ClientConfig,
         platform: Arc<dyn PlatformHooks>,
@@ -695,24 +690,20 @@ impl Client {
         self.read_all_notifications().await
     }
 
-    /// The push the push agent showed as OS notification `push_id` (the
-    /// only thing a notification carries), or `None` when it is unknown,
-    /// older than 7 days or no longer among the 50 newest. Reads
-    /// `<data_dir>/push-agent-shown.json` (see [`PushAgent`]); no network.
+    /// Resolve a push notification's `delivery_id` (`push:<id>`) to the
+    /// current signed-in user's authorized inbox message (#539), or `None`
+    /// when there is no matching message for this account.
+    pub async fn notification_by_delivery(
+        &self,
+        delivery_id: String,
+    ) -> Result<Option<InboxMessage>, ClientError> {
+        self.get_notification_by_delivery(&delivery_id).await
+    }
+
+    /// Looks up a legacy shown push by numeric id.
+    /// Reads `<data_dir>/push-agent-shown.json`; no network.
     pub fn shown_push(&self, push_id: u64) -> Option<PushMessage> {
         push_shown::find(std::path::Path::new(&self.config.data_dir), push_id)
-    }
-
-    /// Where to buy or renew a subscription: the site root of
-    /// `ClientConfig::api_base` plus the products page path.
-    pub fn purchase_url(&self) -> String {
-        purchase_url_for(&self.config.api_base)
-    }
-
-    /// The dashboard page where the team's routing rules are edited (they
-    /// apply to all its devices), on the API base's site root.
-    pub fn routing_rules_url(&self) -> String {
-        site_url_for(&self.config.api_base, ROUTING_RULES_PATH)
     }
 
     // --- auth ------------------------------------------------------------
@@ -730,16 +721,6 @@ impl Client {
         self.cancel_login();
     }
 
-    /// Read the credential store again now instead of waiting for the next
-    /// background retry, after a launch restore failed with
-    /// `CredentialStoreLocked` / `CredentialStoreFailed` (the "Retry" button;
-    /// the platform may show its unlock prompt once for this read). Returns
-    /// `false` when no such retry is pending (e.g. the store failed while
-    /// saving a new sign-in): the app then offers signing in again instead.
-    pub fn retry_credential_restore(&self) -> bool {
-        self.wake_credential_retry()
-    }
-
     /// Stop both cores, revoke the session (best effort) and clear the saved
     /// credential and node selection. Fails only when the credential could
     /// not be deleted; the client is signed out either way.
@@ -749,7 +730,9 @@ impl Client {
 
     // --- account ---------------------------------------------------------
 
-    /// Teams the account can switch between; also refreshes `snapshot.team`.
+    /// Teams the account can switch between. Also refreshes `snapshot.team`.
+    /// If a switch completes during the request, returns the current cached
+    /// choices and leaves the new selection intact.
     pub async fn teams(&self) -> Result<Vec<Team>, ClientError> {
         self.list_teams().await
     }
@@ -791,16 +774,6 @@ impl Client {
         self.set_ingress_pin(node_id, endpoint_key).await
     }
 
-    /// The user saw `snapshot.cleared_ingress_pins`: empty it.
-    pub fn dismiss_cleared_ingress_pins(&self) {
-        self.clear_cleared_ingress_pins();
-    }
-
-    /// The user saw `snapshot.local_proxy_credentials_reset`: clear it.
-    pub fn dismiss_local_proxy_credentials_reset(&self) {
-        self.clear_local_proxy_credentials_reset();
-    }
-
     /// Run a speed test through the standard-mode core; results stream
     /// through `on_probe_result`. An empty list tests every node. Returns only
     /// after every requested node has reported exactly one result (nodes past
@@ -835,17 +808,6 @@ impl Client {
         self.finish_action(result)
     }
 
-    /// The routed user of the same loopback proxy: traffic follows the
-    /// profile's rules (and the routing mode), the rest goes through the
-    /// selected node, like the system proxy. `node_id` is empty. `None`
-    /// when the standard core predates it (0.5.12). Fails with
-    /// `StandardNotReady` until the core is ready. Examples should use
-    /// `http://` or `socks5h://` (SOCKS5 by IP misses domain rules).
-    pub async fn routed_local_proxy(&self) -> Result<Option<LocalProxy>, ClientError> {
-        let result = self.standard.routed_local_proxy().await;
-        self.finish_action(result)
-    }
-
     // --- connection --------------------------------------------------------
 
     /// Turn the connection on in `snapshot.connection_mode`, turning the
@@ -877,16 +839,6 @@ impl Client {
     pub async fn retry(&self) -> Result<(), ClientError> {
         let result = self.retry_now().await;
         self.finish_action(result)
-    }
-
-    /// Looks for other proxy/VPN apps competing for the network path
-    /// (offline: processes, tunnel interfaces, routing table). A running app
-    /// alone is not a conflict: `competitors` is filled only when a fake-IP
-    /// tunnel or another app's route is present. Never blocks anything.
-    pub async fn detect_conflicts(&self) -> ConflictReport {
-        tokio::task::spawn_blocking(detect::detect_now)
-            .await
-            .unwrap_or_default()
     }
 
     /// Choose how `connect` connects (persisted). When the connection is not
@@ -926,67 +878,12 @@ impl Client {
         self.finish_action(result)
     }
 
-    /// Turn enhanced mode off and uninstall the privileged service through
-    /// `PlatformHooks::uninstall_privileged_service` (for a Settings button).
-    /// Cancelling the admin prompt fails with `ServiceUninstallCancelled`.
-    pub async fn service_uninstall(&self) -> Result<(), ClientError> {
-        let result = self.enhanced.uninstall_service().await;
-        self.finish_action(result)
-    }
-
-    /// Check on the system whether the privileged service is installed and
-    /// update `ClientSnapshot::service_installed` if that changed (e.g. an
-    /// admin installed it outside the app). Apps call it before asking the
-    /// user to install the service; cheap (a file check, no prompt).
-    pub async fn refresh_service_installed(&self) -> bool {
-        self.enhanced.refresh_service_installed().await
-    }
-
-    /// Tell the client the OS reported a network change (an interface came
-    /// or went, an address or the default route changed; e.g. NWPathMonitor,
-    /// NetworkChange.NetworkAddressChanged, GNetworkMonitor::network-changed).
-    /// Enhanced mode then checks its data path within ~2 s instead of at the
-    /// next 30 s check, and a reconnect waiting out a pause tries again now.
-    /// Cheap and safe to call on every event, in any state.
-    pub fn network_changed(&self) {
-        self.enhanced.network_changed();
-    }
-
-    /// Tell the client the system is about to sleep
-    /// (NSWorkspace.willSleepNotification, PBT_APMSUSPEND, logind
-    /// PrepareForSleep(true)). The cores' timed checks and updates wait until
-    /// [`Client::system_did_wake`]; a wake that never comes is assumed a
-    /// minute after the system is awake again. Best effort, returns within a
-    /// few seconds, safe in any state.
-    pub async fn system_will_sleep(&self) {
-        self.tell_cores_sleep(true).await;
-    }
-
-    /// Tell the client the system woke (NSWorkspace.didWakeNotification,
-    /// PBT_APMRESUMEAUTOMATIC, logind PrepareForSleep(false)). After a sleep
-    /// of 2 minutes or more the cores close their idle connections and test
-    /// the lines again; connections in use stay. Best effort, safe in any
-    /// state, also without a sleep before it.
-    pub async fn system_did_wake(&self) {
-        self.tell_cores_sleep(false).await;
-    }
-
     /// Release the enhanced-mode session and stop the standard-mode core;
     /// call before the app quits. Blocks for at most ~10 seconds. Enhanced
     /// mode is not resumed on the next launch.
     pub fn shutdown(&self) {
         self.shutdown_cores();
     }
-}
-
-/// Path of the purchase page on the site root.
-const PURCHASE_PATH: &str = "/dashboard/products";
-
-/// Path of the team routing-rules page on the site root.
-const ROUTING_RULES_PATH: &str = "/dashboard/routing-rules";
-
-fn purchase_url_for(api_base: &str) -> String {
-    site_url_for(api_base, PURCHASE_PATH)
 }
 
 /// `path` on the site root of `api_base` (its path, query and fragment
@@ -1027,7 +924,9 @@ impl Client {
             .build()
             .expect("tokio runtime");
         testmode::log_startup(&config.api_base);
-        storage::migrate(&config.data_dir);
+        if config.platform == "macos" {
+            device::remove_agent_files(&config.data_dir);
+        }
         let auth = auth::client_auth(
             Arc::new(api::client_api(&config.api_base)),
             platform.clone(),
@@ -1064,7 +963,7 @@ impl Client {
                 listener,
                 runtime,
                 snapshot: Mutex::new(snapshot),
-                last_sent: Mutex::new(None),
+                delivery: Mutex::default(),
                 connection_revision: AtomicU64::new(0),
                 this: this.clone(),
                 auth,
@@ -1077,9 +976,12 @@ impl Client {
                 ingress_pins,
                 connection: Mutex::new(connection::ConnectionParts::default()),
                 mode_switch: tokio::sync::Mutex::new(()),
+                settings_change: tokio::sync::Mutex::new(()),
                 cores: tokio::sync::Mutex::new(cores::CoreSync::default()),
                 shut_down: AtomicBool::new(false),
-                credential_retry: session::CredentialRetry::default(),
+                notification_foreground: AtomicBool::new(true),
+                device_registration: tokio::sync::Mutex::new(()),
+                push_generation: std::sync::atomic::AtomicU64::new(0),
             }
         });
         let weak = Arc::downgrade(&client);
@@ -1095,42 +997,64 @@ impl Client {
     }
 
     fn update(&self, change: impl FnOnce(&mut ClientSnapshot)) {
-        let snapshot = {
+        let deliver = {
             let mut guard = self.snapshot.lock().unwrap();
             let before = (guard.connection.phase, guard.connection_mode);
             change(&mut guard);
             if before != (guard.connection.phase, guard.connection_mode) {
                 self.connection_revision.fetch_add(1, Ordering::Relaxed);
             }
-            guard.clone()
+            self.queue_snapshot(&guard)
         };
-        self.emit(snapshot);
+        if deliver {
+            self.deliver_snapshots();
+        }
     }
 
-    /// Hands `snapshot` to the listener unless it equals the last one sent.
-    /// The listener runs after the lock is released, so it may call back in.
-    fn emit(&self, snapshot: ClientSnapshot) {
-        {
-            let mut last = self
-                .last_sent
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if last.as_ref() == Some(&snapshot) {
-                return;
-            }
-            *last = Some(snapshot.clone());
+    /// Called with the snapshot locked so the queue follows commit order.
+    /// Only the writer that starts an empty queue takes responsibility for it.
+    fn queue_snapshot(&self, snapshot: &ClientSnapshot) -> bool {
+        let mut delivery = self.delivery.lock().unwrap();
+        if delivery.pending.back().or(delivery.last_sent.as_ref()) == Some(snapshot) {
+            return false;
         }
-        self.listener.on_snapshot(snapshot);
+        let first = delivery.pending.is_empty();
+        delivery.pending.push_back(snapshot.clone());
+        first
+    }
+
+    /// No locks across the callback. Concurrent and reentrant writers append
+    /// to the same queue instead of invoking the listener out of order.
+    fn deliver_snapshots(&self) {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+        let mut failure = None;
+        let mut delivery = self.delivery.lock().unwrap();
+        while let Some(snapshot) = delivery.pending.front().cloned() {
+            drop(delivery);
+            // A panicking callback must not strand the other writers' snapshots.
+            if let Err(payload) =
+                catch_unwind(AssertUnwindSafe(|| self.listener.on_snapshot(snapshot)))
+            {
+                failure.get_or_insert(payload);
+            }
+            delivery = self.delivery.lock().unwrap();
+            delivery.last_sent = delivery.pending.pop_front();
+        }
+        drop(delivery);
+        if let Some(payload) = failure {
+            resume_unwind(payload);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{purchase_url_for, site_url_for, ROUTING_RULES_PATH};
+    use super::site_url_for;
 
     #[test]
-    fn routing_rules_url_uses_the_site_root() {
-        let url = |base| site_url_for(base, ROUTING_RULES_PATH);
+    fn site_url_uses_the_site_root() {
+        let url = |base| site_url_for(base, "/dashboard/routing-rules");
         assert_eq!(
             url("https://www.example.com"),
             "https://www.example.com/dashboard/routing-rules"
@@ -1151,21 +1075,12 @@ mod tests {
             site_url_for("https://www.example.net/api/", ""),
             "https://www.example.net/"
         );
-    }
-
-    #[test]
-    fn purchase_url_uses_the_site_root() {
         assert_eq!(
-            purchase_url_for("https://www.example.com"),
-            "https://www.example.com/dashboard/products"
-        );
-        assert_eq!(
-            purchase_url_for("https://api.example.com/api/prefix/?x=1#f"),
+            site_url_for(
+                "https://api.example.com/api/prefix/?x=1#f",
+                "/dashboard/products"
+            ),
             "https://api.example.com/dashboard/products"
-        );
-        assert_eq!(
-            purchase_url_for("http://127.0.0.1:8080/"),
-            "http://127.0.0.1:8080/dashboard/products"
         );
     }
 }

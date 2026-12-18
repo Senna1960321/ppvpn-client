@@ -201,9 +201,11 @@ class _WaitingState extends State<_Waiting> {
             ),
           ),
           const SizedBox(width: 10),
-          Text(
-            text,
-            style: t.sub.copyWith(color: now ? t.t1 : t.t2, fontWeight: now ? FontWeight.w500 : FontWeight.w400),
+          Flexible(
+            child: Text(
+              text,
+              style: t.sub.copyWith(color: now ? t.t1 : t.t2, fontWeight: now ? FontWeight.w500 : FontWeight.w400),
+            ),
           ),
         ],
       ),
@@ -233,18 +235,19 @@ class _WaitingState extends State<_Waiting> {
           children: [
             Spinner(color: t.accent, track: t.accentSoft, size: 18),
             const SizedBox(width: 10),
-            if (seconds == 0)
-              Text(s('errExpiredT'), style: t.sub.copyWith(color: t.bad))
-            else
-              Text.rich(
-                TextSpan(
-                  style: t.sub,
-                  children: [
-                    TextSpan(text: '${s('st_authorizing')} · '),
-                    TextSpan(text: s('expiresIn', {'t': countdown}), style: t.monoText(13, color: t.t2)),
-                  ],
-                ),
-              ),
+            Flexible(
+              child: seconds == 0
+                  ? Text(s('errExpiredT'), style: t.sub.copyWith(color: t.bad))
+                  : Text.rich(
+                      TextSpan(
+                        style: t.sub,
+                        children: [
+                          TextSpan(text: '${s('st_authorizing')} · '),
+                          TextSpan(text: s('expiresIn', {'t': countdown}), style: t.monoText(13, color: t.t2)),
+                        ],
+                      ),
+                    ),
+            ),
           ],
         ),
         const SizedBox(height: 18),
@@ -252,8 +255,9 @@ class _WaitingState extends State<_Waiting> {
         step(2, s('step2'), now: true),
         step(3, s('step3')),
         const SizedBox(height: 32),
-        Row(
-          mainAxisSize: MainAxisSize.min,
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
           children: [
             Button(
               kind: ButtonKind.secondary,
@@ -262,7 +266,6 @@ class _WaitingState extends State<_Waiting> {
               label: s('cancel'),
               onPress: widget.app.cancelSignIn,
             ),
-            const SizedBox(width: 8),
             Button(
               kind: ButtonKind.primary,
               fontSize: 14,

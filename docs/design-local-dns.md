@@ -128,7 +128,7 @@ macOS 的具体做法：
 - **失败驱动的重读：** 所有服务器都失败时（ctx 被取消不算），把缓存标记为可疑，下一次查询重读（同样每秒最多一次）。这覆盖了"换了网络，但 IP 地址和网卡都没变"的少见情况；另有 60 秒的软刷新兜底。软刷新时如果读取本身出错（例如 scutil 超时），继续使用原来的服务器。
 - **macOS 判定"属于默认网卡"：** 优先用 `State:/Network/Global/DNS` 自带的 `__IF_INDEX__`，与默认网卡的 index 比较；没有这个字段时，才比较 `Global/IPv4`（或 IPv6-only 时 `Global/IPv6`）的 `PrimaryInterface`。不属于默认网卡时，改用 `scutil --dns` 里该网卡的 scoped 解析器（带 `domain` 的项是 split DNS，跳过）。实测：在一台同时运行着另一个 VPN 的 Mac 上，主服务是那个 VPN 的 utun，Global/DNS 是它的 DNS（`__IF_INDEX__ : 29`）。按 Desktop 原来 `physical_dns_servers` 的读法会拿到那个 VPN 的 DNS；新实现拒绝了它，并从 scoped 解析器取到了 en0 的 DNS。
 - **带 zone 的链路本地地址：** 选择**使用**，前提是它属于默认网卡。zone 是默认网卡的名称或 index 时保留；没有 zone 时补上默认网卡的 index；zone 指向其他网卡的一律丢弃（socket 绑在默认网卡上，到不了它）。Windows 读到的链路本地地址用适配器的 `Ipv6IfIndex` 作为 zone。`--local-dns-servers` 给的地址按原样使用，不做这项过滤。
-- **过滤：** 隧道网段（`10.60.159.88/30`、`fde2:ec40:9312:c7fd::/126`，以及旧的 `172.19.0.0/30`、`fdfe:dcba:9876::/126`，由 config 通过 `exclude` 传入）、回环、未指定地址、组播、`fec0::/10`，并去掉重复项；`::ffff:` 映射地址还原成 IPv4。
+- **过滤：** 隧道网段（`10.60.159.88/30`、`fde2:ec40:9312:c7fd::/126`，由 config 通过 `exclude` 传入）、回环、未指定地址、组播、`fec0::/10`，并去掉重复项；`::ffff:` 映射地址还原成 IPv4。
 - **`--local-dns-servers`：** 在所有平台上都渲染为 `ppvpn-local` 的静态列表，按顺序使用全部隧道网段外的地址。启动时记 warn：`msg="static local dns servers; they do not follow network changes"`。如果全部在隧道网段内，记 warn，并改为动态读取（Windows/macOS），或 sing-box `local`（Linux）。
 - **日志：** 服务器列表每次变化时记 `msg="local dns servers" source=… interface=… servers=…`（info）。读不到时为 warn，`servers=none`，并附 `error`。`source` 的取值：`adapter`（Windows）、`scutil-global`、`scutil-scoped`（macOS）、`override`。`msg=dns` 的 debug 行新增 `upstream`，记录实际应答的服务器。
 - **没有网卡监视器时：** `auto_detect_interface` 关闭时（TUN 构建里不会出现），`Start` 只记 warn，不让内核启动失败；查询会立即返回 `ErrNoInterface`。

@@ -2,22 +2,32 @@
 # The signed-in flow end to end (#401 step 1): starts test/fakenode and
 # mock_backend.py on loopback, then runs integration_test/signed_in_test.dart
 # on this platform's desktop device (macOS or Windows) against them, with the
-# release library ci-build.sh built (PPVPN_FLUTTER_LIB) and an empty profile of
+# release bundle's library (PPVPN_FLUTTER_LIB) and an empty profile of
 # its own. After the test, the fakenode must have seen the request through the
-# node. ci.yml (job flutter) runs it after ci-build.sh. Needs Go (test/go.mod)
-# and Python 3.
+# node. CI passes the bundle output of ci-build.sh. With no argument, use
+# that script's standard build location. Needs Go (test/go.mod) and Python 3.
 set -euo pipefail
 
 app=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "$app/../.." && pwd)
-work=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
-
 case "$(uname -s)" in
-  Darwin) device=macos lib=$root/target/release/libppvpn_flutter.dylib exe= ;;
-  MINGW* | MSYS*) device=windows lib=$root/target/release/ppvpn_flutter.dll exe=.exe ;;
+  Darwin)
+    device=macos exe=
+    bundle=${1:-"$app/build/macos/Build/Products/Release/PPVPN.app"}
+    bridge=Contents/Frameworks/libppvpn_flutter.dylib ;;
+  MINGW* | MSYS*)
+    device=windows exe=.exe
+    bundle=${1:-"$app/build/windows/x64/runner/Release"}
+    bridge=ppvpn_flutter.dll ;;
   *) echo "e2e/run.sh: unsupported desktop GUI platform $(uname -s)" >&2; exit 1 ;;
 esac
+if [ ! -s "$bundle/$bridge" ]; then
+  echo "e2e/run.sh: missing $bundle/$bridge; run ci-build.sh first" >&2
+  exit 1
+fi
+lib=$(cd "$bundle" && pwd)/$bridge
+work=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
 win() { if command -v cygpath >/dev/null; then cygpath -w "$1"; else echo "$1"; fi; }
 
 ss_port=18388 http_port=18080 api_port=18090
