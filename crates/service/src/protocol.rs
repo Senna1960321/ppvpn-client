@@ -20,12 +20,6 @@ pub const IPC_PIPE_NAME: &str = r"\\.\pipe\ppvpn-service";
 #[cfg(target_os = "macos")]
 pub const IPC_SOCKET_PATH: &str = "/Library/Application Support/PPVPN/run/service.sock";
 
-#[cfg(all(unix, not(target_os = "macos")))]
-pub const IPC_SOCKET_PATH: &str = "/run/ppvpn/service.sock";
-
-#[cfg(target_os = "linux")]
-pub const LINUX_LOG_DIR: &str = "/var/log/ppvpn";
-
 /// Messages older than this are rejected as replay attempts.
 pub const MESSAGE_EXPIRY_SECONDS: u64 = 30;
 

@@ -46,6 +46,43 @@ void main() {
     );
   }
 
+  test('a repeated last record does not hide a new log header', () async {
+    final dir = await Directory.systemTemp.createTemp('ppvpn-log-tail-');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/today.log');
+    final tail = LogTail(file.path);
+    final common = 'heartbeat ' * 9;
+    await file.writeAsString('old\n$common\n');
+    expect((await tail.poll()).lines, ['old', common]);
+    await file.writeAsString('new\n$common\n');
+    final result = await tail.poll();
+    expect(result.reset, isTrue);
+    expect(result.lines, ['new', common]);
+    expect((await tail.poll()).reset, isFalse);
+    await file.writeAsString('append\n', mode: FileMode.append);
+    final append = await tail.poll();
+    expect(append.reset, isFalse);
+    expect(append.lines, ['append']);
+  });
+
+  test('growing past the sample size keeps checking the cursor as well', () async {
+    final dir = await Directory.systemTemp.createTemp('ppvpn-log-tail-');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/today.log');
+    final tail = LogTail(file.path);
+    final header = 'h' * 64;
+    await file.writeAsString(header);
+    expect((await tail.poll()).lines, isEmpty);
+    await file.writeAsString('\nold\n', mode: FileMode.append);
+    final grown = await tail.poll();
+    expect(grown.reset, isFalse);
+    expect(grown.lines, [header, 'old']);
+    await file.writeAsString('$header\nnew\n');
+    final changed = await tail.poll();
+    expect(changed.reset, isTrue);
+    expect(changed.lines, [header, 'new']);
+  });
+
   test('a partial line survives a pause followed by a small append', () async {
     final dir = await Directory.systemTemp.createTemp('ppvpn-log-tail-');
     addTearDown(() => dir.delete(recursive: true));

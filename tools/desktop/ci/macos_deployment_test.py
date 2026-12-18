@@ -1,4 +1,4 @@
-"""Run the release slice loop without Xcode and compare its Cargo environment."""
+"""Run the release slice loop without Xcode and verify its Cargo environment."""
 
 import os
 from pathlib import Path
@@ -11,12 +11,10 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class MacOSDeployment(unittest.TestCase):
-    def test_flutter_and_apple_client_use_the_same_minimum(self):
+    def test_flutter_release_slices_pin_macos_minimum(self):
         script = (ROOT / "apps/flutter/scripts/ci-build.sh").read_text()
         start = script.index('elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then')
         end = script.index("\nelse\n", start)
-        client = (ROOT / "crates/desktop/scripts/build-apple.sh").read_text()
-        pin = next(line for line in client.splitlines() if line.startswith("export MACOSX_DEPLOYMENT_TARGET="))
         with tempfile.TemporaryDirectory() as root:
             # Stop at Cargo. No installed toolchain, SDK or Mach-O inputs needed.
             stub = Path(root, "cargo")
@@ -38,8 +36,7 @@ class MacOSDeployment(unittest.TestCase):
                     if inherited:
                         env["MACOSX_DEPLOYMENT_TARGET"] = inherited
                     run = subprocess.run(
-                        ["bash", "-euc", "if false; then :; " + script[start:end] +
-                         "\nfi\n" + pin + '\necho "$MACOSX_DEPLOYMENT_TARGET"'],
+                        ["bash", "-euc", "if false; then :; " + script[start:end] + "\nfi\n"],
                         env=env, text=True, capture_output=True, check=True,
                     )
-                    self.assertEqual(run.stdout.splitlines(), [f"{triple} 13.0", "13.0"])
+                    self.assertEqual(run.stdout.splitlines(), [f"{triple} 13.0"])

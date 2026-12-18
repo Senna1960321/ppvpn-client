@@ -319,12 +319,6 @@ jobs:
   #                   killed instance
   #   network-change  dns-local and the host-IPv6 re-probe across network
   #                   changes on the Rust engine, strictly
-  #   enhanced mode   the privileged service with the engine in process, the
-  #                   client crate connecting and disconnecting through it
-  #                   (src/e2e_linux.rs, feature linux-e2e), a mock backend
-  #                   and a local Shadowsocks node (test/fakenode): the TUN,
-  #                   the policy rules and routing table, traffic through the
-  #                   node, the cleanup after a disconnect and after kill -9
   linux:
     name: linux
     runs-on: ubuntu-latest
@@ -348,7 +342,6 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         with:
           toolchain: 1.98.1
-          components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: steps.scope.outputs.code == 'true'
         # A restore that hangs ends as a cache miss (see env).
@@ -371,28 +364,6 @@ jobs:
       - name: L3 network-change (make test-system PART=network-change)
         if: steps.scope.outputs.code == 'true'
         run: make test-system PART=network-change
-      - name: Build the service, the test client and the fake node
-        if: steps.scope.outputs.code == 'true'
-        run: |
-          (cd crates/service && cargo build --locked --bin ppvpn-service)
-          (cd crates/desktop && cargo clippy --locked --features linux-e2e --all-targets -- -D warnings)
-          client=$(cd crates/desktop && cargo test --locked --features linux-e2e --lib --no-run --message-format=json \
-            | jq -r 'select(.profile.test == true and (.target.kind | index("lib"))) | .executable' | tail -n 1)
-          test -x "$client"
-          echo "CLIENT_TEST=$client" >> "$GITHUB_ENV"
-          make test-tools
-      - name: Install the packages' layout
-        if: steps.scope.outputs.code == 'true'
-        # Where the deb puts them: the service accepts only /usr/lib/ppvpn/ppvpn
-        # as a client.
-        run: |
-          sudo install -D -o root -g root -m 0755 "$CLIENT_TEST" /usr/lib/ppvpn/ppvpn
-          sudo install -D -o root -g root -m 0755 target/debug/ppvpn-service /usr/lib/ppvpn-service/ppvpn-service
-      - name: L3 desktop enhanced mode end to end
-        if: steps.scope.outputs.code == 'true'
-        run: |
-          sudo NETNS_TIMEOUT=600 NETNS_ENV="PPVPN_E2E_FAKENODE=$PWD/build/test-tools/fakenode" \
-            test/netns/run.sh --libtest /usr/lib/ppvpn/ppvpn e2e_linux::enhanced_mode_routes_and_cleanup
       # Memory in the iOS extension's shape (#388): ne-mem in release (lab:
       # the variants' sail settings), the perf fake node and load generator,
       # tools/perf/ne_mem.py as root (sail opens the TUN; only 203.0.113.0/24
@@ -456,30 +427,20 @@ jobs:
           name: ne-mem-dhat-linux
           path: build/dhat/
           if-no-files-found: ignore
-      - name: Service log
-        if: always() && steps.scope.outputs.code == 'true'
-        run: sudo tail -n 200 /var/log/ppvpn/ppvpn-service.log || true
 
   # The desktop on Linux, in one build of the client crate (CARGO_BUILD_TARGET
   # pins the target directory to the one triple the binding scripts use):
   #   - the privileged service (a workspace member, shipped with the
   #     "service" profile; it hosts the TUN engine): tests and clippy;
   #   - the client crate: tests and clippy;
-  #   - the Flutter app's Rust (its bridge and the push agent): clippy, and
-  #     the agent's tests;
-  #   - the desktop scripts: bash -n and their Python tests;
-  #   - Swift bindings, then the AppLogic tests of the macOS push agent (no
-  #     AppKit), with the Swift it is developed with.
+  #   - the Flutter app's Rust bridge: tests and clippy;
+  #   - the desktop scripts: bash -n and their Python tests.
   desktop:
     name: desktop
-    # Pinned to the image the Swift toolchain is built for (ubuntu24.04):
-    # newer images ship libxml2 with a different soname and swift-test
-    # cannot load libxml2.so.2.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
-      SWIFT_VERSION: 6.4.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: scope
@@ -529,12 +490,11 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked -p ppvpn-desktop --lib --features controlled-auto
           cargo clippy --locked -p ppvpn-desktop --lib --tests --features controlled-auto -- -D warnings
-      - name: Flutter bridge and push agent
+      - name: Flutter bridge
         if: steps.scope.outputs.code == 'true'
         run: |
-          cargo test --locked -p ppvpn-push-agent
           cargo test --locked -p ppvpn-flutter
-          cargo clippy --locked -p ppvpn-flutter -p ppvpn-push-agent --all-targets -- -D warnings
+          cargo clippy --locked -p ppvpn-flutter --all-targets -- -D warnings
           cargo test --locked -p ppvpn-flutter --lib -- silent::tests update::policy_tests --nocapture
       # The mobile tunnel host (#448) on Linux: its C functions, socket and
       # host with an engine that is never started. Its iOS build is the
@@ -553,37 +513,6 @@ jobs:
           python3 -m unittest discover -s tools/desktop/ci -p '*_test.py' -v
           npm --prefix tools/desktop/ci/android-update-tests ci --ignore-scripts
           npm --prefix tools/desktop/ci/android-update-tests test
-      # swift.org's toolchain for the runner's Ubuntu, its signature checked
-      # against swift.org's keys. Not cached: about 1 GB of the repository's
-      # 20 GB, for about a minute of download.
-      - name: Install Swift
-        if: steps.scope.outputs.code == 'true'
-        run: |
-          set -euo pipefail
-          sudo rm -f /var/lib/man-db/auto-update
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libedit2 libncurses-dev \
-            libpython3-dev libsqlite3-0 libxml2-dev libz3-dev
-          dir="$RUNNER_TEMP/swift"
-          if [ ! -x "$dir/usr/bin/swift" ]; then
-            name="swift-$SWIFT_VERSION-RELEASE-ubuntu24.04"
-            url="https://download.swift.org/swift-$SWIFT_VERSION-release/ubuntu2404/swift-$SWIFT_VERSION-RELEASE/$name.tar.gz"
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/swift.tar.gz" "$url"
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/swift.tar.gz.sig" "$url.sig"
-            export GNUPGHOME="$RUNNER_TEMP/gnupg"
-            install -d -m 700 "$GNUPGHOME"
-            curl -fsSL --retry 3 --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import
-            gpg --batch --verify "$RUNNER_TEMP/swift.tar.gz.sig" "$RUNNER_TEMP/swift.tar.gz"
-            mkdir -p "$dir"
-            tar -xzf "$RUNNER_TEMP/swift.tar.gz" -C "$dir" --strip-components=1
-          fi
-          echo "$dir/usr/bin" >> "$GITHUB_PATH"
-      - name: Build the Swift bindings
-        if: steps.scope.outputs.code == 'true'
-        run: apps/macos/scripts/build-swift-linux.sh
-      - name: Test AppLogic
-        if: steps.scope.outputs.code == 'true'
-        run: swift test --package-path apps/macos/AppLogic
 
   # macOS, for what Linux cannot cover (L1 and L2 run once, on Linux):
   #   - clippy over the whole workspace for aarch64-apple-darwin, so that
@@ -778,16 +707,15 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: |
           cargo clippy -p ppvpn-core -p ppvpn-account -p ppvpn-desktop -p ppvpn-engine-host -p ppvpn-service \
-            -p ppvpn-flutter -p ppvpn-push-agent --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+            -p ppvpn-flutter --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
       - name: Windows tests
         if: steps.scope.outputs.code == 'true'
         run: |
           cargo test -p ppvpn-core --lib --locked --target x86_64-pc-windows-msvc -- hostipv6::windows localdns::source probe::icmp
           cargo test -p ppvpn-desktop --lib --locked --target x86_64-pc-windows-msvc -- detect service sysproxy
           cargo test -p ppvpn-desktop --lib --locked --target x86_64-pc-windows-msvc -- enhanced::tests::control_health --test-threads=1 --nocapture
-          cargo test -p ppvpn-push-agent --locked --target x86_64-pc-windows-msvc
           cargo test -p ppvpn-service --bin ppvpn-service --locked --target x86_64-pc-windows-msvc -- ipc::tests::windows_ update::
-          cargo test -p ppvpn-flutter --lib --locked --target x86_64-pc-windows-msvc -- silent::tests update::policy_tests --nocapture
+          cargo test -p ppvpn-flutter --lib --locked --target x86_64-pc-windows-msvc -- silent::tests update::policy_tests wns::tests instance::tests --nocapture
       # The release's Windows signing scripts (#489), which sign only in a
       # release environment: they parse, the signing client downloads and
       # checks out (no signing: that needs Azure), and the signer check
@@ -932,6 +860,9 @@ jobs:
           # Let ci-build.sh generate bindings without repeating a test subset.
           PPVPN_SKIP_ANALYZE: '1'
         run: apps/flutter/scripts/ci-build.sh
+      - name: iOS push host tests
+        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'macos-15'
+        run: python3 apps/flutter/checks/ios_push_test.py
       - name: Flutter regression tests
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'ubuntu-latest'
         working-directory: apps/flutter
@@ -940,6 +871,9 @@ jobs:
         run: |
           flutter analyze --no-pub --no-fatal-infos
           flutter test --no-pub checks
+      - name: macOS APNs provisioning and cold-launch tests
+        if: steps.scope.outputs.flutter == 'true' && matrix.os == 'macos-15'
+        run: python3 apps/flutter/checks/macos_push_test.py
       - name: Actual macOS updater manual result and client first-show during fullscreen
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'macos-15'
         timeout-minutes: 20
@@ -973,10 +907,10 @@ jobs:
           apps/flutter/scripts/smoke.sh "${{ steps.build.outputs.bundle }}" "$RUNNER_TEMP/flutter-out"
           { echo '```'; cat "$RUNNER_TEMP/flutter-out/results.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       # The macOS packaging (#401 step 5, scripts/package-macos.sh), as the
-      # native release's: the Swift push agent, its client framework, the
-      # LaunchAgent and the service helpers in the bundle, inside-out
+      # native release's: Sparkle, the legacy job's migration plist and
+      # the service helpers in the bundle, inside-out
       # signing (ad-hoc here), the DMG, the .pkg and release-meta. The
-      # runner's slice only (arm64), with the client and the helpers in
+      # runner's slice only (arm64), with the helpers in
       # debug: the packaging is what is checked, and debug builds the
       # quickest. Then the shipped app as the .pkg holds it. Nothing uploaded.
       # Only when what it packages beyond the app changed
@@ -989,8 +923,6 @@ jobs:
           PPVPN_APPLE_TARGETS: aarch64-apple-darwin
         run: |
           triple=aarch64-apple-darwin
-          command -v xcodegen >/dev/null || brew install xcodegen
-          apps/macos/scripts/bootstrap.sh
           cargo build --locked -p ppvpn-service --bins --target "$triple"
           target_dir=$(tools/desktop/cargo-target-dir.sh)
           mkdir -p build/binaries
@@ -1022,7 +954,7 @@ jobs:
             < <(security list-keychains -d user)
           security list-keychains -d user -s "${keychains[@]}"
           PPVPN_CODESIGN_IDENTITY="PPVPN CI Signing" \
-            SKIP_BOOTSTRAP=1 apps/flutter/scripts/package-macos.sh "${{ steps.build.outputs.bundle }}" arm64
+            apps/flutter/scripts/package-macos.sh "${{ steps.build.outputs.bundle }}" arm64
           ls -l dist/macos
           python3 - dist/macos/release-meta-macos-arm64.json <<'PY'
           import hashlib, json, os, sys
@@ -1067,12 +999,14 @@ jobs:
         env:
           CARGO_PROFILE_SERVICE_LTO: 'false'
           CARGO_PROFILE_SERVICE_CODEGEN_UNITS: '16'
-        run: apps/flutter/scripts/package-windows.ps1
+        run: apps/flutter/scripts/package-windows.ps1 -TestSparseMsix
       - name: Installer smoke test (Windows)
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'windows-latest'
         timeout-minutes: 30
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File apps/flutter/scripts/smoke-installer.ps1 -Installer "$(cygpath -w "$(ls dist/windows/*-setup.exe)")"
+          powershell -NoProfile -ExecutionPolicy Bypass -File apps/flutter/scripts/smoke-installer.ps1 \
+            -Installer "$(cygpath -w "$(ls dist/windows/*-setup.exe)")" \
+            -SparseTestCert "$(cygpath -w "dist/windows/ppvpn-ci-sparse-test.cer")"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         timeout-minutes: 10
         if: steps.scope.outputs.flutter == 'true' && matrix.os == 'windows-latest'

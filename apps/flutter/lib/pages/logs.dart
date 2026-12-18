@@ -61,8 +61,12 @@ class LogTail {
   // the next poll. Compare a bounded sample immediately before the cursor.
   static const _sampleSize = 64;
   Uint8List _sample = Uint8List(0);
+  Uint8List _prefix = Uint8List(0);
 
-  Future<bool> _continues(RandomAccessFile file) async {
+  Future<bool> _continues(RandomAccessFile file, Uint8List prefix) async {
+    // Rotations can end with the same recurring record. Compare the
+    // beginning as well once the cursor no longer covers the whole file.
+    if (_prefix.isNotEmpty && !listEquals(_prefix, prefix)) return false;
     if (_sample.isEmpty) return true;
     await file.setPosition(_offset - _sample.length);
     return listEquals(_sample, await file.read(_sample.length));
@@ -82,6 +86,7 @@ class LogTail {
 
   void _rewind() {
     _offset = 0;
+    _prefix = Uint8List(0);
     _sample = Uint8List(0);
     _carry = Uint8List(0);
     _discardUntilNewline = false;
@@ -93,6 +98,7 @@ class LogTail {
     const none = <String>[];
     final file = File(path);
     final Uint8List bytes;
+    final Uint8List prefix;
     var reset = false;
     var start = 0;
     var discard = _discardUntilNewline;
@@ -100,7 +106,8 @@ class LogTail {
       final raf = await file.open();
       try {
         final length = await raf.length();
-        if (length < _offset || !await _continues(raf)) {
+        prefix = length > _sampleSize ? await raf.read(_sampleSize) : Uint8List(0);
+        if (length < _offset || !await _continues(raf, prefix)) {
           _rewind();
           discard = false;
           reset = true;
@@ -128,6 +135,7 @@ class LogTail {
       return (lines: none, reset: reset);
     }
     if (start > _offset) _carry = Uint8List(0);
+    _prefix = prefix;
     _remember(bytes);
     _offset = start + bytes.length;
     var from = 0;

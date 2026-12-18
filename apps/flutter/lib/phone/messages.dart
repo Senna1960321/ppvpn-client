@@ -51,10 +51,9 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
         ? null
         : await messages.locate(request.messageId!);
     if (!mounted || _session != messages.session.value) return;
-    _open(
-      index == null ? request.push : messages.view.value.items[index],
-      readOnly: index == null,
-    );
+    final target = index == null ? request.push : messages.view.value.items[index];
+    if (target == null) return;
+    _open(target, readOnly: index == null);
   }
 
   void _open(rust.UiMessage message, {bool readOnly = false}) {

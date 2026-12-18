@@ -677,6 +677,16 @@ Future<T?> pushPhonePage<T>(
   BuildContext context,
   Widget page, {
   ValueListenable<int>? session,
+}) => _pushPhoneRoute<T>(
+  Navigator.of(context),
+  _phoneRoute<T>(context, page, session: session),
+  session: session,
+);
+
+PageRoute<T> _phoneRoute<T>(
+  BuildContext context,
+  Widget page, {
+  ValueListenable<int>? session,
 }) {
   final openedIn = session?.value;
   Widget themed(BuildContext context) {
@@ -694,26 +704,31 @@ Future<T?> pushPhonePage<T>(
     );
   }
 
-  final Route<T> route;
   if (defaultTargetPlatform == TargetPlatform.iOS) {
-    route = _PhonePageRoute<T>(builder: themed);
-  } else {
-    route = PageRouteBuilder<T>(
-      transitionDuration: Tokens.motion(context, Tokens.motionPage),
-      reverseTransitionDuration: Tokens.motion(context, Tokens.motionFast),
-      pageBuilder: (context, _, _) => themed(context),
-      transitionsBuilder: (context, animation, _, child) => SlideTransition(
-        position: animation.drive(
-          Tween(
-            begin: const Offset(1, 0),
-            end: Offset.zero,
-          ).chain(CurveTween(curve: Tokens.motionCurve)),
-        ),
-        child: child,
-      ),
-    );
+    return _PhonePageRoute<T>(builder: themed);
   }
-  final navigator = Navigator.of(context);
+  return PageRouteBuilder<T>(
+    transitionDuration: Tokens.motion(context, Tokens.motionPage),
+    reverseTransitionDuration: Tokens.motion(context, Tokens.motionFast),
+    pageBuilder: (context, _, _) => themed(context),
+    transitionsBuilder: (context, animation, _, child) => SlideTransition(
+      position: animation.drive(
+        Tween(
+          begin: const Offset(1, 0),
+          end: Offset.zero,
+        ).chain(CurveTween(curve: Tokens.motionCurve)),
+      ),
+      child: child,
+    ),
+  );
+}
+
+Future<T?> _pushPhoneRoute<T>(
+  NavigatorState navigator,
+  PageRoute<T> route, {
+  ValueListenable<int>? session,
+}) {
+  final openedIn = session?.value;
   final result = navigator.push<T>(route);
   if (session == null) return result;
 
@@ -896,9 +911,18 @@ class PhoneTile extends StatelessWidget {
   }
 }
 
-/// The message center, pushed.
-void openMessages(BuildContext context, AppState app) => unawaited(
-  pushPhonePage<void>(
+/// One message page per navigator: notification taps reuse its listener
+/// instead of opening the detail underneath a second, empty inbox page.
+final _messageRoutes = Expando<PageRoute<void>>();
+
+void openMessages(BuildContext context, AppState app) {
+  final navigator = Navigator.of(context);
+  final existing = _messageRoutes[navigator];
+  if (existing != null && existing.isActive) {
+    navigator.popUntil((route) => identical(route, existing));
+    return;
+  }
+  final route = _phoneRoute<void>(
     context,
     PhoneScaffold(
       title: S.current('msgCenter'),
@@ -906,5 +930,11 @@ void openMessages(BuildContext context, AppState app) => unawaited(
       child: PhoneMessagesPage(app: app),
     ),
     session: app.messages.session,
-  ),
-);
+  );
+  _messageRoutes[navigator] = route;
+  unawaited(
+    _pushPhoneRoute<void>(navigator, route, session: app.messages.session).then((_) {
+      if (identical(_messageRoutes[navigator], route)) _messageRoutes[navigator] = null;
+    }),
+  );
+}

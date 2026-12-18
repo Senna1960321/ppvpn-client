@@ -10,8 +10,7 @@
   不再从源码构建。
 - 版本号接着 Go 版往上走：Rust 的第一个对外版本是 **0.6.0**（Go 的最后一版是 0.5.21）。引擎、账号、CLI、
   桌面客户端和特权服务用同一个版本，写在根 `Cargo.toml` 的 `[workspace.package] version`，各 crate 用
-  `version.workspace = true` 继承，`Cargo.lock` 随之更新。`apps/macos/project.yml` 的 `MARKETING_VERSION`
-  与它保持一致，改版本时一起改。手动触发 dev 或 stable 时，版本可带前缀 `v`。
+  `version.workspace = true` 继承，`Cargo.lock` 随之更新。手动触发 dev 或 stable 时，版本可带前缀 `v`。
   Windows 文件版本的每一段占 16 位，`X.Y.Z` 三段须各为 0 到 65535 的十进制整数，不能带前导零。
 - 一个版本一个 tag `vX.Y.Z`、一个 GitHub Release：里面是 macOS 与 Windows 桌面安装包、Linux（`x86_64` / `aarch64` 静态二进制）与 macOS CLI 的 `tar.gz` 归档，以及启用时的官网 Android APK（Linux 桌面图形安装包与 APT/DNF 软件源已下线，#677）。发行时安装包的版本
   来自手动触发时填的版本（必须在 tag `v<版本>` 上运行）；CLI 的构建核对它等于 `Cargo.toml` 的版本，不等则
@@ -55,7 +54,7 @@
 - 应用里，登录页只信任这个地址的同源 Origin（同时接受该同源地址或以 `/` 开头的同源相对路径 `verification_uri` / `verification_uri_complete`，统一解析到 `PPVPN_API_BASE` 的 Origin，见 #667），代理配置的规则集下载同样支持将 `/` 同源相对路径按 `PPVPN_API_BASE` 补全为绝对 `https` URL，增强模式的健康检查对它的主机做完整检查，应用打开的网页（购买、路由规则、手机「我的」里的页面）也从它推出。
 - 本地构建不设它时：Flutter 应用需要环境变量 `PPVPN_API_BASE`（或调试构建的设置项），CLI 按 dev 构建处理，也需要 `PPVPN_API_BASE`。
 - 换后端域名只改变量，不改代码。
-- 原生桌面版已全部下线并由 Flutter 版（`apps/flutter`）替代；`apps/macos` 仅保留嵌入 Flutter 应用包的 macOS 推送代理（`PPVPNAgent`）与打包脚本。
+- 原生桌面版与自建推送代理已全部退役并由 Flutter 版（`apps/flutter`）及官方推送通道替代（#940）；`apps/macos` 仅保留 macOS 打包脚本与旧推送代理注销迁移 plist。
 
 ## Android 分发与签名
 
@@ -85,6 +84,24 @@ versionCode，产出 `PPVPN-<版本>-<构建号>-android.apk` 与 `release-meta-
 
 `android-apk` 任务仅收集本次构建的 APK 和对应元数据。若发行目录里还有其他 `*-android.apk`，站点构建会在写入前拒绝，
 以免旧包随当前版本一同发布。
+
+## macOS APNs 签名与配置
+
+macOS 通知由 Flutter 应用直接接入 APNs（#539）。在 `desktop-release-stable`，以及需要 Developer ID
+签名的 `desktop-release-dev` 环境里配置 secret `MACOS_APNS_PROFILE_BASE64`：Apple Developer 门户生成的
+**Developer ID** provisioning profile 的 base64 内容。它必须对应显式 App ID
+`com.peakpassvpn.ppvpn.desktop`，授权 `com.apple.developer.aps-environment=production`，且 Team ID 与
+`crates/service/src/macos_team_id` 一致；profile 中必须包含本次 `MACOS_SIGNING_P12_BASE64` 的签名证书。
+开发、App Store、过期、通配 App ID、允许调试或证书不匹配的 profile 都会被打包脚本拒绝。
+
+这个 secret 只传给受发布环境保护的 `macos` 打包 job；stable 仍须先通过 `approve`。脚本在临时目录解码，
+经 `apps/flutter/scripts/macos-push-profile.py` 校验后嵌入 `Contents/embedded.provisionprofile`，再签名和公证。
+所有 Developer ID 构建都必须带匹配的 profile，不能缺失后继续发布；本地直接打包时用 `PPVPN_MACOS_APNS_PROFILE`
+传文件路径。无 Team ID 的 ad-hoc / CI 自签名构建移除 profile 和受限 entitlement，并关闭 APNs 注册。
+
+安装包不再带 `PPVPN Agent.app` 或 `PPVPNClientFFI.framework`；旧 LaunchAgent plist 仅供升级时注销旧 job。
+Sparkle 由 `apps/flutter/packaging/macos/SparkleArtifacts` 的清单和锁文件独立解析，不再依赖代理的 Xcode 构建。
+签名后的真实推送和旧代理升级验收见 [macOS QA 清单](desktop/qa-checklist.md#macos)，无凭据打包检查不能替代它们。
 
 ## Windows 签名（Azure Artifact Signing）
 

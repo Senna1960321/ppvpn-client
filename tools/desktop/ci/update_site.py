@@ -71,10 +71,6 @@ from xml.sax.saxutils import escape, quoteattr
 import android_release
 
 PLATFORMS = ("macos-arm64", "macos-x64", "windows-x64")
-# Releases through v0.7.7 also wrote Linux desktop package entries into the
-# channel pointer; accepted only when validating an already-published --current
-# pointer so the first 3-platform release can supersede it cleanly.
-LEGACY_PLATFORMS = ("linux-x64-deb", "linux-x64-rpm")
 # Updated through Sparkle (macOS) and WinSparkle: an EdDSA signature and a feed each.
 SPARKLE = ("macos-arm64", "macos-x64", "windows-x64")
 CHANNELS = ("dev", "stable")
@@ -211,7 +207,7 @@ def build_pointer(metas, tag, channel, download_base, site_base, installers_on_s
     return pointer
 
 
-def check_pointer(pointer, channel, allow_legacy_platforms=False):
+def check_pointer(pointer, channel):
     """The readers' rules; raises Refused on the first one broken."""
 
     def need(condition, message):
@@ -230,15 +226,8 @@ def check_pointer(pointer, channel, allow_legacy_platforms=False):
         need(isinstance(pointer.get(key), str) and pointer[key].startswith("https://"), f"{key} is not an https URL")
     platforms = pointer.get("platforms")
     need(isinstance(platforms, dict), "platforms is not an object")
-    if allow_legacy_platforms:
-        allowed = set(PLATFORMS) | set(LEGACY_PLATFORMS)
-        need(set(PLATFORMS).issubset(platforms) and set(platforms).issubset(allowed),
-             "platforms do not contain the required desktop platforms")
-        checked_platforms = tuple(p for p in (*PLATFORMS, *LEGACY_PLATFORMS) if p in platforms)
-    else:
-        need(set(platforms) == set(PLATFORMS), "platforms are not exactly the three desktop platforms")
-        checked_platforms = PLATFORMS
-    for platform in checked_platforms:
+    need(set(platforms) == set(PLATFORMS), "platforms are not exactly the three desktop platforms")
+    for platform in PLATFORMS:
         entry = platforms[platform]
         need(isinstance(entry, dict), f"{platform} is not an object")
         need(isinstance(entry.get("file"), str) and entry["file"], f"{platform}: file is missing")
@@ -323,7 +312,7 @@ def release_order(pointer):
 
 def refuse_downgrade(pointer, current, channel):
     """`current` is the channel's published pointer; `pointer` must be newer."""
-    check_pointer(current, channel, allow_legacy_platforms=True)
+    check_pointer(current, channel)
     if release_order(pointer) <= release_order(current):
         raise Refused(
             f"{pointer['version']} build {pointer['build']} is not newer than the published "

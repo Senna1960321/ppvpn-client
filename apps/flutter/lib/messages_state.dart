@@ -60,7 +60,7 @@ class MessagesView {
 
 /// What a notification click opens: inbox message [messageId], else (or
 /// when the inbox does not have it) the push itself, read-only.
-typedef OpenRequest = ({int? messageId, rust.UiMessage push});
+typedef OpenRequest = ({int? messageId, rust.UiMessage? push});
 
 class _ReadChanges {
   _ReadChanges(this.confirmed);
@@ -151,9 +151,10 @@ class MessagesState {
     for (var pages = 1; ; pages++) {
       if (account != session.value) return null;
       final current = view.value;
+      if (current.failed) return null;
       final index = current.items.indexWhere((message) => message.id == id);
       if (index >= 0) return index;
-      if (current.failed || !current.hasMore || pages >= searchPages) return null;
+      if (!current.hasMore || pages >= searchPages) return null;
       await loadMore();
     }
   }

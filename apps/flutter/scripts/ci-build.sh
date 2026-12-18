@@ -147,6 +147,9 @@ flutter pub get --enforce-lockfile
 # the service, login items and the push agent know the app by.
 case $os in
   macos)
+    # The generated Xcode target already compiles AppDelegate.swift. Append
+    # the maintained native mailbox without modifying its project file.
+    cat runner/macos/PushInbox.swift >> macos/Runner/AppDelegate.swift
     # PPVPN.app, as apps/macos/project.yml (target PPVPN).
     f=macos/Runner/Configs/AppInfo.xcconfig
     replace "$f" '^PRODUCT_NAME = .*' 'PRODUCT_NAME = PPVPN'
@@ -244,22 +247,9 @@ text, targets = re.subn(r"IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;", "IPHONEOS_DEPL
 if not targets:
     raise SystemExit(f"{path}: no deployment target")
 open(path, "w").write(text)
-
-delegate = "ios/Runner/AppDelegate.swift"
-code = open(delegate).read()
-plugin = "\n".join(open("runner/ios/Runner/" + name).read() for name in ["../Shared/NetworkState.swift", "PPVPNPlugin.swift", "NativeChrome.swift"])
-imports = [line for line in plugin.splitlines() if line.startswith("import ")]
-body = "\n".join(line for line in plugin.splitlines() if not line.startswith("import "))
-code, registered = re.subn(
-    r"^([ \t]*)GeneratedPluginRegistrant\.register\(with: ([^)]+)\)\n",
-    lambda m: m.group(0) + f'{m.group(1)}PPVPNPlugin.register(with: {m.group(2)}.registrar(forPlugin: "PPVPNPlugin")!)\n',
-    code, count=1, flags=re.M)
-if not registered:
-    raise SystemExit(f"{delegate}: no GeneratedPluginRegistrant.register to follow")
-missing = [line for line in imports if line not in code.splitlines()]
-open(delegate, "w").write("\n".join(missing) + "\n" + code + "\n" + body + "\n")
 PY
-    rm ios/Runner/PPVPNPlugin.swift ios/Runner/NativeChrome.swift
+    python3 scripts/install-ios-plugin.py ios/Runner/AppDelegate.swift
+    rm ios/Runner/PPVPNPlugin.swift ios/Runner/PushInbox.swift ios/Runner/NativeChrome.swift
     plist=ios/Runner/Info.plist
     # The export compliance answer (#470): only the system's and standard
     # encryption, so no question per TestFlight build.
@@ -444,7 +434,7 @@ PY
     [ "${IOS_SDK:-device}" = device ] || { echo "IOS_TEAM_ID signs device builds only" >&2; exit 1; }
     [ "$build" -gt 0 ] || { echo "an App Store build needs PPVPN_BUILD_NUMBER" >&2; exit 1; }
     # Manual signing of the Runner target (its three configurations), with
-    # the entitlements from runner/ios: the system VPN and the App Group.
+    # the entitlements from runner/ios: VPN, App Group and production APNs.
     python3 - <<'PY'
 import json, os
 path = "ios/Runner.xcodeproj/project.pbxproj"
@@ -497,8 +487,7 @@ PY
   ruby -e 'require "xcodeproj"' 2>/dev/null || gem install --user-install --no-document xcodeproj -v 1.27.0
   ruby scripts/ios-tunnel-target.rb ios/Runner.xcodeproj "$version" "$build"
 elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
-  # Match the Runner project and build-apple.sh. A different minimum
-  # when building the bridge invalidates the Swift client's native deps.
+  # Match the Runner project's minimum macOS deployment target.
   export MACOSX_DEPLOYMENT_TARGET=13.0
   # Flutter's release app is universal; package-app.sh thins each DMG's copy.
   slices=()
@@ -519,19 +508,14 @@ elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
     lipo -create "${slices[@]}" -output "$lib/libppvpn_flutter.dylib"
   fi
 else
-  # Windows ships the push agent: built in the same invocation, its
-  # features unify with the bridge's (tokio's signal, the windows crate's),
-  # so the dependencies they share compile once, and package-windows.ps1's
-  # build, the same command, finds them built.
-  agent=()
   python=python3
-  case $os in windows) agent=(-p ppvpn-push-agent); python=python ;; esac
+  case $os in windows) python=python ;; esac
   # Cargo's build.target adds a triple below target_directory even when
   # building for the host. Use this invocation's artifact, never a guess.
   lib=$(
     cd "$root"
     cargo build --release --locked --message-format=json-render-diagnostics \
-      -p ppvpn-flutter ${agent[@]+"${agent[@]}"} | "$python" -c '
+      -p ppvpn-flutter | "$python" -c '
 import json, sys
 from pathlib import Path
 name = "ppvpn_flutter.dll" if sys.argv[1] == "windows" else "libppvpn_flutter.dylib"

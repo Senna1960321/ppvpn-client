@@ -31,6 +31,7 @@ const _channel = MethodChannel('ppvpn/activation');
 void listenForActivations({
   required void Function() onShow,
   required void Function(int pushId) onPush,
+  required void Function() onMessages,
   required void Function() onQuit,
   required void Function() onUserQuit,
   required void Function() onUpdate,
@@ -66,10 +67,12 @@ void listenForActivations({
         onQuit();
       } else if (activation.update) {
         onUpdate();
-      } else if (id == null) {
-        onShow();
-      } else {
+      } else if (id != null) {
         onPush(id);
+      } else if (activation.openMessages) {
+        onMessages();
+      } else {
+        onShow();
       }
     }
   }());

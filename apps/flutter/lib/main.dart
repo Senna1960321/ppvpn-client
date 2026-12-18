@@ -20,6 +20,7 @@ import 'package:window_manager/window_manager.dart';
 import 'activation.dart';
 import 'app_state.dart';
 import 'mobile.dart';
+import 'mobile_push.dart';
 import 'phone/phone.dart';
 import 'src/rust/api.dart' as rust;
 import 'sample.dart';
@@ -91,6 +92,25 @@ Future<void> main() async {
       await Updates.start(idle: () async => false, quit: () async {});
     }
     runApp(PrototypeApp(app: app));
+    if (samplePage == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final push = MobilePush(
+          onToken: (token, bundleId, {environment}) => rust.setPushToken(
+            token: token,
+            bundleId: bundleId,
+            environment: environment,
+          ),
+          onOpen: app.openMobileMessage,
+          onForeground: (foreground) => rust.setNotificationForeground(foreground: foreground),
+        );
+        unawaited(push.start());
+        void signedIn() {
+          if (app.snapshot.value.auth == rust.UiAuth.signedIn) unawaited(push.requestPermission());
+        }
+        app.snapshot.addListener(signedIn);
+        signedIn();
+      });
+    }
     return;
   }
 
@@ -112,7 +132,7 @@ Future<void> main() async {
     runApp(PrototypeApp(app: app, notice: InstallingNotice(onDone: done)));
     // Its close button quits too, as does the Windows installer's quit.
     windowManager.addListener(_QuitOnClose(done));
-    listenForActivations(onShow: () {}, onPush: (_) {}, onQuit: done, onUserQuit: done, onUpdate: () {});
+    listenForActivations(onShow: () {}, onPush: (_) {}, onMessages: () {}, onQuit: done, onUserQuit: done, onUpdate: () {});
     if (!await Updates.promptDeferred()) {
       await windowManager.show(inactive: true);
       // Recheck after the asynchronous native show request before focus.
@@ -176,6 +196,28 @@ Future<void> main() async {
   runApp(PrototypeApp(app: app, tray: shown));
   if ((deferUpdateWindow || _updateWindowWasDeferred) && !background) unawaited(_showDeferredUpdateWindow());
   if (samplePage == null) {
+    if (Platform.isMacOS) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final push = MobilePush(
+          onToken: (token, bundleId, {environment}) => rust.setPushToken(
+            token: token,
+            bundleId: bundleId,
+            environment: environment,
+          ),
+          onOpen: (messageId, {deliveryId}) async {
+            await app.openMobileMessage(messageId, deliveryId: deliveryId);
+            if (!Updates.ignoreShows) await open();
+          },
+          onForeground: (foreground) => rust.setNotificationForeground(foreground: foreground),
+        );
+        unawaited(push.start());
+        void signedIn() {
+          if (app.snapshot.value.auth == rust.UiAuth.signedIn) unawaited(push.requestPermission());
+        }
+        app.snapshot.addListener(signedIn);
+        signedIn();
+      });
+    }
     listenForActivations(
       // Not while the service may be opening the app again (#548).
       onShow: () {
@@ -183,6 +225,9 @@ Future<void> main() async {
       },
       onPush: (pushId) => unawaited(() async {
         if (await app.openPush(pushId)) await open();
+      }()),
+      onMessages: () => unawaited(() async {
+        if (await app.openPushInbox()) await open();
       }()),
       // The installer is about to replace the app's files.
       onQuit: () => unawaited(quit(update: false)),
