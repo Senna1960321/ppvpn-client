@@ -589,6 +589,10 @@ class _AccountCard extends StatelessWidget {
                             onPress: team.id == snapshot.teamId ? null : () => app.switchTeam(team.id),
                           ),
                       ],
+                    )
+                  else
+                    FItemGroup(
+                      children: [FItem.raw(semanticsButton: false, child: _EmptyTeams(app: app))],
                     ),
                   FItemGroup(
                     children: [FItem(title: Text(S.current('signOut')), onPress: app.signOut)],
@@ -648,4 +652,46 @@ class _AccountCard extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A failed first fetch can leave the membership list unchanged. Listen
+/// for the request state inside the open menu so retry keeps it open.
+class _EmptyTeams extends StatelessWidget {
+  const _EmptyTeams({required this.app});
+
+  final AppState app;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: app.teamRefresh,
+    builder: (context, refresh, _) {
+      final s = S.current;
+      final session = app.teamSession.value;
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Semantics(
+            liveRegion: true,
+            child: Text(s(switch (refresh) {
+              TeamRefresh.loading => 'loadingMore',
+              TeamRefresh.failed => 'teamsFailed',
+              TeamRefresh.idle => 'teamsEmpty',
+            })),
+          ),
+          if (refresh != TeamRefresh.loading)
+            Button(
+              gestureKey: ValueKey(session),
+              kind: ButtonKind.text,
+              label: s('retry'),
+              onPress: () {
+                if (session != app.teamSession.value ||
+                    app.teamRefresh.value == TeamRefresh.loading ||
+                    app.teams.value.isNotEmpty) return;
+                unawaited(app.refreshTeams());
+              },
+            ),
+        ],
+      );
+    },
+  );
 }
