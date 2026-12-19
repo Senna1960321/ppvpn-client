@@ -572,11 +572,16 @@ case $os in
       inner='' dexes='classes*.dex'
     fi
     test -f "$bundle"
-    # Both libraries for both ABIs, in the package.
-    listing=$(unzip -l "$bundle")
+    # Both libraries for both ABIs, plus each ABI's runtime when staged.
+    # Only exact entry names count: assets/ and backup files cannot be loaded.
+    listing=$(unzip -Z1 "$bundle")
     for abi in arm64-v8a x86_64; do
-      for so in libppvpn_flutter.so libppvpn_tunnel.so; do
-        grep -qF "${inner}lib/$abi/$so" <<<"$listing" || { echo "$bundle lacks ${inner}lib/$abi/$so" >&2; exit 1; }
+      libraries=(libppvpn_flutter.so libppvpn_tunnel.so)
+      if [ -f "android/app/src/main/jniLibs/$abi/libc++_shared.so" ]; then
+        libraries+=(libc++_shared.so)
+      fi
+      for so in "${libraries[@]}"; do
+        grep -qxF "${inner}lib/$abi/$so" <<<"$listing" || { echo "$bundle lacks ${inner}lib/$abi/$so" >&2; exit 1; }
       done
     done
     # AABs use JAR signatures; APKs on minSdk26 can be v2/v3-only.
