@@ -565,20 +565,20 @@ class _AccountCard extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: ValueListenableBuilder(
-              valueListenable: app.teams,
-              builder: (context, teams, _) => FPopoverMenu(
+            child: ListenableBuilder(
+              listenable: Listenable.merge([app.teams, app.switchingTeam]),
+              builder: (context, _) => FPopoverMenu(
                 menuAnchor: Alignment.bottomLeft,
                 childAnchor: Alignment.topLeft,
                 menu: [
-                  if (teams.isNotEmpty)
+                  if (app.teams.value.isNotEmpty)
                     FItemGroup(
                       children: [
-                        for (final team in teams)
+                        for (final team in app.teams.value)
                           FItem(
                             key: ValueKey('team-${team.id}'),
                             selected: team.id == snapshot.teamId,
-                            enabled: team.active,
+                            enabled: team.active && app.switchingTeam.value == null,
                             prefix: Icon(AppIcons.check, size: 14, color: team.id == snapshot.teamId ? t.accent : const Color(0x00000000)),
                             title: Text(
                               team.personal ? S.current('personal') : team.name,

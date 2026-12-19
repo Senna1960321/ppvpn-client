@@ -127,6 +127,10 @@ class AppState with WidgetsBindingObserver {
   /// response or a failed first load.
   final teamRefresh = ValueNotifier(TeamRefresh.idle);
 
+  // The request outlives the picker that started it.
+  final _switchingTeam = ValueNotifier<String?>(null);
+  ValueListenable<String?> get switchingTeam => _switchingTeam;
+
   // Team choices belong to the signed-in account. Invalidate both the cached
   // list and pending reads before listeners can open another account's picker.
   int _teamsRequest = 0;
@@ -139,6 +143,7 @@ class AppState with WidgetsBindingObserver {
   void _clearTeams() {
     _teamsRequest++;
     _teamSession.value++;
+    _switchingTeam.value = null;
     teams.value = const [];
     teamRefresh.value = TeamRefresh.idle;
   }
@@ -548,7 +553,9 @@ class AppState with WidgetsBindingObserver {
   /// The phone picker stays open on rejection. A profile refresh can
   /// fail after the switch itself has already been published.
   Future<bool> switchTeam(String id) async {
+    if (_switchingTeam.value != null) return false;
     final session = teamSession.value;
+    _switchingTeam.value = id;
     try {
       await rust.switchTeam(teamId: id);
       return session == teamSession.value;
@@ -556,6 +563,8 @@ class AppState with WidgetsBindingObserver {
       if (session != teamSession.value) return false;
       actionError.value = '$error';
       return snapshot.value.teamId == id;
+    } finally {
+      if (session == teamSession.value) _switchingTeam.value = null;
     }
   }
 

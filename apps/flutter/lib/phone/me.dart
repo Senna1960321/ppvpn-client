@@ -363,7 +363,7 @@ class _AccountCard extends StatelessWidget {
           title: S.current('switchTeam'),
           back: true,
           child: ListenableBuilder(
-            listenable: Listenable.merge([app.teams, app.teamRefresh]),
+            listenable: Listenable.merge([app.teams, app.teamRefresh, app.switchingTeam]),
             builder: (context, _) {
               final t = Tokens.of(context);
               final current = app.snapshot.value.teamId;
@@ -553,6 +553,9 @@ class _TeamChoicesState extends State<_TeamChoices> {
     final t = Tokens.of(context);
     final teams = widget.teams;
     final current = _current;
+    // Keep the originating row disabled through the pop, and also reflect
+    // a switch started by a picker that has already been dismissed.
+    final pending = _pending ?? widget.app.switchingTeam.value;
     return Container(
       clipBehavior: Clip.antiAlias,
       decoration: t.phoneCardDecoration(),
@@ -564,7 +567,7 @@ class _TeamChoicesState extends State<_TeamChoices> {
               radius: 0,
               selected: team.id == current,
               label: team.personal ? S.current('personal') : team.name,
-              onPress: !team.active || team.id == current || _pending != null
+              onPress: !team.active || team.id == current || pending != null
                   ? null
                   : () => unawaited(_select(team.id)),
               builder: (context, pressed) => Container(
@@ -595,7 +598,7 @@ class _TeamChoicesState extends State<_TeamChoices> {
                       ),
                     ),
                     if (!team.active) Text(S.current('teamDisabled'), style: t.phoneNote),
-                    if (_pending == team.id) Spinner(color: t.accent, size: 18),
+                    if (pending == team.id) Spinner(color: t.accent, size: 18),
                     if (team.id == current) Icon(AppIcons.check, size: 18, color: t.accent),
                   ],
                 ),

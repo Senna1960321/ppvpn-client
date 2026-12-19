@@ -185,8 +185,13 @@ void main() {
     await tester.tap(find.byType(PhoneBack));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('account')));
-    await tester.pumpAndSettle();
+    // The reopened picker still shows the pending spinner.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
     expect(tester.widget<Pressable>(work).selected, isFalse);
+    await tester.tap(work);
+    expect(api.switches, hasLength(1));
+    expect(tester.widget<Pressable>(work).onPress, isNull);
 
     api.switches.single.complete();
     app.snapshot.value = snapshot('work', 'Work');
@@ -194,6 +199,25 @@ void main() {
     expect(tester.widget<Pressable>(work).selected, isTrue);
     expect(tester.widget<Pressable>(work).onPress, isNull);
     expect(api.switches, hasLength(1));
+  });
+
+  testWidgets('a late switch cannot unlock another account’s request', (
+    tester,
+  ) async {
+    await open(tester);
+    final previous = app.switchTeam('work');
+    app.snapshot.value = snapshot('other', 'Other', account: 'Taylor');
+    final next = app.switchTeam('work');
+    expect(api.switches, hasLength(2));
+    api.switches.first.complete();
+    expect(await previous, isFalse);
+    expect(app.switchingTeam.value, 'work');
+    expect(await app.switchTeam('work'), isFalse);
+    expect(api.switches, hasLength(2));
+    api.switches.last.complete();
+    expect(await next, isTrue);
+    expect(app.switchingTeam.value, isNull);
+    await tester.pumpAndSettle();
   });
 
   testWidgets('rejected switch keeps the team picker available for retry', (
