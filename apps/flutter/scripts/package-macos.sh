@@ -5,6 +5,8 @@
 #
 # Usage: apps/flutter/scripts/package-macos.sh <PPVPN.app> arm64|x86_64
 #   <PPVPN.app> is what scripts/ci-build.sh built; it is copied, not changed.
+#   PPVPN_VERSION              expected short app version, when supplied
+#   PPVPN_BUILD_NUMBER         expected build suffix, when supplied
 #   PPVPN_BINARIES_DIR         the service helpers, <bin>-universal-apple-darwin or
 #                              <bin>-<triple> (default build/binaries, as
 #                              tools/desktop/build-service.sh stages them)
@@ -54,6 +56,16 @@ plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$src/Contents/Info.plist"; }
   { echo "$src is not com.peakpassvpn.ppvpn.desktop" >&2; exit 2; }
 version=$(plist CFBundleShortVersionString)
 bundle_version=$(plist CFBundleVersion)
+# The release job downloads the app from an earlier job. Check its own
+# version before resolving Sparkle, signing or notarizing that bundle.
+if [ -n "${PPVPN_VERSION:-}" ] && [ "$version" != "$PPVPN_VERSION" ]; then
+  echo "$src: CFBundleShortVersionString $version does not match PPVPN_VERSION $PPVPN_VERSION" >&2
+  exit 2
+fi
+if [ -n "${PPVPN_BUILD_NUMBER:-}" ] && [ "$bundle_version" != "$version.$PPVPN_BUILD_NUMBER" ]; then
+  echo "$src: CFBundleVersion $bundle_version does not match $version.$PPVPN_BUILD_NUMBER (PPVPN_BUILD_NUMBER)" >&2
+  exit 2
+fi
 
 # Resolve the public Sparkle binary independently of the retired agent and
 # its generated Swift/Rust client. No login-keychain access is needed.
