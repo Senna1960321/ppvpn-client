@@ -550,6 +550,16 @@ class _AccountCard extends StatelessWidget {
   final rust.UiSnapshot snapshot;
   final VoidCallback onSettings;
 
+  VoidCallback _switchTo(String id) {
+    final session = app.teamSession.value;
+    return () {
+      // A refresh can finish after press-down but before the menu repaints.
+      if (session != app.teamSession.value || app.snapshot.value.teamId == id) return;
+      if (!app.teams.value.any((team) => team.id == id && team.active)) return;
+      unawaited(app.switchTeam(id));
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
@@ -576,7 +586,7 @@ class _AccountCard extends StatelessWidget {
                       children: [
                         for (final team in teams)
                           FItem(
-                            key: ValueKey('team-${team.id}'),
+                            key: ValueKey((app.teamSession.value, team.id)),
                             selected: team.id == snapshot.teamId,
                             enabled: team.active,
                             prefix: Icon(AppIcons.check, size: 14, color: team.id == snapshot.teamId ? t.accent : const Color(0x00000000)),
@@ -586,7 +596,7 @@ class _AccountCard extends StatelessWidget {
                               overflow: TextOverflow.ellipsis,
                             ),
                             suffix: team.active ? null : Text(S.current('teamDisabled'), style: t.note),
-                            onPress: team.id == snapshot.teamId ? null : () => app.switchTeam(team.id),
+                            onPress: team.id == snapshot.teamId ? null : _switchTo(team.id),
                           ),
                       ],
                     ),
