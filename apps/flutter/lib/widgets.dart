@@ -305,12 +305,16 @@ class Button extends StatelessWidget {
               if (icon != null)
                 Icon(icon, size: kind == ButtonKind.icon ? 18 : 14, color: fg),
               if (icon != null && label != null) const SizedBox(width: 6),
+              // Pressable already exposes the caption or its accessible
+              // replacement. Avoid appending the visual caption again.
               if (label != null)
-                Text(
-                  label!,
-                  maxLines: 1,
-                  softWrap: false,
-                  style: t.control.copyWith(fontSize: fontSize, color: fg),
+                ExcludeSemantics(
+                  child: Text(
+                    label!,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: t.control.copyWith(fontSize: fontSize, color: fg),
+                  ),
                 ),
             ],
           ),
