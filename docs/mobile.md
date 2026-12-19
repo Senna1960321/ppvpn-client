@@ -33,7 +33,7 @@
 - **iOS 的 PacketTunnelProvider：** 与 Flutter 客户端约定使用 App Group 的 `data/tunnel.sock`（`ClientConfig.data_dir/tunnel.sock`）；扩展先创建 `data` 目录，状态目录仍为 App Group 的 `tunnel-state`。
 - **iOS 界面内测速引擎：** App 自己的 `NWPathMonitor` 也推送初始网络与后续变化；与扩展共用 `Shared/NetworkState.swift`，避免将 utun 当作物理网络。标准引擎保留最近网络并在重建时恢复，iOS 探测与出站 socket 在连接前绑定物理接口，避免被自己的 VPN 捕获。
 - **CI：** iOS、Android 的构建和 Linux 上的测试；Android 模拟器上的冒烟测试明确选择 `apk` flavor，会拉起系统 VPN，经 `tunnel.sock` 调用宿主，再断开。另有真实更新插件的 Robolectric 测试、APK 签名工具测试和 Flutter 更新页面测试，范围见[测试分层](testing.md#android-分发与更新测试)。
-- **商店发布（`release.yml`）：** 合入 main 时，`ios` 和 `android` 两个任务都只构建，不上传，用来提前发现构建问题。stable 渠道（正式发布和演练都算）在批准后才使用发布密钥并上传：iOS 传到 TestFlight，Android 的 `play` flavor App Bundle 用 Play 上传密钥签名后传到 Google Play 的内部测试轨道（`tools/desktop/ci/play_upload.py`）。versionCode 用发布的构建号。
+- **商店发布（`release.yml`）：** 合入 main 时，`ios` 和 `android` 两个任务都只构建，不上传，用来提前发现构建问题。stable 渠道（正式发布和演练都算）在批准后才使用发布密钥并上传：iOS 传到 TestFlight，Android 的 `play` flavor App Bundle 用 Play 上传密钥签名后传到 Google Play 的内部测试轨道（`tools/desktop/ci/play_upload.py`）。versionCode 用发布的构建号。上传 App Bundle 后，脚本会核对 Play 返回的 versionCode 与 `PPVPN_BUILD_NUMBER`。若两者不符，脚本会在修改轨道和提交编辑前停止。
   iOS 导出前会清理 `build/ios/ipa` 下的旧 IPA，导出后须恰有一个非空 IPA 才能继续校验并上传。
   - Android 用 `desktop-release-stable` 里的这几个 secret：
     - `ANDROID_UPLOAD_KEYSTORE`：上传密钥库，base64 编码；

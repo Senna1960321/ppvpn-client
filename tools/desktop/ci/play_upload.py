@@ -9,7 +9,9 @@ account, after the approval:
 The service account's JSON key comes from the environment in
 PLAY_SERVICE_ACCOUNT_JSON; it needs release access to the app in Play
 Console. One edit: the bundle uploaded, the track set to that version code
-alone, the edit committed. The release's status is PLAY_RELEASE_STATUS
+alone, the edit committed. The release job sets PPVPN_BUILD_NUMBER. Its
+value must match the uploaded version code before the track is changed.
+The release's status is PLAY_RELEASE_STATUS
 (default completed): an app that has never been published accepts only
 draft releases, which then go out from Play Console. Play takes the first
 bundle of a new app only through Play Console, by hand. Only the standard
@@ -75,7 +77,16 @@ def access_token(account):
     return reply["access_token"]
 
 
-def upload(package, bundle, track, name, status, bearer):
+def version_code(value, field):
+    # Do not truncate a float (or turn True into version 1) during conversion.
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is int and value > 0:
+        return value
+    raise SystemExit(f"{field} must be a positive integer")
+
+
+def upload(package, bundle, track, name, status, bearer, expected_code=None):
     """One edit: the bundle, the track at its version code, the commit. Returns the version code."""
     auth = {"Authorization": f"Bearer {bearer}"}
     base = f"{API}/androidpublisher/v3/applications/{urllib.parse.quote(package)}/edits"
@@ -87,7 +98,9 @@ def upload(package, bundle, track, name, status, bearer):
         f"{API}/upload/androidpublisher/v3/applications/{urllib.parse.quote(package)}/edits/{edit}/bundles"
         "?uploadType=media",
         {**auth, "Content-Type": "application/octet-stream"}, data, what="bundle upload")
-    code = int(uploaded["versionCode"])
+    code = version_code(uploaded.get("versionCode"), "Play versionCode")
+    if expected_code is not None and code != expected_code:
+        raise SystemExit(f"Play versionCode {code} does not match PPVPN_BUILD_NUMBER {expected_code}")
     release = {"name": name, "versionCodes": [str(code)], "status": status}
     request("PUT", f"{base}/{edit}/tracks/{urllib.parse.quote(track)}",
             {**auth, "Content-Type": "application/json"},
@@ -105,11 +118,14 @@ def main(args):
     status = os.environ.get("PLAY_RELEASE_STATUS") or "completed"
     if status not in STATUSES:
         raise SystemExit(f"PLAY_RELEASE_STATUS must be one of {', '.join(STATUSES)}, got {status!r}")
+    expected_code = os.environ.get("PPVPN_BUILD_NUMBER")
+    if expected_code is not None:
+        expected_code = version_code(expected_code, "PPVPN_BUILD_NUMBER")
     raw = os.environ.get("PLAY_SERVICE_ACCOUNT_JSON")
     if not raw:
         raise SystemExit("PLAY_SERVICE_ACCOUNT_JSON is not set")
     account = json.loads(raw)
-    code = upload(package, bundle, track, name, status, access_token(account))
+    code = upload(package, bundle, track, name, status, access_token(account), expected_code)
     print(f"{package}: version code {code} on track {track} ({status}), release {name}")
 
 

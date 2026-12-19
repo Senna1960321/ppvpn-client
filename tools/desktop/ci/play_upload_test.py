@@ -124,12 +124,17 @@ class UploadTest(unittest.TestCase):
         self.server.server_close()
         self.keys.cleanup()
 
-    def run_main(self, status=None):
+    def run_main(self, status=None, build=None):
         env = {"PLAY_SERVICE_ACCOUNT_JSON": json.dumps(self.keys.account(f"{self.base}/token"))}
+        if build is not None:
+            env["PPVPN_BUILD_NUMBER"] = build
         if status is not None:
             env["PLAY_RELEASE_STATUS"] = status
         with mock.patch.dict(os.environ, env), mock.patch.object(play_upload, "API", self.base):
-            play_upload.main(["com.example.app", str(self.bundle), "internal", "0.7.2 (300)"])
+            if build is None:
+                os.environ.pop("PPVPN_BUILD_NUMBER", None)
+            name = f"0.7.2 ({build})" if build is not None else "manual release"
+            play_upload.main(["com.example.app", str(self.bundle), "internal", name])
 
     def test_one_committed_edit(self):
         self.run_main()
@@ -145,10 +150,41 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(FakePlay.calls[2][2], b"PK fake bundle")
         self.assertIn("uploadType=media", FakePlay.calls[2][1])
         self.assertEqual(json.loads(FakePlay.calls[3][2]), {"track": "internal", "releases": [
-            {"name": "0.7.2 (300)", "versionCodes": ["4321"], "status": "completed"}]})
+            {"name": "manual release", "versionCodes": ["4321"], "status": "completed"}]})
+
+    def test_release_build_mismatch_does_not_move_track_or_commit(self):
+        for status in ("completed", "draft"):
+            with self.subTest(status=status):
+                FakePlay.calls.clear()
+                with self.assertRaisesRegex(SystemExit, "4321.*300"):
+                    self.run_main(status=status, build="300")
+                self.assertEqual(len(FakePlay.calls), 3)
+                self.assertIn("/bundles?", FakePlay.calls[-1][1])
+
+    def test_bad_upload_response_cannot_become_a_matching_version(self):
+        for value in (True, 1.5, None):
+            with self.subTest(code=value), mock.patch.object(play_upload, "request") as request:
+                request.side_effect = [{"id": "e1"}, {"versionCode": value}]
+                with self.assertRaisesRegex(SystemExit, "Play versionCode"):
+                    play_upload.upload("com.example.app", self.bundle, "internal", "name",
+                                       "draft", "fixture", expected_code=1)
+                self.assertEqual(request.call_count, 2)
+
+    def test_invalid_release_build_refused_before_upload(self):
+        for build in ("", "0", "3.5", "300x"):
+            with self.subTest(build=build):
+                with self.assertRaisesRegex(SystemExit, "PPVPN_BUILD_NUMBER"):
+                    self.run_main(build=build)
+                self.assertEqual(FakePlay.calls, [])
+
+    def test_matching_release_build(self):
+        self.run_main(build="4321")
+        release = json.loads(FakePlay.calls[3][2])["releases"][0]
+        self.assertEqual(release["versionCodes"], ["4321"])
+        self.assertTrue(FakePlay.calls[-1][1].endswith(":commit"))
 
     def test_draft_status(self):
-        self.run_main(status="draft")
+        self.run_main(status="draft", build="4321")
         self.assertEqual(json.loads(FakePlay.calls[3][2])["releases"][0]["status"], "draft")
 
     def test_unknown_status_refused_before_any_call(self):
