@@ -421,6 +421,28 @@ def netem_set(condition):
                     *(NETEM[condition] or ["delay", "0ms"])], check=True)
 
 
+def tier_c_load(args, credential, ports, mode, *extra):
+    """Tier C counts even a load for which every connection failed."""
+    try:
+        return loadgen(args, credential, ports, mode, *extra, failures_ok=True)
+    except subprocess.CalledProcessError as error:
+        # test/perf/loadgen emits its JSON before exiting 1 for zero
+        # connections. Keep command failures and incomplete records fatal.
+        if error.returncode != 1 or not error.stdout:
+            raise
+        try:
+            result = json.loads(error.stdout)
+        except json.JSONDecodeError:
+            raise error from None
+        fields = ("connections", "failed_connections", "stalled_connections",
+                  "bytes_sent", "bytes_received", "elapsed_ms")
+        if (not isinstance(result, dict)
+                or not all(type(result.get(k)) is int and result[k] >= 0 for k in fields)
+                or result["connections"] or not result["failed_connections"]):
+            raise
+        return result
+
+
 def measure_tier_c(args, work, ports, env, name, binary, condition):
     """One engine's tier C row under one netem condition: per node, round
     trips, unpaced throughput over 8 connections, and new connections; with
@@ -436,12 +458,14 @@ def measure_tier_c(args, work, ports, env, name, binary, condition):
         for node in PROFILE_NODES:
             credential = engine.call("get-local-proxy-credential", {"node_id": node})
             key = f"{condition}.{node}"
-            run = lambda mode, *extra: loadgen(args, credential, ports, mode, "-duration", seconds, *extra,
-                                               failures_ok=True)
+            run = lambda mode, *extra: tier_c_load(args, credential, ports, mode, "-duration", seconds, *extra)
             rtt = run("pingpong")
             tput = run("stream", "-conns", "8", "-rate-mbit", "0")
             setup = run("connect", "-churn-rate", "20")
-            row[f"{key}.tput8_mbit"] = round(tput["bytes_received"] * 8 / tput["elapsed_ms"] / 1000, 1)
+            # Immediate refusal of all streams can take less than one millisecond.
+            row[f"{key}.tput8_mbit"] = (
+                round(tput["bytes_received"] * 8 / tput["elapsed_ms"] / 1000, 1) if tput["connections"] else 0
+            )
             # No times when nothing completed: the failures say so.
             for metric, result in (("rtt", rtt), ("connect", setup)):
                 for p in ("p50", "p99"):
