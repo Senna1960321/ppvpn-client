@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -24,6 +25,18 @@ class InboxApp extends AppState {
 class InboxApi implements RustLibApi {
   var page = Completer<UiMessagePage>();
   final unread = <int>[];
+  final read = <int>[];
+  final links = <String>[];
+
+  @override
+  Future<void> crateApiMarkNotificationRead({required int id}) async =>
+      read.add(id);
+
+  @override
+  bool crateApiOpenUrl({required String url}) {
+    links.add(url);
+    return true;
+  }
 
   @override
   Future<UiMessagePage> crateApiNotifications({
@@ -39,15 +52,17 @@ class InboxApi implements RustLibApi {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-UiMessage message(int id, {String? content}) => UiMessage(
-  id: id,
-  title: 'Title $id',
-  content: content ?? 'Body $id',
-  category: UiMessageCategory.other,
-  severity: UiMessageSeverity.normal,
-  read: true,
-  createdAt: '2026-12-10T00:00:00Z',
-);
+UiMessage message(int id, {String? content, bool read = true, String? link}) =>
+    UiMessage(
+      id: id,
+      title: 'Title $id',
+      content: content ?? 'Body $id',
+      category: UiMessageCategory.other,
+      severity: UiMessageSeverity.normal,
+      read: read,
+      deepLink: link,
+      createdAt: '2026-12-10T00:00:00Z',
+    );
 
 Future<(InboxApi, MessagesState)> openInbox(
   WidgetTester tester,
@@ -80,6 +95,55 @@ Future<(InboxApi, MessagesState)> openInbox(
 }
 
 void main() {
+  for (final action in ['read', 'link']) {
+    for (final change in ['same', 'removed', 'changed']) {
+      for (final repaint in [false, true]) {
+        testWidgets('held detail $action after $change (repaint=$repaint)', (
+          tester,
+        ) async {
+          const url = 'https://example.invalid/one';
+          const replacement = 'https://example.invalid/new';
+          final (api, inbox) = await openInbox(tester, [message(1, link: url)]);
+          await tester.tap(find.text('Title 1'));
+          await tester.pumpAndSettle();
+          final toggle = action == 'read';
+          final link = "${S.current('viewDetails')} ↗";
+          final target = find.text(toggle ? S.current('markUnread') : link);
+          final press = await tester.startGesture(
+            tester.getCenter(target),
+            kind: PointerDeviceKind.mouse,
+          );
+          await tester.pump(const Duration(milliseconds: 110));
+          final next = [
+            if (change != 'removed')
+              message(
+                1,
+                content: 'Updated body',
+                read: !(toggle && change == 'changed'),
+                link: !toggle && change == 'changed' ? replacement : url,
+              ),
+          ];
+          api.page.complete(UiMessagePage(items: next, total: next.length));
+          await tester.idle();
+          expect(inbox.view.value.loading, isFalse);
+          if (repaint) await tester.pump();
+          await press.up();
+          await tester.pumpAndSettle();
+          expect(api.unread, toggle && change == 'same' ? [1] : isEmpty);
+          expect(api.read, isEmpty);
+          expect(api.links, !toggle && change == 'same' ? [url] : isEmpty);
+
+          if (change == 'changed') {
+            await tester.tap(find.text(toggle ? S.current('markRead') : link));
+            await tester.pumpAndSettle();
+            expect(api.read, toggle ? [1] : isEmpty);
+            expect(api.links, toggle ? isEmpty : [replacement]);
+          }
+        });
+      }
+    }
+  }
+
   testWidgets('keyboard focus survives consecutive Next actions', (
     tester,
   ) async {

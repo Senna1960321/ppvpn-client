@@ -91,6 +91,24 @@ class _MessagesPageState extends State<MessagesPage> {
     }
   }
 
+  // A refresh can change a detail action before its button repaints.
+  rust.UiMessage? _liveDetail(rust.UiMessage shown) {
+    if (!_current || _openId != shown.id) return null;
+    return messages.view.value.items.where((item) => item.id == shown.id).firstOrNull;
+  }
+
+  void _toggleRead(rust.UiMessage shown) {
+    final latest = _liveDetail(shown);
+    if (latest != null && latest.read == shown.read) {
+      unawaited(messages.setRead(latest, !shown.read));
+    }
+  }
+
+  void _openLink(rust.UiMessage shown) {
+    final latest = _liveDetail(shown);
+    if (latest != null && latest.deepLink == shown.deepLink) messages.openLink(latest);
+  }
+
   void _showId(int id) => _show(messages.view.value.items.indexWhere((message) => message.id == id));
 
   void _show(int index) {
@@ -207,8 +225,8 @@ class _MessagesPageState extends State<MessagesPage> {
                       onBack: _back,
                       previous: _adjacent(view.items, open, -1),
                       next: _adjacent(view.items, open, 1),
-                      onToggleRead: () => unawaited(messages.setRead(view.items[open], !view.items[open].read)),
-                      onLink: () => messages.openLink(view.items[open]),
+                      onToggleRead: () => _toggleRead(view.items[open]),
+                      onLink: () => _openLink(view.items[open]),
                     )
                   else if (push != null)
                     _Detail(message: push, selection: _selection, onBack: _back)
@@ -870,6 +888,7 @@ class _Detail extends StatelessWidget {
                             kind: ButtonKind.primary,
                             height: 28,
                             label: '${s('viewDetails')} ↗',
+                            gestureKey: ValueKey((message.id, message.deepLink)),
                             onPress: onLink,
                           ),
                         ),
@@ -892,6 +911,7 @@ class _Detail extends StatelessWidget {
                         fontSize: 12,
                         icon: message.read ? AppIcons.mail : AppIcons.mailOpen,
                         label: message.read ? s('markUnread') : s('markRead'),
+                        gestureKey: ValueKey((message.id, message.read)),
                         onPress: onToggleRead,
                       ),
                     ],
