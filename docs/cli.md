@@ -113,6 +113,8 @@ report core's `PROFILE_NOT_APPLIED`.
   reports `"applied": true`. With nothing running, the mode is saved for the next start (`"applied": false`).
   When the held profile has expired, the CLI downloads a new one and applies that with the new mode. When
   core refuses the change, the saved mode is not changed. The daemon holds the profile in memory only.
+  An unrecognized saved mode, including a non-string JSON value, falls back to `rules` without discarding
+  a valid node selection or ingress pins.
 - `probe` measures TCP entrances (`--all`, or one node) or fetches `--target` through one node
   (`--type availability`). A probe that ran and failed is a result (`"success": false` with an `error_code`),
   not a command error; the exit code is 0.
@@ -238,8 +240,7 @@ apply ([host integration](host-integration.md), section 4.1):
 }
 ```
 
-Unknown fields are ignored. An unrecognized `routing_mode`, including a non-string JSON value,
-falls back to `rules` without discarding a valid node selection or ingress pins.
+Unknown fields are ignored and an unknown `routing_mode` falls back to `rules`.
 The settings file is limited to 64 KiB. If the formatted JSON would exceed that limit, the CLI tries compact
 JSON. If it still does not fit, the CLI reports `SETTINGS_UNAVAILABLE` (exit 8) and keeps the previous file.
 For `mode`, `use`, `ingress pin` and `ingress auto`, the CLI checks the size, writes the replacement
