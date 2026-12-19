@@ -151,29 +151,14 @@ class PhoneMe extends StatelessWidget {
               // (guideline 3.1.1, #473); a plan bought elsewhere still works
               // in the app.
               if (externalPurchases)
-                _Row(
-                  icon: AppIcons.creditCard,
-                  title: s('planWeb'),
-                  web: true,
-                  onPress: () => _open('/dashboard/subscriptions'),
-                ),
-              _Row(
-                icon: AppIcons.megaphone,
-                title: s('helpWeb'),
-                web: true,
-                onPress: () => _open('/dashboard/tickets'),
-              ),
+                _WebRow(icon: AppIcons.creditCard, title: s('planWeb'), path: '/dashboard/subscriptions'),
+              _WebRow(icon: AppIcons.megaphone, title: s('helpWeb'), path: '/dashboard/tickets'),
               // The site's deletion page (signed out, it signs in first, then
               // comes back): it confirms again and deletes the account.
               // App Store and Play need it reachable from the app (#473).
-              _Row(
-                icon: AppIcons.userX,
-                title: s('deleteAccountWeb'),
-                web: true,
-                onPress: () => _open('/account/delete'),
-              ),
+              _WebRow(icon: AppIcons.userX, title: s('deleteAccountWeb'), path: '/account/delete'),
               if (!playDistribution)
-                _Row(icon: AppIcons.info, title: s('about'), web: true, onPress: () => _open('')),
+                _WebRow(icon: AppIcons.info, title: s('about'), path: ''),
               if (Updates.installs)
                 _Row(
                   icon: AppIcons.download,
@@ -206,17 +191,50 @@ class PhoneMe extends StatelessWidget {
       );
     },
   );
+}
 
-  /// The site's pages behind the ↗ rows, in the system browser for now (the
-  /// in-app browser and the one-time sign-in link come with the web pages,
-  /// #387), on the configured backend's site (#517).
-  void _open(String path) {
+/// The site pages use the configured backend (#517). Keep feedback with
+/// the row that was pressed even if the browser opens asynchronously.
+class _WebRow extends StatefulWidget {
+  const _WebRow({required this.icon, required this.title, required this.path});
+
+  final IconData icon;
+  final String title;
+  final String path;
+
+  @override
+  State<_WebRow> createState() => _WebRowState();
+}
+
+class _WebRowState extends State<_WebRow> {
+  bool _opening = false;
+  bool _failed = false;
+
+  Future<void> _open() async {
+    if (_opening) return;
+    _opening = true;
+    var opened = false;
     try {
-      unawaited(openUrl(rust.siteUrl(path: path)));
-    } catch (error) {
-      debugPrint('siteUrl: $error');
+      opened = await openUrl(rust.siteUrl(path: widget.path));
+    } catch (_) {
+      // A failed site lookup or platform call gets the same localized hint.
+    } finally {
+      _opening = false;
     }
+    if (mounted) setState(() => _failed = !opened);
   }
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    liveRegion: _failed,
+    child: _Row(
+      icon: widget.icon,
+      title: widget.title,
+      value: _failed ? S.current('webOpenFailed') : null,
+      web: true,
+      onPress: () => unawaited(_open()),
+    ),
+  );
 }
 
 String _name<T>(List<(T, String)> options, T value) =>
