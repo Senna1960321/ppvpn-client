@@ -1,4 +1,4 @@
-"""The desktop integration test builds the fixture from the test Go module."""
+"""Desktop integration and the memory harness build fixtures from the same Go module."""
 
 import os
 from pathlib import Path
@@ -20,14 +20,14 @@ class DesktopFixtureScope(unittest.TestCase):
                    "GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "head"}
             fixture = "test/fakenode/main.go"
             cases = [
-                (fixture, "desktop"),
-                ("test/go.mod", "desktop"),
-                ("test/go.sum", "desktop"),
-                ("test/fakenode/README.md", "none"),
-                ("test/perf/fakenode/main.go", "none"),
-                ("apps/flutter/lib/main.dart\n" + fixture, "all"),
+                (fixture, "desktop", False),
+                ("test/go.mod", "desktop", True),
+                ("test/go.sum", "desktop", True),
+                ("test/fakenode/README.md", "none", False),
+                ("test/perf/fakenode/main.go", "none", True),
+                ("apps/flutter/lib/main.dart\n" + fixture, "all", False),
             ]
-            for files, expected in cases:
+            for files, expected, memory in cases:
                 for runner in ("Windows", "macOS", "Linux", ""):
                     with self.subTest(files=files, runner=runner):
                         output = subprocess.check_output(
@@ -35,6 +35,7 @@ class DesktopFixtureScope(unittest.TestCase):
                             env={**env, "RUNNER_OS": runner, "CHANGED_FILES": files},
                         )
                         scope = dict(line.split("=", 1) for line in output.splitlines())
+                        self.assertEqual(scope["memory"], "true" if memory else "false")
                         desktop = expected == "desktop" and runner in ("Windows", "macOS")
                         self.assertEqual(scope["flutter"], "true" if desktop or expected == "all" else "false")
                         self.assertEqual(scope["android"], "true" if expected == "all" else "false")

@@ -50,9 +50,9 @@
 #         packs the tunnel host for its VpnService (#448), so ci.yml's
 #         android job builds and tests when either changed; the native
 #         updater tests also run for tools/desktop/ci/android-update-tests/.
-#   memory  the memory harness (ne-mem, tools/perf/{ne_mem,dhat_top}.py, test/perf/)
-#         or Cargo.lock (a sail upgrade): ci.yml's macos and linux jobs
-#         then build it in release and measure (#388).
+#   memory  the memory harness (ne-mem, tools/perf/{ne_mem,dhat_top}.py, test/perf/),
+#         test/go.mod, test/go.sum or Cargo.lock (a sail upgrade): ci.yml's
+#         macos and linux jobs then build it in release and measure (#388).
 # Every other event (workflow_dispatch, a new branch), a compare that fails,
 # or one with 300 files or more (the API's page limit) counts as changing
 # everything.
@@ -88,7 +88,7 @@ while IFS= read -r f; do
   esac
   case $f in
     Cargo.lock | crates/core-lab/src/bin/ne-mem.rs | tools/perf/ne_mem.py | tools/perf/dhat_top.py | \
-    test/perf/*) memory=true ;;
+    test/perf/* | test/go.mod | test/go.sum) memory=true ;;
   esac
   case $f in
     *.md) ;;
