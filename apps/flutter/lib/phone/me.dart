@@ -50,16 +50,19 @@ class PhoneMe extends StatelessWidget {
           PhoneCard(
             inset: 58,
             children: [
-              _Row(
-                icon: AppIcons.split,
-                title: s('routing'),
-                value: snapshot.routingMode == rust.UiRoutingMode.rules ? s('rules') : s('global'),
-                onPress: () => pushPhoneChoice<rust.UiRoutingMode>(
-                  context,
+              RoutingFeedback(
+                app: app,
+                child: _Row(
+                  icon: AppIcons.split,
                   title: s('routing'),
-                  options: [(rust.UiRoutingMode.rules, s('rules')), (rust.UiRoutingMode.global, s('global'))],
-                  value: snapshot.routingMode,
-                  onChanged: (mode) => unawaited(app.setRoutingMode(mode)),
+                  value: snapshot.routingMode == rust.UiRoutingMode.rules ? s('rules') : s('global'),
+                  onPress: () => pushPhoneChoice<rust.UiRoutingMode>(
+                    context,
+                    title: s('routing'),
+                    options: [(rust.UiRoutingMode.rules, s('rules')), (rust.UiRoutingMode.global, s('global'))],
+                    value: snapshot.routingMode,
+                    onChanged: (mode) => unawaited(app.setRoutingMode(mode)),
+                  ),
                 ),
               ),
               _Row(

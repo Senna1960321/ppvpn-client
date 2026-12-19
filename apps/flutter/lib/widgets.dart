@@ -390,6 +390,40 @@ class Segmented<T> extends StatelessWidget {
   }
 }
 
+/// The same routing setting is available on desktop and both phone tabs.
+class RoutingFeedback extends StatelessWidget {
+  const RoutingFeedback({super.key, required this.app, required this.child});
+
+  final AppState app;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: app.routingChangeFailed,
+    child: child,
+    builder: (context, failed, row) {
+      final t = Tokens.of(context);
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          row!,
+          if (failed)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  S.current('routingFailed'),
+                  style: t.note.copyWith(color: t.bad),
+                ),
+              ),
+            ),
+        ],
+      );
+    },
+  );
+}
+
 /// A card row at least 58 high: the icon tile, title and a one-line
 /// description, the control at its end; [divider] draws the hair above.
 class SettingRow extends StatelessWidget {

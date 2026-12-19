@@ -150,15 +150,18 @@ class _General extends StatelessWidget {
           ),
         ),
         const PreferenceSaveError(),
-        SettingRow(
-          icon: AppIcons.split,
-          title: s('routing'),
-          divider: true,
-          trailing: Segmented(
-            label: s('routing'),
-            options: [(rust.UiRoutingMode.rules, s('rules')), (rust.UiRoutingMode.global, s('global'))],
-            value: snapshot.routingMode,
-            onChanged: app.setRoutingMode,
+        RoutingFeedback(
+          app: app,
+          child: SettingRow(
+            icon: AppIcons.split,
+            title: s('routing'),
+            divider: true,
+            trailing: Segmented(
+              label: s('routing'),
+              options: [(rust.UiRoutingMode.rules, s('rules')), (rust.UiRoutingMode.global, s('global'))],
+              value: snapshot.routingMode,
+              onChanged: app.setRoutingMode,
+            ),
           ),
         ),
         const _LaunchAtLogin(),

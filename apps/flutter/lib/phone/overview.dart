@@ -677,21 +677,24 @@ class _NodeCard extends StatelessWidget {
           onPress: onNodes,
           end: node == null ? null : LatencyPill.ms(snapshot.latencyMs),
         ),
-        row(
-          key: const ValueKey('routing'),
-          label: s('routing'),
-          leading: const PhoneTile(icon: AppIcons.split, size: 28),
-          title: rules ? s('rules') : s('global'),
-          weight: FontWeight.w500,
-          onPress: () => pushPhoneChoice<rust.UiRoutingMode>(
-            context,
-            title: s('routing'),
-            options: [
-              (rust.UiRoutingMode.rules, s('rules')),
-              (rust.UiRoutingMode.global, s('global')),
-            ],
-            value: snapshot.routingMode,
-            onChanged: (mode) => unawaited(app.setRoutingMode(mode)),
+        RoutingFeedback(
+          app: app,
+          child: row(
+            key: const ValueKey('routing'),
+            label: s('routing'),
+            leading: const PhoneTile(icon: AppIcons.split, size: 28),
+            title: rules ? s('rules') : s('global'),
+            weight: FontWeight.w500,
+            onPress: () => pushPhoneChoice<rust.UiRoutingMode>(
+              context,
+              title: s('routing'),
+              options: [
+                (rust.UiRoutingMode.rules, s('rules')),
+                (rust.UiRoutingMode.global, s('global')),
+              ],
+              value: snapshot.routingMode,
+              onChanged: (mode) => unawaited(app.setRoutingMode(mode)),
+            ),
           ),
         ),
       ],

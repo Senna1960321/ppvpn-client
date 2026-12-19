@@ -141,6 +141,7 @@ class AppState with WidgetsBindingObserver {
     _teamSession.value++;
     teams.value = const [];
     teamRefresh.value = TeamRefresh.idle;
+    routingChangeFailed.value = false;
   }
 
   void _clearTraffic() {
@@ -559,8 +560,20 @@ class AppState with WidgetsBindingObserver {
     }
   }
 
-  Future<void> setRoutingMode(rust.UiRoutingMode mode) =>
-      _run(() => rust.setRoutingMode(mode: mode));
+  // The phone picker closes before the bridge answers. Keep feedback
+  // with the device setting, including across page changes.
+  final routingChangeFailed = ValueNotifier(false);
+  int _routingRequest = 0;
+
+  Future<void> setRoutingMode(rust.UiRoutingMode mode) async {
+    final request = ++_routingRequest;
+    final session = teamSession.value;
+    routingChangeFailed.value = false;
+    final saved = await _run(() => rust.setRoutingMode(mode: mode));
+    if (!_stopped && request == _routingRequest && session == teamSession.value) {
+      routingChangeFailed.value = !saved;
+    }
+  }
 
   final Map<String, String> _fixedPins = {};
   String? pinnedLine(String nodeId) =>
