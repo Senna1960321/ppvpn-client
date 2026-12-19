@@ -85,6 +85,18 @@ class _MessagesPageState extends State<MessagesPage> {
     super.dispose();
   }
 
+  void _markAll() {
+    // Activation can race a session reset, an empty refresh or another
+    // activation before the pending state has painted.
+    if (!_current || messages.pendingMarkAll.value != 0) return;
+    final latest = messages.view.value;
+    if (!latest.loaded || latest.items.isEmpty) return;
+    final unread = widget.app.fixed
+        ? latest.items.any((item) => !item.read)
+        : widget.app.snapshot.value.unread > 0;
+    if (unread) unawaited(messages.markAllRead());
+  }
+
   void _nearEnd() {
     if (_current && _scroll.hasClients && _scroll.position.extentAfter <= Tokens.loadMoreDistance) {
       unawaited(messages.loadMore());
@@ -198,6 +210,7 @@ class _MessagesPageState extends State<MessagesPage> {
                     scroll: _scroll,
                     messages: messages,
                     onOpen: _showId,
+                    onMarkAll: _markAll,
                   ),
                   if (open != null)
                     _Detail(
@@ -233,6 +246,7 @@ class _List extends StatelessWidget {
     required this.scroll,
     required this.messages,
     required this.onOpen,
+    required this.onMarkAll,
   });
 
   final MessagesView view;
@@ -240,6 +254,7 @@ class _List extends StatelessWidget {
   final ScrollController scroll;
   final MessagesState messages;
   final ValueChanged<int> onOpen;
+  final VoidCallback onMarkAll;
 
   @override
   Widget build(BuildContext context) {
@@ -281,24 +296,30 @@ class _List extends StatelessWidget {
           height: Tokens.messagesBarHeight,
           child: Row(
             children: [
-              Expanded(
-                child: Semantics(
-                  liveRegion: true,
-                  child: Text(
-                    unread > 0 ? s('unreadShort', {'n': '$unread'}) : s('allRead'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: t.sub,
+              if (unread > 0 || view.items.isNotEmpty)
+                Expanded(
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      unread > 0 ? s('unreadShort', {'n': '$unread'}) : s('allRead'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: t.sub,
+                    ),
                   ),
+                )
+              else
+                const Spacer(),
+              ValueListenableBuilder(
+                valueListenable: messages.pendingMarkAll,
+                builder: (context, pending, _) => Button(
+                  kind: ButtonKind.secondary,
+                  height: 28,
+                  fontSize: 12,
+                  icon: AppIcons.checkCheck,
+                  label: s('markAllRead'),
+                  onPress: pending == 0 && unread > 0 && view.loaded && view.items.isNotEmpty ? onMarkAll : null,
                 ),
-              ),
-              Button(
-                kind: ButtonKind.secondary,
-                height: 28,
-                fontSize: 12,
-                icon: AppIcons.checkCheck,
-                label: s('markAllRead'),
-                onPress: unread > 0 && view.loaded ? () => unawaited(messages.markAllRead()) : null,
               ),
             ],
           ),
