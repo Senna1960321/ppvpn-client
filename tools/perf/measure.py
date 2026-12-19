@@ -314,8 +314,21 @@ LOAD_BUSY = 85
 def share(pct, cpus):
     """pct (100 = one CPU) as a percentage of the CPUs given (a taskset
     list), or of one CPU when none was given."""
-    n = len(cpus.split(",")) if cpus else 1
-    return 100 * pct / (100 * n)
+    if not cpus:
+        return pct
+    # taskset has already accepted the list. Each CPU counts once even if
+    # listed explicitly as well as in a range (e.g. 0-6:2,4).
+    selected = set()
+    for item in cpus.split(","):
+        span, _, stride = item.partition(":")
+        first, _, last = span.partition("-")
+        selected.update(range(int(first), int(last or first) + 1, int(stride or 1)))
+    return pct / len(selected)
+
+
+def load_limited(args, engine_pct, load_pct, node_pct):
+    return (share(engine_pct, args.engine_cpus) < ENGINE_SPARE
+            and max(share(load_pct, args.load_cpus), share(node_pct, args.node_cpus)) >= LOAD_BUSY)
 
 
 def measure_tier_b(args, work, ports, env, name, binary, node_pid):
@@ -347,9 +360,7 @@ def measure_tier_b(args, work, ports, env, name, binary, node_pid):
                 row[f"{key}_mbit"] = round(result["bytes_received"] * 8 / result["elapsed_ms"] / 1000, 1)
                 row[f"{key}_engine_cpu_pct"], row[f"{key}_load_cpu_pct"], row[f"{key}_node_cpu_pct"] = \
                     engine_pct, load_pct, node_pct
-                row[f"{key}_load_limited"] = int(
-                    share(engine_pct, args.engine_cpus) < ENGINE_SPARE
-                    and max(share(load_pct, args.load_cpus), share(node_pct, args.node_cpus)) >= LOAD_BUSY)
+                row[f"{key}_load_limited"] = int(load_limited(args, engine_pct, load_pct, node_pct))
             if not light:
                 continue
             _, row[f"{node}.cpu100_pct"] = busy(engine, lambda: loadgen(
