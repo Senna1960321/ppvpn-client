@@ -145,4 +145,98 @@ void main() {
       });
     }
   }
+
+  void replace({bool account = false}) {
+    app.snapshot.value = UiSnapshot(
+      auth: UiAuth.signedIn,
+      accountName: account ? 'Second' : app.snapshot.value.accountName,
+      teamId: account ? app.snapshot.value.teamId : 'another',
+      selectedNodeId: active.id,
+      profile: UiProfile.ready,
+      profilePrevious: false,
+      phase: UiPhase.off,
+      standardReady: true,
+      unread: 0,
+      routingMode: UiRoutingMode.rules,
+      serviceInstalled: false,
+      connectionMode: UiConnectionMode.compatible,
+      canTakeOver: false,
+      suggestCompatible: false,
+      apiUnreachable: false,
+    );
+    app.nodes.value = sampleState().nodes.value.take(3).toList();
+  }
+
+  for (final account in [false, true]) {
+    testWidgets(
+      'desktop inspection resets on ${account ? "account" : "team"} replacement',
+      (tester) async {
+        await show(tester);
+        await tester.tap(row(target), kind: PointerDeviceKind.mouse);
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pumpAndSettle();
+        expect(tester.widget<Pressable>(row(target)).selected, isTrue);
+        replace(account: account);
+        await tester.pumpAndSettle();
+        expect(tester.widget<Pressable>(row(active)).selected, isTrue);
+        expect(tester.widget<Pressable>(row(target)).selected, isFalse);
+      },
+    );
+  }
+
+  testWidgets('an inspection waiting for a double-click cannot cross teams', (
+    tester,
+  ) async {
+    await show(tester);
+    await tester.tap(row(target), kind: PointerDeviceKind.mouse);
+    await tester.pump(const Duration(milliseconds: 80));
+    replace();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Pressable>(row(active)).selected, isTrue);
+    expect(api.requests, isEmpty);
+
+    await tester.tap(row(target), kind: PointerDeviceKind.mouse);
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Pressable>(row(target)).selected, isTrue);
+  });
+
+  for (final picker in [false, true]) {
+    for (final change in [
+      'account',
+      'team',
+      'repaint',
+      'removed',
+      'retained',
+    ]) {
+      testWidgets('desktop node activation after $change (picker=$picker)', (
+        tester,
+      ) async {
+        await show(tester, picker: picker);
+        final pos = tester.getCenter(picker ? item(target) : row(target));
+        if (!picker) {
+          await tester.tapAt(pos, kind: PointerDeviceKind.mouse);
+          await tester.pump(const Duration(milliseconds: 80));
+        }
+        final press = await tester.startGesture(
+          pos,
+          kind: PointerDeviceKind.mouse,
+        );
+        await tester.pump(const Duration(milliseconds: 48));
+        if (change == 'removed') {
+          app.nodes.value = [active, neighbor];
+        } else if (change == 'retained') {
+          app.nodes.value = List.of(app.nodes.value);
+        } else {
+          replace(account: change == 'account');
+        }
+        if (change == 'repaint') await tester.pump();
+        await press.up();
+        await tester.pumpAndSettle();
+        expect(api.requests, change == 'retained' ? [target.id] : isEmpty);
+      });
+    }
+  }
 }

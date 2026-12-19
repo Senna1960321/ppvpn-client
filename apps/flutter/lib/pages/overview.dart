@@ -743,9 +743,11 @@ class NodePicker extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    return ValueListenableBuilder(
-      valueListenable: app.nodes,
-      builder: (context, nodes, _) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([app.nodes, app.teamSession]),
+      builder: (context, _) {
+        final scope = app.nodeScope;
+        final nodes = app.nodes.value;
         final selected = app.nodeById(selectedId);
         return FPopoverMenu(
           maxHeight: 320,
@@ -756,7 +758,7 @@ class NodePicker extends StatelessWidget {
               children: [
                 for (final node in nodes)
                   FItem(
-                    key: ValueKey(node.id),
+                    key: ValueKey((scope, node.id)),
                     selected: node.id == selectedId,
                     prefix: Flag(countryCode: node.exitCountryCode),
                     title: NodeInlineName(node: node),
@@ -765,7 +767,9 @@ class NodePicker extends StatelessWidget {
                       builder: (context, latency, _) =>
                           LatencyPill(latency: latency[node.id]),
                     ),
-                    onPress: () => app.selectNode(node.id),
+                    onPress: () {
+                      if (app.hasNodeInScope(scope, node.id)) unawaited(app.selectNode(node.id));
+                    },
                   ),
               ],
             ),

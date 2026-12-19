@@ -45,6 +45,9 @@ enum WindowPage { messages, settings }
 
 enum TeamRefresh { idle, loading, failed }
 
+/// A node ID is only meaningful within its account session and team.
+typedef NodeScope = ({int session, String? team});
+
 class AppState with WidgetsBindingObserver {
   AppState(rust.UiSnapshot initial, {bool? useSystemVpn})
     : fixed = false,
@@ -462,6 +465,12 @@ class AppState with WidgetsBindingObserver {
       debugPrint('local_proxies: $error');
     }
   }
+
+  NodeScope get nodeScope => (session: teamSession.value, team: snapshot.value.teamId);
+
+  // A gesture may finish after the model changes but before the next frame.
+  bool hasNodeInScope(NodeScope scope, String id) =>
+      scope == nodeScope && nodeById(id) != null;
 
   rust.UiNode? nodeById(String? id) {
     for (final node in nodes.value) {

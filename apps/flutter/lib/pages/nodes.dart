@@ -31,7 +31,7 @@ enum _RefreshFeedback { none, done, failed }
 class _NodesPageState extends State<NodesPage> {
   rust.UiProbeMethod _method = rust.UiProbeMethod.icmp;
   rust.UiProbeMethod? _lastTestMethod;
-  String? _selectedRow;
+  ({NodeScope scope, String id})? _selectedRow;
   bool _testing = false;
   bool _refreshing = false;
   _RefreshFeedback _refreshFeedback = _RefreshFeedback.none;
@@ -78,18 +78,21 @@ class _NodesPageState extends State<NodesPage> {
     builder: (context, snapshot, _) {
       final limited = LimitedAccess.of(snapshot);
       if (limited != null) return limited;
-      return ValueListenableBuilder(
-        valueListenable: app.nodes,
-        builder: (context, nodes, _) {
-          // A refreshed profile can remove the inspected row. Follow the
-          // current node again, even if the removed ID later reappears.
-          if (_selectedRow != null && app.nodeById(_selectedRow) == null) {
+      return ListenableBuilder(
+        listenable: Listenable.merge([app.nodes, app.teamSession]),
+        builder: (context, _) {
+          final scope = app.nodeScope;
+          final nodes = app.nodes.value;
+          // A refresh may remove the inspected row. A new team or account
+          // may reuse the same ID. Follow the active node in either case.
+          final inspected = _selectedRow;
+          if (inspected != null && !app.hasNodeInScope(inspected.scope, inspected.id)) {
             _selectedRow = null;
           }
           if (nodes.isEmpty) {
             return LoadingNodes(snapshot: snapshot, onRetry: app.refreshNodes);
           }
-          final selectedRow = _selectedRow ?? snapshot.selectedNodeId;
+          final selectedRow = _selectedRow?.id ?? snapshot.selectedNodeId;
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -117,10 +120,11 @@ class _NodesPageState extends State<NodesPage> {
                   ),
                   child: _Table(
                     app: app,
+                    scope: scope,
                     nodes: nodes,
                     current: snapshot.selectedNodeId,
                     selected: selectedRow,
-                    onSelect: (id) => setState(() => _selectedRow = id),
+                    onSelect: (id) => setState(() => _selectedRow = (scope: scope, id: id)),
                   ),
                 ),
               ),
@@ -249,6 +253,7 @@ class _IcmpTimeoutHint extends StatelessWidget {
 class _Table extends StatelessWidget {
   const _Table({
     required this.app,
+    required this.scope,
     required this.nodes,
     required this.current,
     required this.selected,
@@ -256,6 +261,7 @@ class _Table extends StatelessWidget {
   });
 
   final AppState app;
+  final NodeScope scope;
   final List<rust.UiNode> nodes;
   final String? current;
   final String? selected;
@@ -319,12 +325,16 @@ class _Table extends StatelessWidget {
                 final isCurrent = node.id == current;
                 final isSelected = node.id == selected;
                 return Pressable(
-                  key: ValueKey(node.id),
+                  key: ValueKey((scope, node.id)),
                   radius: 0,
                   selected: isSelected,
                   label: nodeTitle(node),
-                  onPress: () => onSelect(node.id),
-                  onDoublePress: () => app.selectNode(node.id),
+                  onPress: () {
+                    if (app.hasNodeInScope(scope, node.id)) onSelect(node.id);
+                  },
+                  onDoublePress: () {
+                    if (app.hasNodeInScope(scope, node.id)) unawaited(app.selectNode(node.id));
+                  },
                   builder: (context, hovered) => AnimatedContainer(
                     duration: Tokens.motion(context, Tokens.motionFast),
                     curve: Tokens.motionFastCurve,
