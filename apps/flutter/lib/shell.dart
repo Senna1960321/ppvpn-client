@@ -161,6 +161,7 @@ class _ShellState extends State<Shell> {
                       _Page.messages => MessagesPage(
                         key: ValueKey(widget.app.messages.session.value),
                         app: widget.app,
+                        isSelected: () => _page == _Page.messages,
                       ),
                       _Page.settings => SettingsPage(app: widget.app),
                     },

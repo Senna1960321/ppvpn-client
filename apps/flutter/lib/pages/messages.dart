@@ -39,9 +39,12 @@ class InboxClickScope extends InheritedWidget {
 }
 
 class MessagesPage extends StatefulWidget {
-  const MessagesPage({super.key, required this.app});
+  const MessagesPage({super.key, required this.app, this.isSelected});
 
   final AppState app;
+
+  /// The shell changes its selection before the outgoing animation starts.
+  final bool Function()? isSelected;
 
   @override
   State<MessagesPage> createState() => _MessagesPageState();
@@ -128,15 +131,15 @@ class _MessagesPageState extends State<MessagesPage> {
     _push = null;
   });
 
-  void _onOpenRequest() {
-    if (context.getInheritedWidgetOfExactType<InboxClickScope>()?.active == false) return;
-    unawaited(_openRequested());
-  }
+  bool get _acceptsClick =>
+      _current && context.getInheritedWidgetOfExactType<InboxClickScope>()?.active != false;
+
+  void _onOpenRequest() => unawaited(_openRequested());
 
   /// A notification click's message: found in the list (loading pages as
   /// needed), else its push, read-only.
   Future<void> _openRequested() async {
-    if (!_current) return;
+    if (!_acceptsClick) return;
     final request = messages.takeOpen();
     if (request == null) return;
     final click = messages.openRequests.value;
@@ -145,7 +148,10 @@ class _MessagesPageState extends State<MessagesPage> {
     final index = id == null ? null : await messages.locate(id);
     // A later notification or manual navigation (including Back) owns
     // both the visible detail and the read action performed by _show.
-    if (!_current || click != messages.openRequests.value || navigation != _navigation) return;
+    if (!_acceptsClick || click != messages.openRequests.value || navigation != _navigation) return;
+    // A lookup can also finish after a page change but before the first
+    // frame of the fade. Synchronous broadcasts have no lookup to cancel.
+    if (id != null && widget.isSelected?.call() == false) return;
     if (index != null) {
       _show(index);
     } else {

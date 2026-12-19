@@ -9,7 +9,9 @@ import 'package:ppvpn_flutter/messages_state.dart';
 import 'package:ppvpn_flutter/pages/messages.dart';
 import 'package:ppvpn_flutter/src/rust/api.dart';
 import 'package:ppvpn_flutter/src/rust/frb_generated.dart';
+import 'package:ppvpn_flutter/sample.dart';
 import 'package:ppvpn_flutter/strings.dart';
+import 'package:ppvpn_flutter/theme.dart';
 
 const _signedIn = UiSnapshot(
   auth: UiAuth.signedIn,
@@ -66,6 +68,50 @@ class _Inbox implements RustLibApi {
 }
 
 void main() {
+  for (final delay in [null, 0, 20, 400]) {
+    final when = delay == null ? 'active' : '${delay}ms after leaving Messages';
+    testWidgets('desktop lookup completing $when', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = Tokens.windowSize;
+      addTearDown(tester.view.reset);
+      final api = _Inbox();
+      RustLib.initMock(api: api);
+      final app = AppState(_signedIn);
+      final previous = samplePage;
+      samplePage = 'messages';
+      addTearDown(() {
+        samplePage = previous;
+        app.stop();
+        RustLib.dispose();
+      });
+      app.messages.view.value = MessagesView(
+        items: [_item(1), _item(2)],
+        total: 2,
+        loaded: true,
+      );
+      await tester.pumpWidget(PrototypeApp(app: app));
+      await tester.pump(const Duration(milliseconds: 400));
+      app.messages.requestOpen((messageId: 2, push: null));
+      if (delay != null) {
+        app.showPage(WindowPage.settings);
+        if (delay > 0) {
+          await tester.pump();
+          await tester.pump(Duration(milliseconds: delay));
+        }
+      }
+      api.page.complete(UiMessagePage(items: [_item(1), _item(2)], total: 2));
+      await tester.pumpAndSettle();
+      expect(api.marked, delay == null ? [2] : isEmpty);
+      expect(app.messages.view.value.items.last.read, delay == null);
+      if (delay != null) {
+        app.messages.requestOpen((messageId: 1, push: null));
+        app.showPage(WindowPage.messages);
+        await tester.pumpAndSettle();
+        expect(api.marked, [1]);
+      }
+    });
+  }
+
   for (final action in ['open', 'mark read', 'link']) {
     for (final timing in ['same row', 'before rebuild', 'after rebuild']) {
       final replace = timing != 'same row';
