@@ -95,7 +95,7 @@ function Write-Utf8NoBom([string] $Path, [string] $Text) {
   [System.IO.File]::WriteAllText($Path, $Text, [System.Text.UTF8Encoding]::new($false))
 }
 
-$repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..\..")).Path
 $flutterDir = Join-Path $repo "apps\flutter"
 # The installer script and its assets.
 $windowsDir = Join-Path $flutterDir "packaging\windows"
@@ -121,7 +121,7 @@ if (-not $ServiceOnly) {
 # --- 1. version ------------------------------------------------------------------
 $version = $env:PPVPN_VERSION
 if (-not $version) {
-  $cargoToml = Get-Content -Raw (Join-Path $repo "Cargo.toml")
+  $cargoToml = Get-Content -Raw -LiteralPath (Join-Path $repo "Cargo.toml")
   if ($cargoToml -notmatch '(?ms)^\[workspace\.package\][^\[]*?^version = "([^"]+)"') {
     throw "no [workspace.package] version in Cargo.toml"
   }
@@ -177,7 +177,7 @@ $serviceBins = @("ppvpn-service", "ppvpn-service-install", "ppvpn-service-uninst
 $serviceRecord = "allow-unsigned-client.txt"
 # A packaging-only job gets both artifacts from earlier jobs and needs no Cargo.
 if (-not $ServiceDir) {
-  Push-Location $repo
+  Push-Location -LiteralPath $repo
   try {
     $metadata = Invoke-Native "cargo" @("metadata", "--locked", "--no-deps", "--format-version", "1") | ConvertFrom-Json
     $cargoTargetDir = $metadata.target_directory
@@ -200,7 +200,7 @@ if ($ServiceDir) {
   Write-Host "==> cargo build ppvpn-service ($target)"
   # Version resource of ppvpn-service*.exe (crates/service/build.rs), the same as ppvpn.exe.
   $env:PPVPN_BUILD_VERSION = $buildVersion
-  Push-Location $repo
+  Push-Location -LiteralPath $repo
   try {
     Invoke-Native "cargo" @("build", "--locked", "-p", "ppvpn-service", "--profile", "service", "--target", $target)
   } finally {
@@ -236,12 +236,18 @@ if (($msixIdentityName -and -not $msixPublisher) -or (-not $msixIdentityName -an
 }
 
 # --- 4. stage ------------------------------------------------------------------------
-Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $work) {
+  Remove-Item -LiteralPath $work -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 Write-Host "==> staging $Bundle"
-Copy-Item -Path (Join-Path $Bundle "*") -Destination $stage -Recurse
+# Keep the exact bundle whose executable we checked. A -Path wildcard
+# would also interpret brackets in the directory name as a pattern.
+Get-ChildItem -LiteralPath $Bundle | ForEach-Object {
+  Copy-Item -LiteralPath $_.FullName -Destination $stage -Recurse
+}
 # Not -Include: Windows PowerShell ignores it with -LiteralPath and lists every file.
 Get-ChildItem -LiteralPath $stage -Recurse -File |
   Where-Object { $_.Extension -in @(".pdb", ".lib", ".exp", ".ilk") } | Remove-Item -Force
@@ -367,7 +373,7 @@ if ($msixIdentityName -and ($signing -or $TestSparseMsix)) {
       -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
     try {
       Invoke-Native $signtool @("sign", "/fd", "SHA256", "/sha1", $cert.Thumbprint, $msixPath)
-      $cerOut = Join-Path (Resolve-Path $OutDir).Path "ppvpn-ci-sparse-test.cer"
+      $cerOut = Join-Path (Resolve-Path -LiteralPath $OutDir).Path "ppvpn-ci-sparse-test.cer"
       Export-Certificate -Cert $cert -FilePath $cerOut -Force | Out-Null
       Write-Host "exported CI sparse test cert: $cerOut"
     } finally {
@@ -385,7 +391,7 @@ $license = Join-Path $repo "LICENSE"
 Write-Utf8NoBom (Join-Path $stage "LICENSE.txt") (((Get-Content -Raw -LiteralPath $license) -replace "`r?`n", "`r`n"))
 
 # --- 6. install-files.txt (the next upgrade removes what it lists), makensis ------------
-$stageRoot = (Resolve-Path $stage).Path.TrimEnd('\') + '\'
+$stageRoot = (Resolve-Path -LiteralPath $stage).Path.TrimEnd('\') + '\'
 $files = Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object { $_.FullName.Substring($stageRoot.Length) }
 $dirs = Get-ChildItem -LiteralPath $stage -Recurse -Directory |
   ForEach-Object { $_.FullName.Substring($stageRoot.Length) + '\' } |
@@ -404,7 +410,7 @@ if (-not $Makensis) {
 }
 if (-not $Makensis) { throw "makensis.exe not found (install NSIS 3.08+ or pass -Makensis)" }
 
-$installer = Join-Path (Resolve-Path $OutDir).Path $installerName
+$installer = Join-Path (Resolve-Path -LiteralPath $OutDir).Path $installerName
 Remove-Item -LiteralPath $installer -ErrorAction SilentlyContinue
 $defines = @(
   "!define VERSION `"$version`"",
@@ -483,7 +489,7 @@ if ($edSignature) { $meta.ed_signature = $edSignature }
 $meta.min_os = "10.0.17763"
 $meta.installer_arguments = "/S"
 $meta.published_at = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", [Globalization.CultureInfo]::InvariantCulture)
-$metaFile = Join-Path (Resolve-Path $OutDir).Path "release-meta-windows-x64.json"
+$metaFile = Join-Path (Resolve-Path -LiteralPath $OutDir).Path "release-meta-windows-x64.json"
 Write-Utf8NoBom $metaFile (($meta | ConvertTo-Json) + "`n")
 Write-Host "metadata:  $metaFile"
-Get-Content -Raw $metaFile | Write-Host
+Get-Content -Raw -LiteralPath $metaFile | Write-Host
