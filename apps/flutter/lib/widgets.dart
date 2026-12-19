@@ -812,11 +812,14 @@ class _CopyButtonState extends State<CopyButton> {
   Timer? _reset;
   int _request = 0;
   bool _failed = false;
+  Key _target = UniqueKey();
 
   @override
   void didUpdateWidget(CopyButton oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.text != widget.text) {
+      // Cancel a held pointer without putting the payload into a widget key.
+      _target = UniqueKey();
       _request++;
       _reset?.cancel();
     }
@@ -848,6 +851,7 @@ class _CopyButtonState extends State<CopyButton> {
   Widget build(BuildContext context) {
     final feedback = _reset?.isActive ?? false;
     return Button(
+      gestureKey: _target,
       kind: widget.kind,
       height: widget.height,
       fontSize: 12,
