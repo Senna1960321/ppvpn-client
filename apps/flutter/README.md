@@ -164,7 +164,11 @@ its updater test harness changes. `scripts/ci-build.sh` does the following:
 1. for platform builds, generates a fresh runner template in a temporary
    directory on each build. It copies the selected platform into the app,
    overlays `runner/<os>/`, gives it the native apps' identity (above),
-   and keeps the window hidden until `main.dart` shows it on Windows;
+   and keeps the window hidden until `main.dart` shows it on Windows.
+   Android records copied app Kotlin sources in `android/.ppvpn-kotlin.json`.
+   A later build removes a source dropped from the overlay only if its
+   generated copy still matches the recorded contents. Review warnings for
+   local edits or files left by builds predating the manifest.
 2. generates the bridge glue (`flutter_rust_bridge_codegen generate`);
 3. analyses the Dart code and, when `FLUTTER_TARGET=checks`, runs the host
    `checks/` tests and exits without building a native runner (both are skipped

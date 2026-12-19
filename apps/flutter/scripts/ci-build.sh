@@ -139,6 +139,9 @@ if [ "$os" != checks ]; then
   # package).
   if [ -d "runner/$os" ]; then
     cp -R "runner/$os/." "$os/"
+    if [ "$os" = android ]; then
+      python3 scripts/retire-android-kotlin.py
+    fi
   fi
 fi
 flutter pub get --enforce-lockfile
