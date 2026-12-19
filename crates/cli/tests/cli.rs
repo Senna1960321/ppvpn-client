@@ -407,6 +407,49 @@ fn mode_defaults_to_rules_and_persists() {
 }
 
 #[test]
+fn an_unknown_mode_does_not_block_reading_or_editing_otherwise_valid_settings() {
+    let home = Home::new();
+    let path = ppvpn_cli::paths::Paths::resolve(&home.env())
+        .unwrap()
+        .settings;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    for mode in [
+        "false",
+        "9",
+        "[]",
+        r#"{"future":1}"#,
+        "null",
+        r#""unknown""#,
+    ] {
+        let input = format!(
+            r#"{{"routing_mode":{mode},"selected_node_id":"a","ingress_pins":{{"a":"b"}}}}"#
+        );
+        std::fs::write(&path, &input).unwrap();
+        let read = home.run(&["--json", "mode"]);
+        assert_eq!(read.code, 0, "{mode}: {}", read.stdout);
+        assert_eq!(read.json()["routing_mode"], "rules");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+        let edit = home.run(&["--json", "mode", "global"]);
+        assert_eq!(edit.code, 0, "{mode}: {}", edit.stdout);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["routing_mode"], "global");
+        assert_eq!(saved["selected_node_id"], "a");
+        assert_eq!(saved["ingress_pins"]["a"], "b");
+    }
+
+    for invalid in [
+        r#"{"routing_mode":}"#,
+        r#"{"routing_mode":9,"ingress_pins":[1]}"#,
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        assert_eq!(home.run(&["mode", "global"]).code, 8);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+    }
+}
+
+#[test]
 fn a_mode_edit_must_not_make_the_next_settings_read_fail() {
     use ppvpn_cli::settings::{RoutingMode, Settings};
 

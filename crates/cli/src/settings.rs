@@ -54,9 +54,11 @@ pub struct Settings {
 fn lenient_mode<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<RoutingMode, D::Error> {
-    let value = Option::<String>::deserialize(d)?;
+    // Only this field is forward-compatible. Consume an unknown JSON
+    // value without relaxing validation of the selection or ingress pins.
+    let value = serde_json::Value::deserialize(d)?;
     Ok(value
-        .as_deref()
+        .as_str()
         .and_then(RoutingMode::parse)
         .unwrap_or_default())
 }

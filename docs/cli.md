@@ -238,7 +238,8 @@ apply ([host integration](host-integration.md), section 4.1):
 }
 ```
 
-Unknown fields are ignored and an unknown `routing_mode` falls back to `rules`.
+Unknown fields are ignored. An unrecognized `routing_mode`, including a non-string JSON value,
+falls back to `rules` without discarding a valid node selection or ingress pins.
 The settings file is limited to 64 KiB. If the formatted JSON would exceed that limit, the CLI tries compact
 JSON. If it still does not fit, the CLI reports `SETTINGS_UNAVAILABLE` (exit 8) and keeps the previous file.
 For `mode`, `use`, `ingress pin` and `ingress auto`, the CLI checks the size, writes the replacement
