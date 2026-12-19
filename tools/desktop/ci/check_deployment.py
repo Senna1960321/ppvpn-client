@@ -44,7 +44,24 @@ def object_order(key, path):
     return release_order({"version": version, "build": build})
 
 
+def check_site(site):
+    """Stable and the retired dev feeds both describe the stable artifact."""
+    key = "desktop/channels/stable.json"
+    try:
+        release = object_order(key, site / key)
+        for channel in ("stable", "dev"):
+            for feed in (site / "desktop" / channel).glob("appcast-*.xml"):
+                key = feed.relative_to(site).as_posix()
+                if object_order(key, feed) != release:
+                    sys.exit(f"{key}: version does not match desktop/channels/stable.json")
+    except (OSError, ValueError, ET.ParseError) as error:
+        sys.exit(f"{key}: cannot read local deployment version: {error}")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--site"]:
+        check_site(Path(sys.argv[2]))
+        sys.exit(0)
     key, candidate, current = sys.argv[1:]
     try:
         new = object_order(key, candidate)

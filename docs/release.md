@@ -125,6 +125,9 @@ Azure Artifact Signing 给程序、安装包和卸载程序签 Authenticode（#4
 
 ## 更新站点（R2）
 
+生成上传计划、演练和部署时，先核对本地站点中所有 stable 和旧 dev appcast 的版本号及构建号，
+确保它们与 stable 桌面频道指针一致。显式回退时也会做这项检查。
+
 单独重跑部署作业时，先前构建的 artifact 可能已经过期。更新站点和官网下载两个上传脚本在写入前及
 `--check` 演练时，都会重新读取各自桶内将被更新的指针和 appcast。桌面频道指针、stable 及旧 dev 地址的
 appcast 和各平台下载指针按版本号各段再按构建号比较，Android 按 `version_code` 比较。

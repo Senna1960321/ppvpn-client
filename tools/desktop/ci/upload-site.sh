@@ -81,6 +81,9 @@ done | sort -t $'\t' -k1,1n -k2,2 >"$PLAN"
 [[ -s "$PLAN" ]] || die "$SITE is empty"
 grep -q $'^6\tdesktop/channels/stable.json$' "$PLAN" || die "$SITE has no desktop/channels/stable.json"
 
+# The remote ordering checks cannot detect a mixed local artifact on first upload.
+python3 "$(dirname "$0")/check_deployment.py" --site "$SITE"
+
 while IFS=$'\t' read -r t path; do
   cache="$MUTABLE_CACHE"
   [[ "$t" == 1 ]] && cache="$IMMUTABLE_CACHE"

@@ -112,6 +112,20 @@ class UploadSite(unittest.TestCase):
         self.assertEqual(puts[0]["--cache-control"], "public, max-age=31536000, immutable")
         self.assertTrue(all(p["--cache-control"] == "no-cache" for p in puts[1:]))
 
+    def test_local_appcast_must_match_stable_pointer_even_for_a_first_upload(self):
+        for channel in ("stable", "dev"):
+            feed = self.site / APPCAST.replace("stable", channel)
+            feed.parent.mkdir(parents=True)
+            for version in ("0.4.0.1233", "0.5.0.1234"):
+                feed.write_bytes(appcast(version))
+                for args in (("--plan",), ("--check",), ()):
+                    with self.subTest(channel=channel, version=version, args=args):
+                        result = self.run_script(*args, ALLOW_DOWNGRADE="true")
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(feed.name, result.stderr)
+                        self.assertEqual(self.calls("put-object"), [])
+            feed.unlink()
+
     def test_stale_site_artifact_stops_before_writing(self):
         self.existing(b'{"version":"0.10.0","build":1}', key=POINTER)
         for args in ((), ("--check",)):
