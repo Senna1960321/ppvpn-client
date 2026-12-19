@@ -253,13 +253,37 @@ class _StatusPillState extends State<_StatusPill>
   late final AnimationController _breath = AnimationController(
     vsync: this,
     duration: Tokens.pulseHalf,
-  )..repeat(reverse: true);
+  );
   late final Animation<double> _opacity = _breath.drive(
     Tween(
       begin: 1.0,
       end: Tokens.pulseLow,
     ).chain(CurveTween(curve: Curves.easeInOut)),
   );
+
+  bool get _breathing =>
+      widget.snapshot.phase == rust.UiPhase.connected &&
+      !MediaQuery.disableAnimationsOf(context);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncPulse();
+  }
+
+  @override
+  void didUpdateWidget(_StatusPill oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncPulse();
+  }
+
+  void _syncPulse() {
+    if (_breathing) {
+      if (!_breath.isAnimating) unawaited(_breath.repeat(reverse: true));
+    } else if (_breath.isAnimating) {
+      _breath.reset();
+    }
+  }
 
   @override
   void dispose() {
@@ -284,9 +308,6 @@ class _StatusPillState extends State<_StatusPill>
         ],
       ),
     );
-    final breathing =
-        phase == rust.UiPhase.connected &&
-        !MediaQuery.disableAnimationsOf(context);
     return Semantics(
       liveRegion: true,
       header: true,
@@ -304,7 +325,7 @@ class _StatusPillState extends State<_StatusPill>
           children: [
             if (busy)
               Spinner(color: tone, size: 10)
-            else if (breathing)
+            else if (_breathing)
               FadeTransition(opacity: _opacity, child: dot)
             else
               dot,
