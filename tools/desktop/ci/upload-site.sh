@@ -86,6 +86,8 @@ while IFS=$'\t' read -r t path; do
   [[ "$t" == 1 ]] && cache="$IMMUTABLE_CACHE"
   printf '%s  %-44s %s\n' "$t" "$cache" "$path"
 done <"$PLAN"
+# Recheck the downloaded artifact, including --plan and explicit rollbacks.
+python3 "$(dirname "$0")/check_site_assets.py" "$SITE" <"$PLAN"
 [[ "$PLAN_ONLY" == 0 ]] || exit 0
 
 : "${R2_ACCOUNT_ID:?R2_ACCOUNT_ID (the variable R2_ACCOUNT_ID) is not set}"

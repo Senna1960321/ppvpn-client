@@ -174,6 +174,10 @@ max-age=31536000, immutable`，其余 `no-cache`；bucket 里已有、内容不�
 `DESKTOP_SITE_BASE`（仓库变量，`https://pkg.peakpassvpn.com`）保持不变。不再需要 GitHub Pages 和
 `github-pages` 环境。
 
+上传脚本在生成计划、演练和正式部署时都会根据频道指针重新核对本地站点中安装包的上传路径、大小和 SHA-256。
+检查包括 macOS 的 DMG 和签名 PKG、Windows 安装程序，以及发布中可选的 Android APK。
+从外部 release 地址下载的桌面安装包无需放进站点。即使是显式回退，站点缺包或包内容不符也会在访问存储桶前中止。
+
 演练（`rehearsal`，在 main 上的 stable 运行）照常构建、签名、出草稿 Release，按本次的文件构建站点，作为
 artifact `site` 保留三天，并在日志里打出上传的顺序和缓存设置（`upload-site.sh --plan`）。审批之后，
 `site-check` 在 `desktop-release-stable` 里带着 R2 的密钥只读地核对一遍（`upload-site.sh --check`）：

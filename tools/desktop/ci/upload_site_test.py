@@ -1,5 +1,6 @@
 """Run the real site uploader against a fake S3 bucket; no network is used."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,13 +8,15 @@ import subprocess
 import tempfile
 import unittest
 
+import android_release
+import update_site as site
+from update_site_test import DOWNLOAD, FILES, SITE, package_name, release
+
 
 SCRIPT = Path(__file__).with_name("upload-site.sh")
 APK = "android/stable/0.4.0/1234/PPVPN-0.4.0-1234-android.apk"
 FEED = "android/stable/latest.json"
 POINTER = "desktop/channels/stable.json"
-SITE_VERSION = b'{"version":"0.4.0","build":1234}'
-APK_VERSION = b'{"version":"0.4.0","version_code":1234}'
 APPCAST = "desktop/stable/appcast-macos-arm64.xml"
 AWS = r'''#!/usr/bin/env python3
 import hashlib, json, os, pathlib, shutil, sys
@@ -65,8 +68,16 @@ class UploadSite(unittest.TestCase):
         self.site, self.bucket, bins = root / "site", root / "bucket", root / "bin"
         for path in (self.site, self.bucket / "objects", bins):
             path.mkdir(parents=True)
-        for relative, data in ((APK, b"verified APK bytes"), (FEED, APK_VERSION),
-                               (POINTER, SITE_VERSION)):
+        self.assets = root / "assets"
+        self.assets.mkdir()
+        release(self.assets, packages="signed")
+        desktop = site.build_pointer(site.load_release(self.assets), "v0.4.0", "stable", DOWNLOAD, SITE)
+        self.pointer = json.dumps(desktop).encode()
+        apk = b"verified APK bytes"
+        android = dict(schema=1, distribution="apk", package=android_release.PACKAGE, version="0.4.0",
+                       version_code=1234, length=len(apk), sha256=hashlib.sha256(apk).hexdigest(),
+                       signer_sha256="ab" * 32, file=Path(APK).name, url=f"{SITE}/{APK}")
+        for relative, data in ((APK, apk), (FEED, json.dumps(android).encode()), (POINTER, self.pointer)):
             path = self.site / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
@@ -123,7 +134,7 @@ class UploadSite(unittest.TestCase):
 
         result = self.run_script(ALLOW_DOWNGRADE="true")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.bucket / "objects" / POINTER).read_bytes(), SITE_VERSION)
+        self.assertEqual((self.bucket / "objects" / POINTER).read_bytes(), self.pointer)
 
     def test_partial_upload_can_leave_a_newer_appcast_without_a_pointer(self):
         feed = self.site / APPCAST
@@ -136,7 +147,7 @@ class UploadSite(unittest.TestCase):
         self.assertEqual(self.calls("put-object"), [])
 
         feed.write_bytes(appcast("0.4.0.1235"))
-        (self.site / POINTER).write_bytes(b'{"version":"0.4.0","build":1235}')
+        (self.site / POINTER).write_text(json.dumps(dict(json.loads(self.pointer), build=1235)))
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -148,7 +159,7 @@ class UploadSite(unittest.TestCase):
             path = self.site / key
             path.parent.mkdir(parents=True)
             path.write_bytes(old)
-        self.existing(SITE_VERSION, key=POINTER)
+        self.existing(self.pointer, key=POINTER)
         self.existing(old, key=APPCAST)
         live = self.existing(new, key=retired)
 
@@ -177,6 +188,57 @@ class UploadSite(unittest.TestCase):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(apk.read_text())["version_code"], 1235)
+
+    def build_desktop_site(self):
+        (self.site / FEED).unlink()
+        (self.site / APK).unlink()
+        site.build(self.assets, "v0.4.0", "stable", DOWNLOAD, SITE, self.site, installers_on_site=True)
+
+    def test_missing_local_installer_stops_every_mode_before_bucket_access(self):
+        self.build_desktop_site()
+        for name in (FILES["windows-x64"], FILES["macos-x64"], package_name("macos-arm64")):
+            package = next(self.site.rglob(name))
+            content = package.read_bytes()
+            package.unlink()
+            for args in (("--plan",), ("--check",), ()):
+                with self.subTest(name=name, args=args):
+                    result = self.run_script(*args, ALLOW_DOWNGRADE="true")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(name, result.stderr)
+                    self.assertEqual(self.calls("list-objects-v2"), [])
+                    self.assertEqual(self.calls("put-object"), [])
+            package.write_bytes(content)
+
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(POINTER, self.bucket_keys())
+
+    def test_same_size_damage_to_a_new_package_stops_upload(self):
+        self.build_desktop_site()
+        package = next(self.site.rglob(package_name("macos-arm64")))
+        package.write_bytes(b"x" * package.stat().st_size)
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(package.name, result.stderr)
+        self.assertEqual(self.calls("put-object"), [])
+
+    def test_local_apk_must_be_intact_and_in_the_upload_plan(self):
+        path = self.site / APK
+        data = path.read_bytes()
+        for state in ("short", "missing", "symlink"):
+            with self.subTest(state=state):
+                if state == "short":
+                    path.write_bytes(data[:-1])
+                elif state == "missing":
+                    path.unlink()
+                else:
+                    original = self.assets / path.name
+                    original.write_bytes(data)
+                    path.symlink_to(original)
+                result = self.run_script()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(path.name, result.stderr)
+                self.assertEqual(self.calls("put-object"), [])
 
     def test_unreadable_live_pointer_stops_upload(self):
         self.existing(b"bad json", key=POINTER)
@@ -213,7 +275,7 @@ class UploadSite(unittest.TestCase):
             "android/stable/0.3.9/1200/PPVPN-0.3.9-1200-android.apk",
             "desktop/stable/0.7.7/380/PPVPN-0.7.7-macos-arm64.dmg",
         ]
-        self.existing(SITE_VERSION, key=POINTER)
+        self.existing(self.pointer, key=POINTER)
         for key in kept_historical:
             self.existing(f"legacy {key}".encode(), key=key)
 
@@ -221,13 +283,13 @@ class UploadSite(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls("delete-object"), [])
         self.assertEqual(self.bucket_keys(), sorted([APK, FEED, POINTER, *kept_historical]))
-        self.assertEqual((self.bucket / "objects" / POINTER).read_bytes(), SITE_VERSION)
+        self.assertEqual((self.bucket / "objects" / POINTER).read_bytes(), self.pointer)
         for key in kept_historical:
             self.assertEqual((self.bucket / "objects" / key).read_bytes(), f"legacy {key}".encode())
         self.assertIn("uploaded 3 files to site, kept 0 already there", result.stdout)
 
     def test_check_and_plan_write_nothing(self):
-        self.existing(SITE_VERSION, key=POINTER)
+        self.existing(self.pointer, key=POINTER)
 
         plan = self.run_script("--plan", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="")
         self.assertEqual(plan.returncode, 0, plan.stderr)
