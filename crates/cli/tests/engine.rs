@@ -736,3 +736,62 @@ fn unavailable_temporary_storage_leaves_live_and_saved_choices_unchanged() {
     assert_eq!(status["selected_node_id"], TOKYO);
     assert!(status["nodes"][0]["pinned_endpoint_key"].is_null());
 }
+
+#[test]
+fn expired_mode_change_reserves_room_for_the_new_mode_when_selection_resets() {
+    check_expired_reset("rules", "global", None);
+}
+
+#[test]
+fn expired_mode_change_preserves_a_default_that_fits_with_the_new_mode() {
+    check_expired_reset("global", "rules", Some(TOKYO));
+}
+
+fn check_expired_reset(previous: &str, requested: &str, expected: Option<&str>) {
+    let session = Session::new();
+    // Compact JSON is exactly 64 KiB with the default ID and "rules".
+    // The same replacement would exceed the limit by one byte with requested.
+    let (profile, mut settings) = profile_with_pins(61);
+    settings.selected_node_id = Some(TOKYO.to_owned());
+    assert_eq!(serde_json::to_vec(&settings).unwrap().len(), 64 * 1024);
+    settings.routing_mode = ppvpn_cli::settings::RoutingMode::parse(previous).unwrap();
+    settings.selected_node_id = Some("old".into());
+    let mut initial = profile.clone();
+    let mut retired = initial["nodes"][1].clone();
+    retired["id"] = json!("old");
+    retired["ingresses"][0]["endpoint_key"] = json!("old-key");
+    initial["nodes"].as_array_mut().unwrap().push(retired);
+    initial["generated_at"] = json!(rfc3339(now() - 60));
+    let expires = now() + 4;
+    initial["expires_at"] = json!(rfc3339(expires));
+    session.write_profile(&initial);
+    let path = session.paths().settings;
+    settings.save(&path).unwrap();
+    assert_eq!(session.ok(&["start"])["selected_node_id"], "old");
+
+    let mut renewed = profile;
+    renewed["revision"] = json!("2026-09-29T00:00:00Z#2");
+    session.write_profile(&renewed);
+    while now() <= expires {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let (code, report) = session.run(&["mode", requested]);
+    let status = session.ok(&["status"]);
+    let saved = ppvpn_cli::settings::Settings::load(&path).unwrap();
+    assert_eq!(
+        code,
+        0,
+        "{report}, live {}, saved {}",
+        status["routing_mode"],
+        saved.routing_mode.as_str()
+    );
+    assert_eq!(report["applied"], true);
+    assert_eq!(status["routing_mode"], requested);
+    assert_eq!(status["selected_node_id"], TOKYO);
+    assert_eq!(saved.routing_mode.as_str(), requested);
+    assert_eq!(saved.selected_node_id.as_deref(), expected);
+    assert_eq!(saved.ingress_pins, settings.ingress_pins);
+    let restarted = session.ok(&["start"]);
+    assert_eq!(restarted["routing_mode"], requested);
+    assert_eq!(restarted["selected_node_id"], TOKYO);
+}

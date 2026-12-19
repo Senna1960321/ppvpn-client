@@ -179,11 +179,14 @@ fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer)
             runtime()?.block_on(async {
                 let profile = load_profile(env, hooks, &config).await?;
                 let request = apply_request(profile, &settings, &config);
-                apply_and_start(&Client::new(&paths)?, request, &paths, &mut warnings).await?;
-                // The new profile may have cleared pins or reset a selection.
-                let mut refreshed = Settings::load(&paths.settings)?;
-                refreshed.routing_mode = mode;
-                refreshed.save(&paths.settings)?;
+                apply_and_start(
+                    &Client::new(&paths)?,
+                    request,
+                    &paths,
+                    &mut warnings,
+                    Some(mode),
+                )
+                .await?;
                 Ok(true)
             })
         }
@@ -329,9 +332,15 @@ async fn apply_and_start(
     request: ppvpn_core::ApplyRequest,
     paths: &Paths,
     warnings: &mut Vec<String>,
+    pending_mode: Option<RoutingMode>,
 ) -> Result<Value> {
     let result = client.call(Call::Apply(request)).await?;
     let mut settings = Settings::load(&paths.settings)?;
+    // Fit the automatic replacement against the mode being applied. The
+    // saved mode can be one byte shorter or longer at the 64 KiB limit.
+    if let Some(mode) = pending_mode {
+        settings.routing_mode = mode;
+    }
     let mut changed = false;
     if let Some(cleared) = result["cleared_pins"].as_array() {
         for pin in cleared {
@@ -351,11 +360,16 @@ async fn apply_and_start(
         changed = true;
         warnings.push("Warning: the selected node is no longer in the profile; using the profile's default node.".into());
     }
-    if changed {
+    if changed && pending_mode.is_none() {
         settings.save(&paths.settings)?;
     }
     client.call(Call::Start).await?;
-    client.call(Call::Status).await
+    let status = client.call(Call::Status).await?;
+    // Commit a mode change only after the refreshed profile started.
+    if pending_mode.is_some() {
+        settings.save(&paths.settings)?;
+    }
+    Ok(status)
 }
 
 fn status_output(status: Value, pid: Option<u32>) -> (Value, String) {
@@ -437,7 +451,7 @@ fn start(
         }
         let (client, launched) = client::connect_or_launch(&paths).await?;
         let mut warnings = Vec::new();
-        match apply_and_start(&client, request, &paths, &mut warnings).await {
+        match apply_and_start(&client, request, &paths, &mut warnings, None).await {
             Ok(status) => print_started(
                 status,
                 client::running_daemon(&paths).map(|r| r.pid),
@@ -483,7 +497,7 @@ async fn start_foreground(
         let _ = task.await;
     };
     let mut warnings = Vec::new();
-    let status = match apply_and_start(&client, request, paths, &mut warnings).await {
+    let status = match apply_and_start(&client, request, paths, &mut warnings, None).await {
         Ok(status) => status,
         Err(err) => {
             shutdown(serve).await;
