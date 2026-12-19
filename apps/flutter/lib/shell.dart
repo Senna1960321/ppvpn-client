@@ -542,7 +542,7 @@ class _NavItem extends StatelessWidget {
 /// Avatar (30), team name and plan, the settings gear; the card opens the
 /// account menu: the teams to switch between (as the native apps' account
 /// menu: the current one checked, the personal space as 个人, a disabled
-/// team greyed with 已停用), then sign out.
+/// team greyed with 已停用), then sign out after confirmation.
 class _AccountCard extends StatelessWidget {
   const _AccountCard({required this.app, required this.snapshot, required this.onSettings});
 
@@ -591,7 +591,9 @@ class _AccountCard extends StatelessWidget {
                       ],
                     ),
                   FItemGroup(
-                    children: [FItem(title: Text(S.current('signOut')), onPress: app.signOut)],
+                    children: [
+                      FItem(title: Text(S.current('signOut')), onPress: () => confirmSignOut(context, app)),
+                    ],
                   ),
                 ],
                 builder: (context, controller, _) => Pressable(

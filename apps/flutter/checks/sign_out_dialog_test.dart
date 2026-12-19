@@ -79,6 +79,40 @@ void main() {
       }
     });
   }
+  for (final action in ['cancel', 'signOut', 'replace']) {
+    testWidgets('desktop account menu confirms sign out ($action)', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1100, 800);
+      addTearDown(tester.view.reset);
+      final app = _Account();
+      app.nodes.value = sampleState().nodes.value;
+      samplePage = 'nodes';
+      addTearDown(() => samplePage = null);
+      await tester.pumpWidget(PrototypeApp(app: app));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('account')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(S.current('signOut')));
+      await tester.pumpAndSettle();
+      expect(app.signOuts, 0);
+      final dialog = find.byType(ConfirmContent);
+      expect(dialog, findsOneWidget);
+      expect(find.text(S.current('signOutD')), findsOneWidget);
+      if (action == 'replace') {
+        app.messages.reset();
+      } else {
+        await tester.tap(
+          find.descendant(of: dialog, matching: find.text(S.current(action))),
+        );
+      }
+      await tester.pumpAndSettle();
+      expect(dialog, findsNothing);
+      expect(app.signOuts, action == 'signOut' ? 1 : 0);
+    });
+  }
+
   for (final phone in [true, false]) {
     testWidgets(
       'expired confirmation cannot sign out a new account (phone=$phone)',
