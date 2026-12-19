@@ -76,20 +76,31 @@ class UpdatePlugin(private val activity: Activity, messenger: BinaryMessenger) :
             val outcome = runCatching(operation)
             activity.runOnUiThread {
                 busy.set(false)
-                if (closed.get()) return@runOnUiThread
+                if (closed.get()) {
+                    // The worker may have finished just before the Activity closed.
+                    (outcome.getOrNull() as? File)?.delete()
+                    return@runOnUiThread
+                }
                 outcome.fold(onSuccess = { value ->
-                    try {
-                        if (value is File) {
-                            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.updates", value)
-                            activity.startActivity(Intent(Intent.ACTION_VIEW)
-                                .setDataAndType(uri, "application/vnd.android.package-archive")
-                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                            result.success("installer")
-                        } else result.success(value)
-                    } catch (error: Exception) { result.error("install", error.message, null) }
+                    if (value is File) launchInstaller(value, result) else result.success(value)
                 }, onFailure = { result.error("update", it.message, null) })
             }
         }
+    }
+
+    private fun launchInstaller(file: File, result: MethodChannel.Result) {
+        try {
+            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.updates", file)
+            activity.startActivity(Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        } catch (error: Exception) {
+            file.delete()
+            result.error("install", error.message, null)
+            return
+        }
+        // After the handoff the system installer still needs to open the file.
+        result.success("installer")
     }
 
     private fun connection(url: URL): HttpsURLConnection {

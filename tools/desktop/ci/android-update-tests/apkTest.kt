@@ -22,6 +22,7 @@ import java.security.cert.Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.HttpsURLConnection
@@ -221,6 +222,44 @@ class UpdatePluginTest {
         assertEquals("installer", install())
     }
 
+    private fun worker() = plugin.javaClass.getDeclaredField("worker")
+        .apply { isAccessible = true }.get(plugin) as ExecutorService
+
+    @Test fun completedDownloadIsReleasedIfClosedBeforeTheInstallerHandoff() {
+        feed()
+        check()
+        archive()
+        val pending = channel.call("install")
+        // A barrier on the serial worker puts the result on the main queue.
+        // Do not drain that queue until after the Activity closes.
+        worker().submit {}.get(5, TimeUnit.SECONDS)
+        assertArrayEquals(bytes, checkNotNull(directory.listFiles()?.singleOrNull()).readBytes())
+        plugin.close()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(shadowOf(activity).nextStartedActivity)
+        assertFalse(pending.isDone)
+        assertTrue("orphan APK after Activity close", directory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test fun failedInstallerLaunchReleasesTheApkAndAllowsAnotherAttempt() {
+        feed()
+        check()
+        archive()
+        val app = shadowOf(activity.application)
+        app.checkActivities(true)
+        try {
+            assertEquals("install", refusal { install() }.code)
+            assertTrue("orphan APK after failed launch", directory.listFiles().orEmpty().isEmpty())
+        } finally {
+            app.checkActivities(false)
+        }
+        archive()
+        assertEquals("installer", install())
+        plugin.close()
+        // A launched installer still needs to read the granted URI.
+        assertArrayEquals(bytes, checkNotNull(directory.listFiles()?.singleOrNull()).readBytes())
+    }
+
     @Test fun duplicateRequestsAndClosedActivityCannotLaunchInstaller() {
         assertEquals("update", refusal { install() }.code)
         feed()
@@ -238,9 +277,7 @@ class UpdatePluginTest {
         plugin.close()
         release.countDown()
         assertNull(channel.handler)
-        val workerField = plugin.javaClass.getDeclaredField("worker").apply { isAccessible = true }
-        val worker = workerField.get(plugin) as java.util.concurrent.ExecutorService
-        assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS))
+        assertTrue(worker().awaitTermination(5, TimeUnit.SECONDS))
         shadowOf(Looper.getMainLooper()).idle()
         assertNull(shadowOf(activity).nextStartedActivity)
         assertTrue(directory.listFiles().orEmpty().isEmpty())
@@ -274,8 +311,7 @@ class UpdatePluginTest {
         assertTrue(reading.await(5, TimeUnit.SECONDS))
         plugin.close()
         unblock.countDown()
-        val checkingWorker = workerField.get(plugin) as java.util.concurrent.ExecutorService
-        assertTrue(checkingWorker.awaitTermination(5, TimeUnit.SECONDS))
+        assertTrue(worker().awaitTermination(5, TimeUnit.SECONDS))
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals("Closed updater continued reading its feed", 1, reads.get())
         assertFalse(checking.isDone)
