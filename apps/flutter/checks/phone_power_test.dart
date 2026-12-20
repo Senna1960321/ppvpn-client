@@ -26,6 +26,9 @@ UiSnapshot _state(UiPhase phase, {String team = 'home', int unread = 0}) =>
 class _App extends AppState {
   _App() : super.fixed(_state(UiPhase.connected));
 
+  @override
+  final ValueNotifier<int> teamSession = ValueNotifier(0);
+
   final actions = <String>[];
 
   @override
@@ -36,6 +39,30 @@ class _App extends AppState {
 }
 
 void main() {
+  testWidgets(
+    'a session-only reset retires the gesture and allows a new press',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(430, 844);
+      addTearDown(tester.view.reset);
+      final app = _App()..nodes.value = sampleState().nodes.value;
+      await tester.pumpWidget(PrototypeApp(app: app));
+      final power = find.byKey(const ValueKey('connect'));
+      final press = await tester.startGesture(tester.getCenter(power));
+      await tester.pump(const Duration(milliseconds: 110));
+      // Coalesced sign-out and sign-in can keep an identical snapshot.
+      app.teamSession.value++;
+      await tester.pump();
+      await press.up();
+      await tester.pump();
+      expect(app.actions, isEmpty);
+      await tester.tap(power);
+      await tester.pump(const Duration(milliseconds: 110));
+      expect(app.actions, ['disconnect']);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   for (final (event, next, expected) in [
     ('disconnect', _state(UiPhase.off), 'connect'),
     ('team change', _state(UiPhase.connected, team: 'work'), 'disconnect'),
