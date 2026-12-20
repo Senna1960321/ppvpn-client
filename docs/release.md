@@ -72,8 +72,8 @@
 | `ANDROID_APK_KEYSTORE` | secret | 环境 `desktop-release-stable` | 与该证书匹配的 APK 签名密钥库，base64 编码 |
 | `ANDROID_APK_KEYSTORE_PASSWORD`、`ANDROID_APK_KEY_ALIAS`、`ANDROID_APK_KEY_PASSWORD` | secret | 环境 `desktop-release-stable` | 密钥库密码、别名和密钥密码 |
 
-pin 必须是仓库变量，不能只放在环境里：job 是否运行在进入环境前就决定。pin 为空或显式选择 `publish_mobile=false`
-（纯桌面热修发行）时跳过 APK，历史的纯桌面发行仍可发布；启用后只有 stable 审批成功才构建，缺密钥、签名不符或构建失败
+pin 必须是仓库变量，不能只放在环境里：job 是否运行在进入环境前就决定。pin 为空时跳过 APK，历史的纯桌面发行仍可发布；
+启用后每次 stable 审批成功都会无条件构建并发布移动端（iOS TestFlight、Google Play 与官网 APK），缺密钥、签名不符或构建失败
 都会阻止 `release-files` 发布。`PPVPN_UPDATE_SITE` 来自仓库变量 `DESKTOP_SITE_BASE`，该任务把 `PPVPN_RELEASE_CHANNEL`
 设为 `stable`。
 

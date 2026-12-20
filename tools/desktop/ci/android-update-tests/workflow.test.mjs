@@ -9,7 +9,8 @@ import { data, Evaluator, Lexer, Parser } from "@actions/expressions";
 import { truthy } from "@actions/expressions/result";
 import { parse } from "yaml";
 
-const { jobs } = parse(readFileSync(new URL("../../../../.github/workflows/release.yml", import.meta.url), "utf8"));
+const workflow = parse(readFileSync(new URL("../../../../.github/workflows/release.yml", import.meta.url), "utf8"));
+const { jobs } = workflow;
 
 test("the shared release counter accepts padded decimal offsets and rejects overflow", t => {
   const directory = mkdtempSync(join(tmpdir(), "release-counter-"));
@@ -78,7 +79,7 @@ test("manual versions must round-trip through Windows file versions", t => {
 function values() {
   const needs = Object.fromEntries(jobs["release-files"].needs.map(name => [name, { result: "success" }]));
   needs.prepare.outputs = { channel: "stable", publish: "true" };
-  return { needs, inputs: { channel: "stable", publish_mobile: true }, vars: { ANDROID_APK_SIGNER_SHA256: "ab".repeat(32) } };
+  return { needs, inputs: { channel: "stable" }, vars: { ANDROID_APK_SIGNER_SHA256: "ab".repeat(32) } };
 }
 
 function expressionSource(job) {
@@ -114,11 +115,11 @@ test("APK signing requires stable approval and a pin; release publication tolera
   assert.equal(enabled("android-apk", noPin), false);
   noPin.needs["android-apk"].result = "skipped";
   assert.equal(enabled("release-files", noPin), true, "Historical releases without APK remain publishable");
-  const desktopHotfix = values();
-  desktopHotfix.inputs.publish_mobile = false;
-  assert.equal(enabled("android-apk", desktopHotfix), false, "Desktop-only hotfixes skip APK publishing");
-  desktopHotfix.needs["android-apk"].result = "skipped";
-  assert.equal(enabled("release-files", desktopHotfix), true, "Desktop-only hotfixes remain publishable");
+  assert.equal(workflow.on.workflow_dispatch.inputs.publish_mobile, undefined, "publish_mobile input must not exist");
+  for (const mobileJob of ["ios", "android"]) {
+    const mobileCtx = { ...values(), github: { event_name: "workflow_dispatch" } };
+    assert.equal(enabled(mobileJob, mobileCtx), true, `${mobileJob} must run unconditionally on approved stable release`);
+  }
   for (const result of ["success", "skipped", "failure", "cancelled", ""]) {
     const context = values();
     context.needs["android-apk"].result = result;
@@ -212,9 +213,9 @@ test("downstream release, download, and site jobs run when optional ancestors ar
     assert.match(expressionSource(job), /\bcancelled\s*\(/, `${job} must guard against implicit success() skipping`);
   }
 
-  function evaluatePipeline({ channel = "stable", publishMobile = false, rehearsal = false, hasPin = true } = {}) {
+  function evaluatePipeline({ channel = "stable", rehearsal = false, hasPin = true } = {}) {
     const context = values();
-    context.inputs = { channel, publish_mobile: publishMobile, rehearsal };
+    context.inputs = { channel, rehearsal };
     context.vars = hasPin ? { ANDROID_APK_SIGNER_SHA256: "ab".repeat(32) } : {};
     context.needs.prepare.outputs = {
       channel: channel === "stable" || channel === "dev" ? channel : "",
@@ -235,7 +236,18 @@ test("downstream release, download, and site jobs run when optional ancestors ar
     );
   }
 
-  assert.deepEqual(evaluatePipeline({ channel: "stable", publishMobile: false, rehearsal: false }), {
+  assert.deepEqual(evaluatePipeline({ channel: "stable", hasPin: true, rehearsal: false }), {
+    "android-apk": "success",
+    "release-files": "success",
+    publish: "success",
+    "downloads-deploy": "success",
+    "downloads-check": "skipped",
+    site: "success",
+    "site-deploy": "success",
+    "site-check": "skipped",
+  });
+
+  assert.deepEqual(evaluatePipeline({ channel: "stable", hasPin: false, rehearsal: false }), {
     "android-apk": "skipped",
     "release-files": "success",
     publish: "success",
@@ -246,18 +258,7 @@ test("downstream release, download, and site jobs run when optional ancestors ar
     "site-check": "skipped",
   });
 
-  assert.deepEqual(evaluatePipeline({ channel: "stable", publishMobile: true, hasPin: false, rehearsal: false }), {
-    "android-apk": "skipped",
-    "release-files": "success",
-    publish: "success",
-    "downloads-deploy": "success",
-    "downloads-check": "skipped",
-    site: "success",
-    "site-deploy": "success",
-    "site-check": "skipped",
-  });
-
-  assert.deepEqual(evaluatePipeline({ channel: "stable", publishMobile: false, rehearsal: true }), {
+  assert.deepEqual(evaluatePipeline({ channel: "stable", hasPin: false, rehearsal: true }), {
     "android-apk": "skipped",
     "release-files": "success",
     publish: "success",
@@ -280,7 +281,7 @@ test("downstream release, download, and site jobs run when optional ancestors ar
   });
 
   const base = values();
-  base.inputs = { channel: "stable", publish_mobile: false, rehearsal: false };
+  base.inputs = { channel: "stable", rehearsal: false };
   base.needs["android-apk"] = { result: "skipped" };
   base.needs["release-files"] = { result: "success" };
   base.needs.publish = { result: "success" };

@@ -83,10 +83,6 @@ on:
         description: stable only - run the whole release without publishing anything (a draft release, no tag, no provenance, no upload of the site); on main
         type: boolean
         default: false
-      publish_mobile:
-        description: stable only - also build and publish mobile targets (TestFlight, Google Play, website APK); disable for a desktop-only hotfix
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -634,14 +630,14 @@ jobs:
   # Store Connect key; tools/desktop/ci/ios-signing.sh) and uploads it to
   # TestFlight, where only the internal testers see it. CFBundleVersion is
   # the release's build number, so each upload is new. A dev run builds
-  # nothing for iOS. A desktop-only stable hotfix can opt out with
-  # publish_mobile=false; main pushes still build it. Its failure stops no other job.
+  # nothing for iOS. Every stable release builds and uploads it unconditionally
+  # after approval; main pushes still build it. Its failure stops no other job.
   ios:
     name: ios
     needs: [prepare, approve]
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
-      (github.event_name == 'push' || (needs.prepare.outputs.channel == 'stable' && needs.approve.result == 'success' && inputs.publish_mobile))
+      (github.event_name == 'push' || (needs.prepare.outputs.channel == 'stable' && needs.approve.result == 'success'))
     runs-on: macos-15
     environment: ${{ needs.prepare.outputs.channel == 'stable' && 'desktop-release-stable' || '' }}
     timeout-minutes: 90
@@ -727,15 +723,15 @@ jobs:
   # Play takes a new app's first bundle only through Play Console, by hand:
   # the stable run's bundle is an artifact for that. Release status:
   # vars.PLAY_RELEASE_STATUS (default completed; draft while the app has
-  # never been published). A dev run builds nothing for Android. Its
-  # failure stops no other job. publish_mobile=false skips this job for a
-  # desktop-only stable hotfix; main pushes still build it.
+  # never been published). A dev run builds nothing for Android. Every stable
+  # release builds and uploads it unconditionally after approval; main pushes
+  # still build it. Its failure stops no other job.
   android:
     name: android
     needs: [prepare, approve]
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
-      (github.event_name == 'push' || (needs.prepare.outputs.channel == 'stable' && needs.approve.result == 'success' && inputs.publish_mobile))
+      (github.event_name == 'push' || (needs.prepare.outputs.channel == 'stable' && needs.approve.result == 'success'))
     runs-on: ubuntu-latest
     environment: ${{ needs.prepare.outputs.channel == 'stable' && 'desktop-release-stable' || '' }}
     timeout-minutes: 90
@@ -822,14 +818,13 @@ jobs:
 
   # Website APKs use Play's APP-signing identity, not necessarily its upload
   # key. Enable only after that public SHA-256 pin and the matching key are
-  # configured. Historical releases without an APK (or desktop-only hotfixes
-  # with publish_mobile=false) remain publishable.
+  # configured. Historical releases without an APK remain publishable.
   android-apk:
     name: android-apk
     needs: [prepare, approve]
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.approve.result == 'success' &&
-      needs.prepare.outputs.channel == 'stable' && inputs.publish_mobile && vars.ANDROID_APK_SIGNER_SHA256 != ''
+      needs.prepare.outputs.channel == 'stable' && vars.ANDROID_APK_SIGNER_SHA256 != ''
     runs-on: ubuntu-latest
     environment: desktop-release-stable
     timeout-minutes: 90
