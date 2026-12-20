@@ -172,9 +172,10 @@ def run(args):
                         raise RuntimeError(f"the engine exited ({engine.process.returncode})")
                 if time.monotonic() >= next_apply:
                     phase.set("apply")
+                    # Revision 1 starts with variant 0. Change it on the first apply too.
                     revision += 1
                     engine.call("apply-profile", {"profile": measure.profile(
-                        f"soak#{revision}", ports, rules_variant=revision % 2)})
+                        f"soak#{revision}", ports, rules_variant=(revision - 1) % 2)})
                     next_apply += args.apply_seconds
                 phase.set("idle")
                 rest = args.cycle_seconds - (time.monotonic() - cycle)
