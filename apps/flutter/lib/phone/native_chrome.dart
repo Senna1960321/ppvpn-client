@@ -79,6 +79,7 @@ class NativeChromeView extends StatefulWidget {
 class _NativeChromeViewState extends State<NativeChromeView> {
   MethodChannel? _channel;
   String? _configuration;
+  bool _updating = false;
   MemoryImage? _snapshot;
   String? _snapshotConfiguration;
   Future<void>? _captureWork;
@@ -142,10 +143,13 @@ class _NativeChromeViewState extends State<NativeChromeView> {
   }
 
   Future<void> _update() async {
+    if (_updating || _channel == null) return;
+    final configuration = jsonEncode(widget.configuration);
+    if (_configuration == configuration) return;
+    _updating = true;
     try {
-      final configuration = jsonEncode(widget.configuration);
-      if (_configuration == configuration || _channel == null) return;
       await _channel!.invokeMethod<void>('update', widget.configuration);
+      if (!mounted) return;
       _configuration = configuration;
       // Cache the exact native appearance while idle; route motion uses this
       // Flutter image instead of swapping to a differently styled header.
@@ -154,6 +158,13 @@ class _NativeChromeViewState extends State<NativeChromeView> {
       debugPrint('native chrome update: ${error.code}');
     } on MissingPluginException {
       // The native view may already have been removed during navigation.
+    } finally {
+      _updating = false;
+      // An A → B → A change while B is awaiting its reply still needs
+      // the final A sent. Coalesce intermediate builds to the latest one.
+      if (mounted && configuration != jsonEncode(widget.configuration)) {
+        unawaited(_update());
+      }
     }
   }
 
