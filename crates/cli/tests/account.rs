@@ -433,10 +433,10 @@ async fn the_profile_download_refreshes_once_on_401() {
         [
             "POST /api/v1/auth/device/refresh",
             "POST /api/v1/auth/device/refresh/commit",
-            "GET /api/v1/me/proxy-profile",
+            "GET /api/v1/me/proxy-profile?protocols=anytls,vless,shadowsocks,sail",
             "POST /api/v1/auth/device/refresh",
             "POST /api/v1/auth/device/refresh/commit",
-            "GET /api/v1/me/proxy-profile",
+            "GET /api/v1/me/proxy-profile?protocols=anytls,vless,shadowsocks,sail",
         ]
     );
 }
@@ -469,10 +469,10 @@ fn a_refused_retry_uses_the_retried_session_for_team_context() {
     assert_eq!(
         &backend.requests()[6..],
         [
-            "GET /api/v1/me/proxy-profile",
+            "GET /api/v1/me/proxy-profile?protocols=anytls,vless,shadowsocks,sail",
             "POST /api/v1/auth/device/refresh",
             "POST /api/v1/auth/device/refresh/commit",
-            "GET /api/v1/me/proxy-profile",
+            "GET /api/v1/me/proxy-profile?protocols=anytls,vless,shadowsocks,sail",
             "GET /api/v1/me/teams",
         ]
     );

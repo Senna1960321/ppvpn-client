@@ -32,6 +32,12 @@ const DEPARTURES: &[(&str, &str, &str, &str)] = &[(
     "selection.default_node_id",
 )];
 
+/// (file, step): forward-compatibility departures where Go 0.5.21 rejected the
+/// whole profile on an unknown secondary ingress protocol, whereas Rust
+/// silently skips unrecognized ingress protocols while keeping surviving
+/// supported ingresses (#1015).
+const ACCEPTED_DEPARTURES: &[(&str, &str)] = &[("validation", "protocol_unsupported")];
+
 /// (file, step, why): the request is a function call with typed arguments,
 /// not a JSON body, so these cannot be expressed.
 const IPC_ONLY: &[(&str, &str, &str)] = &[(
@@ -104,6 +110,12 @@ fn validation_matches_the_go_golden() {
 type Outcome = Option<(String, Option<String>, bool)>;
 
 fn expected(file: &str, step: &str, response: &Value) -> Outcome {
+    if ACCEPTED_DEPARTURES
+        .iter()
+        .any(|(f, s)| *f == file && *s == step)
+    {
+        return None;
+    }
     if let Some((_, _, code, field)) = DEPARTURES
         .iter()
         .find(|(f, s, _, _)| *f == file && *s == step)

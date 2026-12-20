@@ -812,11 +812,17 @@ impl Api {
 
     /// `GET /me/proxy-profile` as raw bytes (with any valid `/`-relative
     /// `routing.rule_sets[].url` resolved against `self.base`); the core
-    /// validates the document.
+    /// validates the document. Explicitly advertises supported ingress
+    /// protocols (#1015).
     pub async fn proxy_profile(&self, token: &str) -> Result<Vec<u8>, ApiError> {
+        let mut url = self.endpoint(PATH_PROXY_PROFILE)?;
+        url.set_query(Some(&format!(
+            "protocols={}",
+            crate::profile::SUPPORTED_PROTOCOLS_QUERY
+        )));
         let request = self
             .http
-            .get(self.endpoint(PATH_PROXY_PROFILE)?)
+            .get(url)
             .bearer_auth(token)
             .header("Cache-Control", "no-cache");
         let response = self.send(request).await.map_err(ApiError::Transport)?;
@@ -838,18 +844,25 @@ impl Api {
             return Err(ApiError::Config("invalid team id"));
         }
         let path = format!("{PATH_TEAMS_BASE}/{team_id}/route-dispatch");
-        let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(instance_id) = instance_id.filter(|id| !id.is_empty()) {
-            query.push(("instance_id", instance_id.to_string()));
+        let mut url = self.endpoint(&path)?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(instance_id) = instance_id.filter(|id| !id.is_empty()) {
+                pairs.append_pair("instance_id", instance_id);
+            }
+            if let Some(network_type) = network_type {
+                pairs.append_pair("network_type", network_type.as_str());
+            }
         }
-        if let Some(network_type) = network_type {
-            query.push(("network_type", network_type.as_str().to_string()));
-        }
-        if query.is_empty() {
-            self.get_bearer(&path, token).await
-        } else {
-            self.get_query(&path, token, &query).await
-        }
+        let existing = url.query().map(str::to_owned);
+        let protocols_param = format!("protocols={}", crate::profile::SUPPORTED_PROTOCOLS_QUERY);
+        let combined = match existing {
+            Some(q) if !q.is_empty() => format!("{q}&{protocols_param}"),
+            _ => protocols_param,
+        };
+        url.set_query(Some(&combined));
+        let request = self.http.get(url).bearer_auth(token);
+        decode("GET", self.send(request).await).await
     }
 
     /// `POST /api/v1/teams/{team_id}/route-reports`: submits up to 16
@@ -1683,7 +1696,7 @@ mod tests {
             .unwrap();
         let req = server.await.unwrap();
         assert!(req.starts_with(
-            "GET /api/v1/teams/team-42/route-dispatch?instance_id=inst-1&network_type=wifi HTTP/1.1"
+            "GET /api/v1/teams/team-42/route-dispatch?instance_id=inst-1&network_type=wifi&protocols=anytls,vless,shadowsocks,sail HTTP/1.1"
         ));
         assert!(
             req.contains("authorization: Bearer tok-1")

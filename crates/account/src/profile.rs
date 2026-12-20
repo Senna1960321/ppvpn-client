@@ -13,6 +13,18 @@ pub mod auto_selection;
 /// The only proxy-profile schema this view accepts (no negotiation).
 pub const PROFILE_SCHEMA_VERSION: u64 = 1;
 
+/// Ingress wire protocols supported by this client version (#1015).
+pub const SUPPORTED_INGRESS_PROTOCOLS: &[&str] = &["anytls", "vless", "shadowsocks", "sail"];
+
+/// Comma-separated `protocols` query parameter sent to `proxy-profile` and
+/// `route-dispatch` (#1015).
+pub const SUPPORTED_PROTOCOLS_QUERY: &str = "anytls,vless,shadowsocks,sail";
+
+fn is_unknown_future_protocol(protocol: &str) -> bool {
+    let trimmed = protocol.trim();
+    !trimmed.is_empty() && !SUPPORTED_INGRESS_PROTOCOLS.contains(&trimmed)
+}
+
 /// The UI view of a proxy profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileView {
@@ -198,62 +210,82 @@ fn check_shape(doc: &ProfileDoc) -> Result<(), ProfileError> {
 }
 
 /// Parse the UI view out of raw proxy-profile bytes.
+///
+/// Unrecognized non-empty `ingress.protocol` entries are skipped (#1015),
+/// matching `ppvpn-core::profile::parse`: nodes retaining at least one
+/// supported ingress stay visible, and nodes whose ingresses are all
+/// unrecognized are omitted.
 pub fn parse_profile(raw: &[u8]) -> Result<ProfileView, ProfileError> {
     let doc: ProfileDoc =
         serde_json::from_slice(raw).map_err(|error| ProfileError::Json(error.to_string()))?;
     check_shape(&doc)?;
-    let nodes = doc
-        .nodes
-        .into_iter()
-        .map(|node| {
-            #[cfg(feature = "controlled-auto")]
-            let auto_selection =
-                auto_selection::node_facts(&node.instance_id, &node.exit_mode, &node.exit.ip);
-            let mut replicas: Vec<ReplicaView> = node
-                .ingresses
-                .into_iter()
-                .map(|ingress| {
-                    #[cfg(feature = "controlled-auto")]
-                    let facts = auto_selection::ingress_facts(
-                        &auto_selection,
-                        &ingress.tier_rank,
-                        &ingress.exit_ip,
-                        &ingress.auto_selection_metadata,
-                        &ingress.auto_selection_unavailable_reason,
-                    );
-                    ReplicaView {
-                        endpoint_key: ingress.endpoint_key,
-                        replica_ordinal: ingress.replica_ordinal,
-                        protocol: ingress.protocol,
-                        label: non_empty(ingress.label),
-                        #[cfg(feature = "controlled-auto")]
-                        auto_selection: facts,
-                    }
-                })
-                .collect();
-            replicas.sort_by_key(|replica| replica.replica_ordinal);
-            NodeView {
-                id: node.id,
-                name: node.name,
-                entry_key: node.entry_key,
-                entry_label: non_empty(node.entry_label),
-                exit_region: non_empty(node.exit.region),
-                exit_country_code: non_empty(node.exit.country_code),
-                udp: node.capabilities.udp,
+    let had_nodes = !doc.nodes.is_empty();
+    let mut skipped_node_ids = std::collections::HashSet::new();
+    let mut nodes = Vec::with_capacity(doc.nodes.len());
+    for node in doc.nodes {
+        #[cfg(feature = "controlled-auto")]
+        let auto_selection =
+            auto_selection::node_facts(&node.instance_id, &node.exit_mode, &node.exit.ip);
+        let mut replicas: Vec<ReplicaView> = node
+            .ingresses
+            .into_iter()
+            .filter(|ingress| !is_unknown_future_protocol(&ingress.protocol))
+            .map(|ingress| {
                 #[cfg(feature = "controlled-auto")]
-                auto_selection,
-                replicas,
-            }
-        })
-        .collect();
+                let facts = auto_selection::ingress_facts(
+                    &auto_selection,
+                    &ingress.tier_rank,
+                    &ingress.exit_ip,
+                    &ingress.auto_selection_metadata,
+                    &ingress.auto_selection_unavailable_reason,
+                );
+                ReplicaView {
+                    endpoint_key: ingress.endpoint_key,
+                    replica_ordinal: ingress.replica_ordinal,
+                    protocol: ingress.protocol,
+                    label: non_empty(ingress.label),
+                    #[cfg(feature = "controlled-auto")]
+                    auto_selection: facts,
+                }
+            })
+            .collect();
+        if replicas.is_empty() {
+            skipped_node_ids.insert(node.id);
+            continue;
+        }
+        replicas.sort_by_key(|replica| replica.replica_ordinal);
+        nodes.push(NodeView {
+            id: node.id,
+            name: node.name,
+            entry_key: node.entry_key,
+            entry_label: non_empty(node.entry_label),
+            exit_region: non_empty(node.exit.region),
+            exit_country_code: non_empty(node.exit.country_code),
+            udp: node.capabilities.udp,
+            #[cfg(feature = "controlled-auto")]
+            auto_selection,
+            replicas,
+        });
+    }
+    if had_nodes && nodes.is_empty() {
+        return Err(ProfileError::Shape(
+            "no node has a supported ingress protocol".into(),
+        ));
+    }
+    let mut default_node_id = non_empty(
+        doc.selection
+            .and_then(|selection| selection.default_node_id),
+    );
+    if let Some(ref id) = default_node_id {
+        if skipped_node_ids.contains(id) {
+            default_node_id = nodes.first().map(|node| node.id.clone());
+        }
+    }
     Ok(ProfileView {
         revision: doc.revision,
         expires_at: doc.expires_at,
         nodes,
-        default_node_id: non_empty(
-            doc.selection
-                .and_then(|selection| selection.default_node_id),
-        ),
+        default_node_id,
     })
 }
 
@@ -365,6 +397,45 @@ mod tests {
         assert!(matches!(
             parse_profile(b"<html>"),
             Err(ProfileError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn skips_unknown_ingress_protocols_and_omits_unknown_only_nodes() {
+        let raw = br#"{
+            "schema_version": 1, "revision": "r1",
+            "selection": {"default_node_id": "n-future"},
+            "nodes": [
+                {
+                    "id": "n-future", "name": "Future Only", "entry_key": "standard",
+                    "ingresses": [{"endpoint_key": "f1", "replica_ordinal": 0, "protocol": "future_v2"}]
+                },
+                {
+                    "id": "n-mixed", "name": "Mixed", "entry_key": "standard",
+                    "ingresses": [
+                        {"endpoint_key": "f2", "replica_ordinal": 0, "protocol": "trojan"},
+                        {"endpoint_key": "s1", "replica_ordinal": 1, "protocol": "sail"}
+                    ]
+                }
+            ]
+        }"#;
+        let parsed = parse_profile(raw).expect("mixed profile parses");
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.nodes[0].id, "n-mixed");
+        assert_eq!(parsed.nodes[0].replicas.len(), 1);
+        assert_eq!(parsed.nodes[0].replicas[0].endpoint_key, "s1");
+        assert_eq!(parsed.default_node_id.as_deref(), Some("n-mixed"));
+
+        let all_unknown = br#"{
+            "schema_version": 1, "revision": "r1",
+            "nodes": [{
+                "id": "n-future", "name": "Future Only", "entry_key": "standard",
+                "ingresses": [{"endpoint_key": "f1", "replica_ordinal": 0, "protocol": "future_v2"}]
+            }]
+        }"#;
+        assert!(matches!(
+            parse_profile(all_unknown),
+            Err(ProfileError::Shape(_))
         ));
     }
 }

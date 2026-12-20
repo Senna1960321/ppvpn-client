@@ -1996,7 +1996,7 @@ mod tests {
                 "POST /api/v1/auth/device/refresh/commit",
                 "GET /api/v1/users/me",
                 "GET /api/v1/me/teams",
-                "GET /api/v1/me/proxy-profile",
+                "GET /api/v1/me/proxy-profile?protocols=anytls,vless,shadowsocks,sail",
                 "POST /api/v1/auth/device/revoke",
             ]
         );
@@ -2381,7 +2381,7 @@ mod tests {
                 "POST /api/v1/auth/device/activate",
                 "GET /api/v1/users/me",
                 "GET /api/v1/me/teams",
-                "GET /api/v1/me/proxy-profile",
+                "GET /api/v1/me/proxy-profile?protocols=anytls,vless,shadowsocks,sail",
             ]
         );
     }
@@ -2437,7 +2437,9 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .filter(|path| *path == "GET /api/v1/me/proxy-profile")
+            .filter(|path| {
+                *path == "GET /api/v1/me/proxy-profile?protocols=anytls,vless,shadowsocks,sail"
+            })
             .count()
     }
 
@@ -2684,7 +2686,7 @@ mod tests {
                 "GET /api/v1/users/me",
                 "GET /api/v1/users/me",
                 "GET /api/v1/me/teams",
-                "GET /api/v1/me/proxy-profile",
+                "GET /api/v1/me/proxy-profile?protocols=anytls,vless,shadowsocks,sail",
             ]
         );
         client.shutdown();

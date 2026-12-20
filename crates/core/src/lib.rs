@@ -59,7 +59,7 @@ pub use types::{
 pub mod internal {
     use chrono::{DateTime, Utc};
 
-    pub use crate::profile::Profile;
+    pub use crate::profile::{Profile, SUPPORTED_PROTOCOLS};
     use crate::{ApplyRequest, Error};
 
     /// What `apply` checks before it changes anything (the contract golden).

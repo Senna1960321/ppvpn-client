@@ -56,6 +56,13 @@ pub fn validate(p: &Profile, now: DateTime<Utc>) -> Result {
         }
     }
     if p.nodes.is_empty() {
+        if p.all_nodes_unsupported {
+            return Err(invalid(
+                codes::PROTOCOL_UNSUPPORTED,
+                "nodes",
+                "no node has a supported ingress protocol",
+            ));
+        }
         return Err(invalid(
             codes::FIELD_REQUIRED,
             "nodes",

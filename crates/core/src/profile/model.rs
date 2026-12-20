@@ -18,6 +18,14 @@ pub const MAX_INGRESS_LABEL_LENGTH: usize = 32;
 /// The most rule sets one profile may declare.
 pub const MAX_RULE_SETS: usize = 32;
 
+/// Ingress wire protocols supported by this `ppvpn-core` version.
+pub const SUPPORTED_PROTOCOLS: &[&str] = &["anytls", "vless", "shadowsocks", "sail"];
+
+/// Returns true when `protocol` is one of [`SUPPORTED_PROTOCOLS`].
+pub fn is_supported_protocol(protocol: &str) -> bool {
+    SUPPORTED_PROTOCOLS.contains(&protocol)
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 #[non_exhaustive]
@@ -29,6 +37,8 @@ pub struct Profile {
     pub nodes: Vec<Node>,
     pub selection: Selection,
     pub routing: Routing,
+    #[serde(skip)]
+    pub(crate) all_nodes_unsupported: bool,
 }
 
 /// A logical node: one exit identity reachable through one or more
