@@ -144,6 +144,7 @@ class _Waiting extends StatefulWidget {
 
 class _WaitingState extends State<_Waiting> {
   late DateTime _expires;
+  bool? _reopened;
   Timer? _tick;
 
   @override
@@ -155,7 +156,16 @@ class _WaitingState extends State<_Waiting> {
   @override
   void didUpdateWidget(_Waiting old) {
     super.didUpdateWidget(old);
-    if (old.code.userCode != widget.code.userCode) _start();
+    if (old.code.userCode != widget.code.userCode || old.code.verificationUrl != widget.code.verificationUrl) {
+      _reopened = null;
+      _start();
+    }
+  }
+
+  Future<void> _reopen() async {
+    final code = widget.code;
+    final opened = await openAuthenticationUrl(code.verificationUrl);
+    if (mounted && widget.code == code) setState(() => _reopened = opened);
   }
 
   void _start() {
@@ -177,7 +187,9 @@ class _WaitingState extends State<_Waiting> {
     final left = _expires.difference(DateTime.now());
     final seconds = left.isNegative ? 0 : left.inSeconds;
     final countdown = '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
-    // The page opened in the browser counts as step 1 done.
+    // Retrying is local to this page. The original snapshot only knows
+    // the result of the first attempt.
+    final opened = _reopened ?? widget.code.browserOpened;
     Widget step(int n, String text, {bool done = false, bool now = false}) => Padding(
       padding: const EdgeInsets.only(top: 10),
       child: Row(
@@ -214,7 +226,7 @@ class _WaitingState extends State<_Waiting> {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        _Heading(title: s('waitTitle'), text: s('waitSub')),
+        _Heading(title: s('waitTitle'), text: s(opened ? 'waitSub' : 'waitBrowserFailed')),
         const SizedBox(height: 28),
         // Shrinks rather than overflows in a narrow window (the code row is
         // about 460 wide).
@@ -251,8 +263,8 @@ class _WaitingState extends State<_Waiting> {
           ],
         ),
         const SizedBox(height: 18),
-        step(1, s('step1'), done: widget.code.browserOpened),
-        step(2, s('step2'), now: true),
+        step(1, s('step1'), done: opened, now: !opened),
+        step(2, s('step2'), now: opened),
         step(3, s('step3')),
         const SizedBox(height: 32),
         Wrap(
@@ -270,8 +282,7 @@ class _WaitingState extends State<_Waiting> {
               kind: ButtonKind.primary,
               fontSize: 14,
               label: s('reopen'),
-              onPress: () =>
-                  unawaited(openAuthenticationUrl(widget.code.verificationUrl)),
+              onPress: () => unawaited(_reopen()),
             ),
           ],
         ),
