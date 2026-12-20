@@ -28,11 +28,15 @@ final class PushInbox {
     // Only delivery_id / message_id cross into Dart. The signed-in account's
     // backend endpoint resolves the message; payload account_id, body or URL
     // never become trusted identity or inbox content (#539).
-    if let delivery = extra["delivery_id"] as? String, !delivery.isEmpty {
-      payload["delivery_id"] = delivery
+    // Preserve a present but invalid delivery as an empty marker: MobilePush
+    // keeps it on the delivery path instead of opening a fallback message.
+    if let delivery = extra["delivery_id"] ?? info["delivery_id"] {
+      payload["delivery_id"] = delivery as? String ?? ""
     }
     if let id = extra["message_id"] as? String { payload["message_id"] = id }
-    else if let id = extra["message_id"] as? NSNumber { payload["message_id"] = id.stringValue }
+    else if let id = extra["message_id"] as? NSNumber, CFGetTypeID(id) != CFBooleanGetTypeID() {
+      payload["message_id"] = id.stringValue
+    }
     if let deliver { deliver("opened", payload) }
     else { pending = payload }
   }

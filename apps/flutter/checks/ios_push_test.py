@@ -83,6 +83,18 @@ inbox.receiveToken("4567ef00")
 precondition(events.last!.1 == ["token": "4567ef00"])
 inbox.receiveTap(["delivery_id": "push:88"])
 precondition(events.last!.1 == ["delivery_id": "push:88"])
+// A malformed delivery must stay on the delivery path. Dart maps an
+// empty marker to "invalid" instead of opening the payload's message.
+for value: Any in ["", 77, NSNull()] {
+  inbox.receiveTap(["extra": ["delivery_id": value, "message_id": 42]])
+  precondition(events.last!.1["delivery_id"] == "")
+}
+inbox.receiveTap(["delivery_id": "push:99", "extra": ["message_id": "42"]])
+precondition(events.last!.1 == ["delivery_id": "push:99", "message_id": "42"])
+inbox.receiveTap(["extra": ["message_id": 1]])
+precondition(events.last!.1 == ["message_id": "1"])
+inbox.receiveTap(["message_id": true])
+precondition(events.last!.1.isEmpty)
 inbox.receiveTap(["body": "untrusted", "deep_link": "https://ignored.test", "account_id": "u1"])
 precondition(events.last!.0 == "opened" && events.last!.1.isEmpty)
 
