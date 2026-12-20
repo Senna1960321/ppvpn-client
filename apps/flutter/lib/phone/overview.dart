@@ -182,7 +182,7 @@ class _ConnectionCard extends StatelessWidget {
                         id: connected,
                         alignment: AlignmentDirectional.centerEnd,
                         child: connected
-                            ? _Elapsed(since: app.connectedSince)
+                            ? _Elapsed(app: app)
                             : const SizedBox.shrink(),
                       ),
                     ],
@@ -335,9 +335,9 @@ class _StatusPillState extends State<_StatusPill>
 
 /// The session's time, mono 13 in t2 after a clock.
 class _Elapsed extends StatefulWidget {
-  const _Elapsed({required this.since});
+  const _Elapsed({required this.app});
 
-  final DateTime? since;
+  final AppState app;
 
   @override
   State<_Elapsed> createState() => _ElapsedState();
@@ -361,7 +361,8 @@ class _ElapsedState extends State<_Elapsed> {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    final since = widget.since;
+    // The start can change without the current snapshot changing.
+    final since = widget.app.connectedSince;
     final elapsed = since == null
         ? Duration.zero
         : DateTime.now().difference(since);

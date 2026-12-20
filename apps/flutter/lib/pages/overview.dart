@@ -333,7 +333,7 @@ class _Hero extends StatelessWidget {
                       id: connected ? 'timer' : (busy ? 'busy' : null),
                       alignment: AlignmentDirectional.centerEnd,
                       child: connected
-                          ? SessionTimer(since: app.connectedSince)
+                          ? SessionTimer(app: app)
                           : busy
                           ? Column(
                               crossAxisAlignment: CrossAxisAlignment.end,
@@ -477,9 +477,9 @@ class _Dots extends CustomPainter {
 
 /// 「本次连接」: hh:mm:ss since the connection came on, once a second.
 class SessionTimer extends StatefulWidget {
-  const SessionTimer({required this.since});
+  const SessionTimer({required this.app});
 
-  final DateTime? since;
+  final AppState app;
 
   @override
   State<SessionTimer> createState() => _SessionTimerState();
@@ -505,7 +505,8 @@ class _SessionTimerState extends State<SessionTimer> {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
-    final since = widget.since;
+    // The start can change without the current snapshot changing.
+    final since = widget.app.connectedSince;
     final elapsed = since == null
         ? Duration.zero
         : DateTime.now().difference(since);

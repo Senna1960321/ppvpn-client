@@ -50,6 +50,7 @@ class AppState with WidgetsBindingObserver {
     : fixed = false,
       _useSystemVpn = useSystemVpn ?? mobile,
       snapshot = ValueNotifier(initial) {
+    if (initial.phase == rust.UiPhase.connected) connectedSince = DateTime.now();
     _listenForAccountChanges();
     _refreshNodes(initial);
     if (Platform.isIOS) {
@@ -353,6 +354,8 @@ class AppState with WidgetsBindingObserver {
       if (next != null) {
         _followVpn(snapshot.value.phase, next.phase);
         _followSignIn(snapshot.value, next);
+        // An intervening disconnect can disappear when snapshots coalesce.
+        if (changed || events.resetTraffic) connectedSince = null;
         if (next.phase == rust.UiPhase.connected) {
           if (snapshot.value.phase != rust.UiPhase.connected)
             unawaited(AppHaptics.connected());
