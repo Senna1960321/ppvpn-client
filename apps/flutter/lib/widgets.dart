@@ -658,47 +658,57 @@ class TriSwitch extends StatelessWidget {
             onInvoke: (_) => onChanged?.call(!on),
           ),
         },
-        child: GestureDetector(
-          onTap: active ? () => onChanged!(!on) : null,
-          child: Opacity(
-            opacity: enabled ? 1 : 0.5,
-            child: AnimatedContainer(
-              duration: Tokens.motion(context, Tokens.motionFast),
-              curve: Tokens.motionFastCurve,
-              width: size.width,
-              height: size.height,
-              decoration: BoxDecoration(
-                color: on ? t.accent : (busy ? t.accentSoft : t.switchOff),
-                borderRadius: BorderRadius.circular(size.height / 2),
-                border: busy ? Border.all(color: t.accent) : null,
-              ),
-              child: busy
-                  ? Center(child: Spinner(color: t.accent, size: 10))
-                  : AnimatedAlign(
-                      duration: Tokens.motion(context, Tokens.motionFast),
-                      curve: Tokens.motionFastCurve,
-                      alignment: on
-                          ? Alignment.centerRight
-                          : Alignment.centerLeft,
-                      child: Container(
-                        width: 16,
-                        height: 16,
-                        margin: const EdgeInsets.all(2),
-                        decoration: BoxDecoration(
-                          color: on ? const Color(0xFFFFFFFF) : t.thumbOff,
-                          shape: BoxShape.circle,
-                          boxShadow: const [
-                            BoxShadow(
-                              color: Color(0x400F172A),
-                              offset: Offset(0, 1),
-                              blurRadius: 3,
-                            ),
-                          ],
+        child: Stack(
+          children: [
+            Opacity(
+              opacity: enabled ? 1 : 0.5,
+              child: AnimatedContainer(
+                duration: Tokens.motion(context, Tokens.motionFast),
+                curve: Tokens.motionFastCurve,
+                width: size.width,
+                height: size.height,
+                decoration: BoxDecoration(
+                  color: on ? t.accent : (busy ? t.accentSoft : t.switchOff),
+                  borderRadius: BorderRadius.circular(size.height / 2),
+                  border: busy ? Border.all(color: t.accent) : null,
+                ),
+                child: busy
+                    ? Center(child: Spinner(color: t.accent, size: 10))
+                    : AnimatedAlign(
+                        duration: Tokens.motion(context, Tokens.motionFast),
+                        curve: Tokens.motionFastCurve,
+                        alignment: on
+                            ? Alignment.centerRight
+                            : Alignment.centerLeft,
+                        child: Container(
+                          width: 16,
+                          height: 16,
+                          margin: const EdgeInsets.all(2),
+                          decoration: BoxDecoration(
+                            color: on ? const Color(0xFFFFFFFF) : t.thumbOff,
+                            shape: BoxShape.circle,
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Color(0x400F172A),
+                                offset: Offset(0, 1),
+                                blurRadius: 3,
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
+              ),
             ),
-          ),
+            // Retire a held pointer when its action changes. Keep keyboard
+            // focus and the track/thumb animations outside the keyed subtree.
+            Positioned.fill(
+              child: GestureDetector(
+                key: ValueKey((state, active)),
+                behavior: HitTestBehavior.opaque,
+                onTap: active ? () => onChanged!(!on) : null,
+              ),
+            ),
+          ],
         ),
       ),
     );
