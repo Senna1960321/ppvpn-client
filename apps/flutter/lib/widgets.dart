@@ -1127,14 +1127,42 @@ class ShieldCheckIcon extends StatelessWidget {
   return (value.toStringAsFixed(digits), units[unit]);
 }
 
+/// A dialog can outlive the page below it. Retire it with the account's
+/// inbox, even when a sign-out and a new sign-in share a frame.
+Future<T?> showAccountDialog<T>({
+  required BuildContext context,
+  required AppState app,
+  required Widget Function(BuildContext, Animation<double>) builder,
+}) async {
+  final session = app.messages.session;
+  final initial = session.value;
+  final result = await showFDialog<T>(
+    context: context,
+    builder: (context, _, animation) => ValueListenableBuilder(
+      valueListenable: session,
+      builder: (context, current, _) {
+        if (current == initial) return builder(context, animation);
+        final route = ModalRoute.of(context);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          // A later dialog may already be above this one.
+          if (route != null && route.isActive) route.navigator?.removeRoute(route);
+        });
+        return const SizedBox.shrink();
+      },
+    ),
+  );
+  return session.value == initial ? result : null;
+}
+
 /// The explanation before the privileged service is installed (handoff
 /// "7. 增强模式安装授权"): true on "Continue"; Cancel, Esc or a click outside
 /// give false, which is no failure (the switch stays off).
-Future<bool> confirmInstall(BuildContext context) async {
+Future<bool> confirmInstall(BuildContext context, AppState app) async {
   final s = S.current;
-  final go = await showFDialog<bool>(
+  final go = await showAccountDialog<bool>(
     context: context,
-    builder: (context, _, animation) {
+    app: app,
+    builder: (context, animation) {
       final t = Tokens.of(context);
       return FDialog(
         animation: animation,

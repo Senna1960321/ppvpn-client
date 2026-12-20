@@ -111,7 +111,7 @@ Color statusColor(Tokens t, rust.UiSnapshot snapshot) =>
 /// the install explanation ("Cancel" leaves it off, no failure). The client
 /// then installs it behind the system's admin prompt (`WaitingPermission`).
 Future<void> turnOnEnhanced(BuildContext context, AppState app) async {
-  if (!app.snapshot.value.serviceInstalled && !await confirmInstall(context))
+  if (!app.snapshot.value.serviceInstalled && !await confirmInstall(context, app))
     return;
   await app.connectIn(rust.UiConnectionMode.enhanced);
 }
@@ -853,7 +853,7 @@ class _InstallHint extends StatelessWidget {
             label: s('installBtn'),
             height: 26,
             onPress: () async {
-              if (await confirmInstall(context)) await app.installService();
+              if (await confirmInstall(context, app)) await app.installService();
             },
           ),
         ],

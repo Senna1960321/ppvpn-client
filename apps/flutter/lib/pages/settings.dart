@@ -47,7 +47,7 @@ class SettingsPage extends StatelessWidget {
               const SizedBox(height: Tokens.groupGap),
               _Account(app: app, snapshot: snapshot),
               const SizedBox(height: Tokens.groupGap),
-              _Advanced(snapshot: snapshot),
+              _Advanced(app: app, snapshot: snapshot),
             ],
           ),
         ),
@@ -506,34 +506,18 @@ class _Account extends StatelessWidget {
   }
 }
 
-/// A dialog route can outlive the page below it, even across a sign-in.
-/// Use the same session boundary that retires the account's inbox.
 Future<void> confirmSignOut(BuildContext context, AppState app) async {
-  final session = app.messages.session;
-  final initial = session.value;
   final s = S.current;
-  final confirmed = await showFDialog<bool>(
+  final confirmed = await showAccountDialog<bool>(
     context: context,
-    builder: (context, style, animation) => ValueListenableBuilder(
-      valueListenable: session,
-      builder: (context, current, _) {
-        if (current != initial) {
-          final route = ModalRoute.of(context);
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            // A later dialog may already be above this one.
-            if (route != null && route.isActive) route.navigator?.removeRoute(route);
-          });
-          return const SizedBox.shrink();
-        }
-        return FDialog(
-          animation: animation,
-          semanticsLabel: s('signOutQ'),
-          builder: (context, style) => ConfirmContent(title: s('signOutQ'), body: s('signOutD'), confirm: s('signOut')),
-        );
-      },
+    app: app,
+    builder: (context, animation) => FDialog(
+      animation: animation,
+      semanticsLabel: s('signOutQ'),
+      builder: (context, style) => ConfirmContent(title: s('signOutQ'), body: s('signOutD'), confirm: s('signOut')),
     ),
   );
-  if (confirmed == true && session.value == initial) await app.signOut();
+  if (confirmed == true) await app.signOut();
 }
 
 /// A confirmation's content: title, text, Cancel and the action. Pops
@@ -588,7 +572,9 @@ class ConfirmContent extends StatelessWidget {
 }
 
 class _Advanced extends StatelessWidget {
-  const _Advanced({required this.snapshot});
+  const _Advanced({required this.app, required this.snapshot});
+
+  final AppState app;
 
   final rust.UiSnapshot snapshot;
 
@@ -650,9 +636,10 @@ class _Advanced extends StatelessWidget {
     );
   }
 
-  Future<void> _showDiagnostics(BuildContext context) => showFDialog<void>(
+  Future<void> _showDiagnostics(BuildContext context) => showAccountDialog<void>(
     context: context,
-    builder: (context, style, animation) => FDialog(
+    app: app,
+    builder: (context, animation) => FDialog(
       animation: animation,
       semanticsLabel: S.current('diagnostics'),
       builder: (context, style) => Padding(
