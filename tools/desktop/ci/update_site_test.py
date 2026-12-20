@@ -78,6 +78,24 @@ class Build(unittest.TestCase):
         return sorted(os.path.relpath(os.path.join(root, name), self.out.name)
                       for root, _, names in os.walk(self.out.name) for name in names)
 
+    def test_swapped_mac_assets_with_valid_hashes_do_not_build_feeds(self):
+        for prefix in ("", "install_"):
+            with self.subTest(prefix=prefix):
+                release(self.assets.name, packages="signed")
+                paths = [os.path.join(self.assets.name, f"release-meta-macos-{arch}.json")
+                         for arch in ("arm64", "x64")]
+                with open(paths[0]) as arm, open(paths[1]) as intel:
+                    a, b = json.load(arm), json.load(intel)
+                for key in ("file", "length", "sha256", "ed_signature"):
+                    field = prefix + key
+                    a[field], b[field] = b[field], a[field]
+                for path, meta in zip(paths, (a, b)):
+                    with open(path, "w") as f:
+                        json.dump(meta, f)
+                with self.assertRaisesRegex(site.Refused, "macos-arm64"):
+                    self.build()
+                self.assertEqual(self.written(), [])
+
     def test_stable_release(self):
         release(self.assets.name)
         self.assertEqual(self.build(), [

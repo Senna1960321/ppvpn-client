@@ -100,6 +100,9 @@ for platform in "${PLATFORMS[@]}"; do
   [[ "$(field .sha256)" == "$(sha256 "$DIR/$file")" ]] || die "$platform: $file does not have the release-meta's SHA-256"
   # macOS and Windows update through Sparkle/WinSparkle, which verify the EdDSA signature.
   [[ -n "$(field .ed_signature)" ]] || die "$platform: ed_signature is missing"
+  if [[ "$platform" == macos-* && "$file" != *-"$platform".dmg && "$file" != *-"$platform".zip ]]; then
+    die "$platform: installer does not match the platform"
+  fi
   FILE[$platform]="$file"
   # The first-install package: all three fields valid, or none, and its EdDSA signature when
   # the release has one; install_path is the upload's.
@@ -115,6 +118,7 @@ for platform in "${PLATFORMS[@]}"; do
     install="$(field .install_file)"
     [[ "$install" =~ ^[A-Za-z0-9._+~-]+\.pkg$ ]] || die "$platform: unexpected install_file: $install"
     [[ -f "$DIR/$install" ]] || die "$platform: $install is missing"
+    [[ "$install" == *-"$platform".pkg ]] || die "$platform: package does not match the platform"
     jq -e '(.install_length | type) == "number" and (.install_sha256 | type) == "string"' "$meta" >/dev/null \
       || die "$platform: install_length must be a number and install_sha256 a string"
     [[ "$(field .install_sha256)" =~ ^[0-9a-f]{64}$ ]] || die "$platform: install_sha256 is not 64 hex characters"

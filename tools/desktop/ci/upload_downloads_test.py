@@ -126,6 +126,21 @@ class UploadDownloads(unittest.TestCase):
         log = self.bucket / ".calls"
         return [line.split(" ", 1)[1] for line in log.read_text().splitlines() if line.startswith(operation + " ")] if log.exists() else []
 
+    def test_swapped_mac_assets_with_valid_hashes_fail_before_upload(self):
+        self.add_packages(signed=True)
+        names = ("macos-arm64", "macos-x64")
+        metadata = [json.loads((self.release / f"release-meta-{name}.json").read_text()) for name in names]
+        for prefix in ("", "install_"):
+            with self.subTest(prefix=prefix):
+                for name, other in zip(names, reversed(metadata)):
+                    self.write_meta(name, **{prefix + k: other[prefix + k]
+                                             for k in ("file", "length", "sha256", "ed_signature")})
+                result = self.run_script("--plan")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("macos-arm64", result.stderr)
+                for name, original in zip(names, metadata):
+                    self.write_meta(name, **original)
+
     def test_plan_names_the_keys_without_the_bucket(self):
         env = {key: "" for key in ("R2_BUCKET", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")}
         result = self.run_script("--plan", **env)

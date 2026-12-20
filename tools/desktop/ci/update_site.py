@@ -121,6 +121,10 @@ def load_release(assets):
         if os.path.basename(meta["file"]) != meta["file"]:
             raise Refused(f"{platform}: file is not a bare file name")
         check_file(assets, platform, meta["file"], meta["length"], meta["sha256"])
+        # The signature and digest travel with an installer. They still match
+        # if both Mac metadata records are assigned to the opposite CPU.
+        if platform in SILENT and not meta["file"].endswith((f"-{platform}.dmg", f"-{platform}.zip")):
+            raise Refused(f"{platform}: installer does not match the platform")
         if meta.get("install_ed_signature"):
             if platform not in SILENT:
                 raise Refused(f"{platform}: install_ed_signature is for macOS only")
@@ -134,6 +138,8 @@ def load_release(assets):
             if not isinstance(meta.get("install_sha256"), str):
                 raise Refused(f"{platform}: install_sha256 is missing")
             check_file(assets, platform, install, meta["install_length"], meta["install_sha256"])
+            if not install.endswith(f"-{platform}.pkg"):
+                raise Refused(f"{platform}: package does not match the platform")
         metas[platform] = meta
     for key in ("version", "build", "channel"):
         values = {meta.get(key) for meta in metas.values()}
