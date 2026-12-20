@@ -360,8 +360,11 @@ class AppState with WidgetsBindingObserver {
         } else if (next.phase != rust.UiPhase.reconnecting) {
           connectedSince = null;
         }
+        // A revision identifies a profile within a session and team. The
+        // bridge can batch the intermediate signed-out or empty snapshot away.
+        final resetCatalog = changed || events.resetTraffic || next.teamId != snapshot.value.teamId;
         snapshot.value = next;
-        _refreshNodes(next);
+        _refreshNodes(next, resetCatalog: resetCatalog);
       }
       final sample = events.traffic;
       // A rate in a transition batch can belong to the previous session.
@@ -433,15 +436,20 @@ class AppState with WidgetsBindingObserver {
     }
   }
 
-  void _refreshNodes(rust.UiSnapshot next) {
-    if (next.profileRevision != _revision || next.localProxyGeneration != _proxyGeneration) {
+  void _refreshNodes(rust.UiSnapshot next, {bool resetCatalog = false}) {
+    final revision = next.auth == rust.UiAuth.signedIn ? next.profileRevision : null;
+    final reload = resetCatalog || revision != _revision;
+    if (reload || next.localProxyGeneration != _proxyGeneration) {
       _discardProbes();
     }
-    if (next.profileRevision != _revision) {
-      _revision = next.profileRevision;
+    if (reload) {
       try {
-        nodes.value = rust.nodes();
+        nodes.value = revision == null ? const [] : rust.nodes();
+        _revision = revision;
       } catch (error) {
+        // Never display the previous catalog or cache a failed read.
+        _revision = null;
+        nodes.value = const [];
         debugPrint('nodes: $error');
       }
     }

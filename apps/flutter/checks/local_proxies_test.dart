@@ -5,8 +5,14 @@ import 'package:ppvpn_flutter/app_state.dart';
 import 'package:ppvpn_flutter/src/rust/api.dart';
 import 'package:ppvpn_flutter/src/rust/frb_generated.dart';
 
-UiSnapshot state({String revision = 'r1', int? generation = 1, UiAuth auth = UiAuth.signedIn}) => UiSnapshot(
+UiSnapshot state({
+  String revision = 'r1',
+  int? generation = 1,
+  UiAuth auth = UiAuth.signedIn,
+  String team = 'first',
+}) => UiSnapshot(
   auth: auth,
+  teamId: team,
   profile: UiProfile.ready,
   profilePrevious: false,
   profileRevision: revision,
@@ -38,15 +44,19 @@ class FakeApi implements RustLibApi {
     return pending.future;
   }
 
-  Future<void> emit(UiSnapshot snapshot) async {
+  Future<void> emit(UiSnapshot snapshot, {bool reset = false}) async {
     final pending = pendingEvent;
     pendingEvent = Completer<UiEvents>();
-    pending.complete(UiEvents(snapshot: snapshot, probes: const []));
+    pending.complete(UiEvents(snapshot: snapshot, probes: const [], resetTraffic: reset));
     await flush();
   }
 
+  bool failNodes = false;
   @override
-  List<UiNode> crateApiNodes() => nodes;
+  List<UiNode> crateApiNodes() {
+    if (failNodes) throw StateError('nodes not available');
+    return nodes;
+  }
 
   @override
   Future<List<UiLocalProxy>> crateApiLocalProxies({required int generation}) {
@@ -80,6 +90,28 @@ void main() {
     app.stop();
     await flush();
     RustLib.dispose();
+  });
+
+  test('teams may reuse a revision with a different node list', () async {
+    api.nodes = [node('b')];
+    await api.emit(state(team: 'second', generation: 2));
+    expect(app.nodes.value.map((item) => item.id), ['b']);
+  });
+
+  test('a coalesced logout invalidates the previous catalog despite matching revision and team', () async {
+    api.nodes = [node('b')];
+    await api.emit(state(generation: 3), reset: true);
+    expect(app.nodes.value.map((item) => item.id), ['b']);
+  });
+
+  test('a failed replacement hides the previous list and retries the same revision', () async {
+    api.failNodes = true;
+    await api.emit(state(revision: 'r2', generation: 2));
+    expect(app.nodes.value, isEmpty);
+    api.failNodes = false;
+    api.nodes = [node('b')];
+    await api.emit(state(revision: 'r2', generation: 2));
+    expect(app.nodes.value.map((item) => item.id), ['b']);
   });
 
   test('new node proxies refresh only after the live profile is applied', () async {
