@@ -2,9 +2,11 @@
 
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 
 SCRIPT = Path(__file__).resolve().parents[3] / "apps/flutter/scripts/ci-build.sh"
@@ -43,3 +45,35 @@ if [ "$COUNT" -ge 2 ]; then echo extra > build/ios/ipa/second.ipa; fi
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("IPA", result.stderr)
                 self.assertEqual((out / "notes").read_text(), "keep")
+
+    def test_exported_app_and_extension_must_match_the_job(self):
+        build = SCRIPT.read_text()
+        start = build.index("      # The Runner that ships")
+        end = build.index("\n    else", start)
+        script = 'bundle=$1 version=0.8.1 build=27\n' + build[start:end]
+        app = "Payload/Runner.app"
+        tunnel = app + "/PlugIns/PacketTunnel.appex"
+        identifier = "com.peakpassvpn.ppvpn"
+        cases = [(None, None)]
+        for bundle in (app, tunnel):
+            for field in ("CFBundleVersion", "CFBundleShortVersionString", "CFBundleIdentifier"):
+                cases.append((bundle, field))
+        for changed, field in cases:
+            with self.subTest(bundle=changed, field=field), tempfile.TemporaryDirectory() as directory:
+                ipa = Path(directory) / "current build.ipa"
+                (ipa.parent / "build/ios").mkdir(parents=True)
+                with zipfile.ZipFile(ipa, "w") as archive:
+                    for path, name, suffix in ((app, "Runner", ""), (tunnel, "PacketTunnel", ".tunnel")):
+                        info = dict(CFBundleVersion="27", CFBundleShortVersionString="0.8.1",
+                                    CFBundleIdentifier=identifier + suffix)
+                        if path == changed:
+                            info[field] = "26"
+                        archive.writestr(path + "/" + name, b"fixture")
+                        archive.writestr(path + "/Info.plist", plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
+                result = subprocess.run(["bash", "-euc", script, "test", ipa], cwd=directory,
+                                        capture_output=True, text=True)
+                if changed:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(field, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)

@@ -619,6 +619,23 @@ case $os in
       fi
       bundle=${ipas[0]}
       # The Runner that ships, after the export's own processing.
+      # Check both final plists before this IPA can be handed to TestFlight.
+      python3 - "$bundle" "$version" "$build" <<'PYINFO'
+import plistlib
+import sys
+import zipfile
+
+ipa, version, build = sys.argv[1:]
+app = "Payload/Runner.app"
+with zipfile.ZipFile(ipa) as archive:
+    for path, suffix in ((app, ""), (app + "/PlugIns/PacketTunnel.appex", ".tunnel")):
+        info = plistlib.loads(archive.read(path + "/Info.plist"))
+        expected = {"CFBundleIdentifier": "com.peakpassvpn.ppvpn" + suffix,
+                    "CFBundleShortVersionString": version, "CFBundleVersion": build}
+        for key, value in expected.items():
+            if info.get(key) != value:
+                sys.exit(f"{path}: {key} does not match the release")
+PYINFO
       runner=build/ios/Runner.shipped
       unzip -p "$bundle" Payload/Runner.app/Runner >"$runner"
       tunnel_binary=build/ios/PacketTunnel.shipped
