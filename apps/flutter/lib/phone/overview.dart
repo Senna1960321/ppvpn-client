@@ -575,10 +575,21 @@ class _OrbState extends State<_Orb> with TickerProviderStateMixin {
         child: ExcludeSemantics(child: face(false)),
       );
     }
+    final app = widget.app;
+    final session = app.teamSession.value;
     return Pressable(
       key: const ValueKey('connect'),
-      onPress: () =>
-          unawaited(on ? widget.app.disconnect() : widget.app.connect()),
+      gestureKey: ValueKey((session, snapshot.teamId, snapshot.phase)),
+      onPress: () {
+        // A snapshot can arrive after pointer down but before the next build.
+        final current = app.snapshot.value;
+        if (session != app.teamSession.value ||
+            current.teamId != snapshot.teamId ||
+            current.phase != snapshot.phase) {
+          return;
+        }
+        unawaited(on ? app.disconnect() : app.connect());
+      },
       label: label,
       radius: Tokens.phoneOrb / 2,
       builder: (context, pressed) => face(pressed),
