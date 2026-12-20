@@ -74,6 +74,29 @@ class PushTest {
     private fun host(fetch: ((String?) -> Unit) -> Unit = {}) =
         PushPlugin(activity, channel, fetch).also { plugin = it }
 
+    @Test fun tokenRotationWithActivityEnqueuesOnlyOneRegistrationPerUpdate() {
+        host()
+        channel.call("start")
+        val service = Robolectric.buildService(PushMessagingService::class.java).create().get()
+        val manager = WorkManager.getInstance(service)
+        service.onNewToken("first")
+        service.onNewToken("second")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("first", "second"), channel.values("token").map { it["token"] })
+        assertEquals(2, manager.getWorkInfosForUniqueWork("ppvpn-fcm-registration").get().size)
+    }
+
+    @Test fun fetchedTokenIsPublishedOnceAndRefreshDoesNotReplayTheSameValue() {
+        val host = host { done -> done("current") }
+        channel.call("start")
+        shadowOf(Looper.getMainLooper()).idle()
+        host.refresh()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("current"), channel.values("token").map { it["token"] })
+        val work = WorkManager.getInstance(activity).getWorkInfosForUniqueWork("ppvpn-fcm-registration")
+        assertEquals(1, work.get().size)
+    }
+
     @Test fun tokenRotationWithoutActivityQueuesEveryUpdate() {
         val service = Robolectric.buildService(PushMessagingService::class.java).create().get()
         val manager = WorkManager.getInstance(service)

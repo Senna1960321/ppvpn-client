@@ -73,9 +73,11 @@ class PushPlugin(
             if (closed || request != attempt) return@fetchToken
             requesting = false
             handler.removeCallbacks(timedOut)
-            if (!value.isNullOrBlank()) {
+            if (!value.isNullOrBlank() && value != prefs.getString(TOKEN, null)) {
+                // Each writer schedules its own registration. The preference
+                // listener is the only path forwarding changes to Dart.
                 prefs.edit().putString(TOKEN, value).apply()
-                token(value)
+                PushTokenWorker.enqueue(activity)
             }
         }
     }
@@ -93,7 +95,6 @@ class PushPlugin(
                 requesting = false
                 timeout?.let(handler::removeCallbacks)
                 token(it)
-                PushTokenWorker.enqueue(activity)
             }
         }
     }
