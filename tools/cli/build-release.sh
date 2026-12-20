@@ -148,13 +148,18 @@ macos)
 	# Symbols out before signing: a dSYM (the symbol tables of both slices;
 	# release builds carry no DWARF, which dsymutil warns about), then strip.
 	symbols=$work/ppvpn.dSYM
-	dsymutil "$bin" -o "$symbols" 2>&1 | grep -v 'no debug symbols in executable' || true
+	dsymutil "$bin" -o "$symbols" 2>&1 | sed '/no debug symbols in executable/d'
 	for arch in "${archs[@]}"; do
 		nm -arch "$arch" "$symbols/Contents/Resources/DWARF/ppvpn" | grep 'ppvpn_cli8commands3run' >/dev/null \
 			|| fail "the dSYM lacks the CLI's symbols ($arch)"
 	done
 	strip "$bin"
-	! nm -arch arm64 "$bin" 2>/dev/null | grep 'ppvpn_cli8commands3run' >/dev/null || fail "the shipped ppvpn still has symbols"
+	for arch in "${archs[@]}"; do
+		nm -arch "$arch" "$bin" >"$work/stripped.nm" || fail "cannot inspect the stripped CLI ($arch)"
+		if grep -F 'ppvpn_cli8commands3run' "$work/stripped.nm" >/dev/null; then
+			fail "the shipped ppvpn still has symbols ($arch)"
+		fi
+	done
 	# The desktop app's Developer ID (tools/desktop/ci/build-macos-native.sh):
 	# Apple's designated requirement (identifier, Team ID) carries across
 	# updates and certificate renewals, and with it the Keychain item's
