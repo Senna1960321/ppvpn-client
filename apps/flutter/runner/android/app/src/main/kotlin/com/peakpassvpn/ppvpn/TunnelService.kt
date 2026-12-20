@@ -76,15 +76,16 @@ class TunnelService : VpnService() {
         }
     }
 
+    @Synchronized
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
         when (intent?.action) {
             ACTION_START -> {
                 promoteForeground()
-                run(::start)
+                run { start(startId) }
             }
             ACTION_STOP -> stop(startId)
-            else -> run { if (state == STATE_OFF) stopSelfResult(startId) }
+            else -> run { if (state == STATE_OFF) finishCommand(startId) }
         }
         return START_NOT_STICKY
     }
@@ -144,7 +145,7 @@ class TunnelService : VpnService() {
     }
 
     /** On the worker. */
-    private fun start() {
+    private fun start(startId: Int) {
         if (state != STATE_OFF) {
             publish()
             return
@@ -164,8 +165,7 @@ class TunnelService : VpnService() {
         Log.e(TAG, "start: $failure")
         shutDown()
         set(STATE_OFF)
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelfResult(lastStartId)
+        finishCommand(startId)
     }
 
     /** The TUN, the network, the host: null once the host serves, else its error as JSON. */
@@ -225,6 +225,15 @@ class TunnelService : VpnService() {
             shutDown()
             set(STATE_OFF)
         }
+        finishCommand(startId)
+    }
+
+    // A restart promotes immediately on the main thread, even if its worker
+    // is still behind this stop or failed start. Keep the check and demotion
+    // atomic with onStartCommand so the new foreground service stays visible.
+    @Synchronized
+    private fun finishCommand(startId: Int) {
+        if (startId != lastStartId) return
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelfResult(startId)
     }

@@ -133,6 +133,38 @@ class TunnelServiceTest {
         }
     }
 
+    @Test fun queuedStopDoesNotDemoteANewerStart() = pendingRestart(TunnelService.ACTION_STOP)
+
+    @Test fun failedStartDoesNotDemoteANewerStart() = pendingRestart(TunnelService.ACTION_START)
+
+    private fun pendingRestart(firstAction: String) {
+        val controller = Robolectric.buildService(TunnelService::class.java).create()
+        val service = controller.get()
+        val worker = field(service, "worker") as ExecutorService
+        val shadow = org.robolectric.Shadows.shadowOf(service)
+        val releaseFirst = CountDownLatch(1)
+        val releaseRestart = CountDownLatch(1)
+        try {
+            // Hold both worker commands until the main thread has promoted the
+            // new start, then inspect the interval between them. The fixture's
+            // null settings deterministically fail any start that reaches open.
+            worker.execute { check(releaseFirst.await(5, TimeUnit.SECONDS)) }
+            service.onStartCommand(Intent(firstAction), 0, 10)
+            val between = worker.submit<Boolean> { shadow.isForegroundStopped }
+            worker.execute { check(releaseRestart.await(5, TimeUnit.SECONDS)) }
+            service.onStartCommand(Intent(TunnelService.ACTION_START), 0, 11)
+            releaseFirst.countDown()
+            assertFalse("older command removed the new notification", between.get(5, TimeUnit.SECONDS))
+            releaseRestart.countDown()
+            worker.submit {}.get(5, TimeUnit.SECONDS)
+            assertTrue("latest failure must still demote", shadow.isForegroundStopped)
+        } finally {
+            releaseFirst.countDown()
+            releaseRestart.countDown()
+            controller.destroy()
+        }
+    }
+
     private fun field(service: TunnelService, name: String): Any? =
         TunnelService::class.java.getDeclaredField(name).apply { isAccessible = true }.get(service)
 
