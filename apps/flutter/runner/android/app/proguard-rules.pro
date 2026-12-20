@@ -10,3 +10,6 @@
 
 # The saved sign-in's key (apps/flutter/rust src/android.rs): seal and open.
 -keep class com.peakpassvpn.ppvpn.Credentials { *; }
+
+# Background WorkManager FCM token registration JNI entry point (#539).
+-keep class com.peakpassvpn.ppvpn.NativePushToken { *; }

@@ -44,6 +44,7 @@ pub(crate) struct Bridge {
 }
 
 static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+static START_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 pub(crate) struct Events {
@@ -234,6 +235,18 @@ fn resolve_api_base(
 /// Creates the client once. The connection mode is the client's persisted
 /// one: the overview's two switches choose it (`api::set_connection_mode`).
 pub(crate) fn start() -> Result<&'static Bridge, String> {
+    start_shared()
+}
+
+/// Initializes or reuses the singleton bridge from Android's background
+/// `PushTokenWorker` without creating a second refresh coordinator.
+#[cfg(target_os = "android")]
+pub(crate) fn start_for_push() -> Result<&'static Bridge, String> {
+    start_shared()
+}
+
+fn start_shared() -> Result<&'static Bridge, String> {
+    let _guard = START_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(bridge) = BRIDGE.get() {
         return Ok(bridge);
     }

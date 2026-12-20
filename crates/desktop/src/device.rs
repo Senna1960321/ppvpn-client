@@ -141,6 +141,25 @@ impl Client {
         self.set_push_token_with_environment(token, bundle_id, None);
     }
 
+    /// True once `token` is persisted and confirmed registered for the current
+    /// signed-in session (used by Android's background `PushTokenWorker`).
+    pub fn push_token_registered(&self, token: &str) -> bool {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(session) = self.current_session() else {
+            return false;
+        };
+        let registered = {
+            let state = self.session_state();
+            state.is_session(session) && state.device == DeviceState::Registered
+        };
+        registered
+            && read_os_token(&self.config.data_dir)
+                .is_some_and(|persisted| persisted.token == trimmed)
+    }
+
     /// Like [`Self::set_push_token`], carrying the signed APNs environment
     /// (`sandbox` or `production`) when known on Apple platforms (#539).
     pub fn set_push_token_with_environment(

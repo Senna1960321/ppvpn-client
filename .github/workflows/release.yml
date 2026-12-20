@@ -781,6 +781,18 @@ jobs:
           (umask 077 && base64 -d <<<"$ANDROID_UPLOAD_KEYSTORE" > "$keystore")
           echo "ANDROID_KEYSTORE_FILE=$keystore" >> "$GITHUB_ENV"
           echo "SIGNED=true" >> "$GITHUB_ENV"
+      - name: Firebase Android configuration
+        if: env.STABLE == 'true'
+        env:
+          ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -z "$ANDROID_GOOGLE_SERVICES_JSON" ]; then
+            echo "::warning::No Firebase Android configuration: FCM is disabled in this build"
+            exit 0
+          fi
+          config="$RUNNER_TEMP/ppvpn-google-services.json"
+          (umask 077 && printf '%s' "$ANDROID_GOOGLE_SERVICES_JSON" > "$config")
+          echo "ANDROID_GOOGLE_SERVICES_FILE=$config" >> "$GITHUB_ENV"
       - id: build
         name: Build the App Bundle
         env:
@@ -804,6 +816,9 @@ jobs:
         run: >-
           tools/desktop/ci/play_upload.py com.peakpassvpn.ppvpn "$AAB" internal
           "$PPVPN_VERSION ($PPVPN_BUILD_NUMBER)"
+      - name: Remove Firebase configuration
+        if: always() && env.ANDROID_GOOGLE_SERVICES_FILE != ''
+        run: rm -f -- "$ANDROID_GOOGLE_SERVICES_FILE" apps/flutter/android/app/google-services.json
       - name: Remove the upload key
         if: always() && env.ANDROID_KEYSTORE_FILE != ''
         run: rm -f "$ANDROID_KEYSTORE_FILE"
@@ -863,6 +878,17 @@ jobs:
           keystore="$RUNNER_TEMP/apk-signing.jks"
           (umask 077 && base64 -d <<<"$KEYSTORE" > "$keystore")
           echo "ANDROID_KEYSTORE_FILE=$keystore" >> "$GITHUB_ENV"
+      - name: Firebase Android configuration
+        env:
+          ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -z "$ANDROID_GOOGLE_SERVICES_JSON" ]; then
+            echo "::warning::No Firebase Android configuration: FCM is disabled in this website APK build"
+            exit 0
+          fi
+          config="$RUNNER_TEMP/ppvpn-apk-google-services.json"
+          (umask 077 && printf '%s' "$ANDROID_GOOGLE_SERVICES_JSON" > "$config")
+          echo "ANDROID_GOOGLE_SERVICES_FILE=$config" >> "$GITHUB_ENV"
       - id: build
         name: Build the website APK
         env:
@@ -887,6 +913,9 @@ jobs:
           python3 tools/desktop/ci/android_release.py --apk "$APK" --out dist/android \
             --version "$PPVPN_VERSION" --build "$PPVPN_BUILD_NUMBER" \
             --signer-sha256 "$ANDROID_APK_SIGNER_SHA256" --apksigner "$apksigner" --apkanalyzer "$apkanalyzer"
+      - name: Remove Firebase configuration
+        if: always() && env.ANDROID_GOOGLE_SERVICES_FILE != ''
+        run: rm -f -- "$ANDROID_GOOGLE_SERVICES_FILE" apps/flutter/android/app/google-services.json
       - name: Remove the app signing key
         if: always() && env.ANDROID_KEYSTORE_FILE != ''
         run: rm -f "$ANDROID_KEYSTORE_FILE"

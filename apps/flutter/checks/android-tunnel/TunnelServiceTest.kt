@@ -108,6 +108,31 @@ class TunnelServiceTest {
         }
     }
 
+    @Test fun promoteForegroundPostsOngoingVpnNotificationAndStopRemovesIt() {
+        val controller = Robolectric.buildService(TunnelService::class.java).create()
+        val service = controller.get()
+        val worker = field(service, "worker") as ExecutorService
+        fun drain() { worker.submit {}.get(5, TimeUnit.SECONDS) }
+        try {
+            val promote = TunnelService::class.java.getDeclaredMethod("promoteForeground").apply {
+                isAccessible = true
+            }
+            promote.invoke(service)
+            val shadow = org.robolectric.Shadows.shadowOf(service)
+            val notif = shadow.lastForegroundNotification
+            org.junit.Assert.assertNotNull("VPN start must promote service to foreground", notif)
+            assertEquals("ppvpn-vpn", notif.channelId)
+            assertTrue((notif.flags and android.app.Notification.FLAG_ONGOING_EVENT) != 0)
+
+            service.onStartCommand(Intent().setAction(TunnelService.ACTION_STOP), 0, 1)
+            drain()
+            assertTrue("VPN stop must remove foreground notification", shadow.isForegroundStopped)
+        } finally {
+            drain()
+            controller.destroy()
+        }
+    }
+
     private fun field(service: TunnelService, name: String): Any? =
         TunnelService::class.java.getDeclaredField(name).apply { isAccessible = true }.get(service)
 

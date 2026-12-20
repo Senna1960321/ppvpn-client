@@ -1102,6 +1102,15 @@ jobs:
       - name: Native tunnel lifecycle
         if: steps.scope.outputs.android == 'true'
         run: apps/flutter/scripts/test-android-tunnel.sh
+      - name: Native FCM push and foreground service tests
+        if: steps.scope.outputs.android == 'true'
+        timeout-minutes: 15
+        run: |
+          python3 -m unittest discover -s apps/flutter/checks -p 'test_android_push_config.py'
+          export GRADLE="$GITHUB_WORKSPACE/apps/flutter/android/gradlew"
+          export PPVPN_TEST_FLUTTER_JAR="$RUNNER_TEMP/flutter-sdk/flutter/bin/cache/artifacts/engine/android-arm64/flutter.jar"
+          export PPVPN_ANDROID_PUSH_TEST_DIR="$RUNNER_TEMP/android-push-tests"
+          apps/flutter/scripts/test-android-push.sh
       - name: APK updater and Play exclusion tests
         if: steps.scope.outputs.android == 'true'
         timeout-minutes: 15
@@ -1131,7 +1140,7 @@ jobs:
         if: steps.scope.outputs.android == 'true'
         run: |
           du -sh target 2>/dev/null || true
-          rm -rf target apps/flutter/build/android-tunnel-tests "$RUNNER_TEMP/android-update-tests"
+          rm -rf target apps/flutter/build/android-tunnel-tests "$RUNNER_TEMP/android-update-tests" "$RUNNER_TEMP/android-push-tests"
           df -h /
       # Hardware acceleration for the emulator.
       - name: KVM

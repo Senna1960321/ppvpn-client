@@ -1,9 +1,14 @@
 package com.peakpassvpn.ppvpn
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -74,7 +79,10 @@ class TunnelService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
         when (intent?.action) {
-            ACTION_START -> run(::start)
+            ACTION_START -> {
+                promoteForeground()
+                run(::start)
+            }
             ACTION_STOP -> stop(startId)
             else -> run { if (state == STATE_OFF) stopSelfResult(startId) }
         }
@@ -92,7 +100,38 @@ class TunnelService : VpnService() {
         worker.shutdown()
         worker.awaitTermination(SHUTDOWN_WAIT_S, TimeUnit.SECONDS)
         set(STATE_OFF)
+        stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
+    }
+
+    private fun promoteForeground() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(VPN_CHANNEL, "VPN connection", NotificationManager.IMPORTANCE_LOW),
+        )
+        val icon = resources.getIdentifier("ic_notification", "drawable", packageName)
+            .takeIf { it != 0 } ?: android.R.drawable.ic_lock_lock
+        val builder = Notification.Builder(this, VPN_CHANNEL)
+            .setSmallIcon(icon)
+            .setContentTitle(SESSION)
+            .setContentText("VPN is running")
+            .setOngoing(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+        packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
+            builder.setContentIntent(
+                PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_IMMUTABLE),
+            )
+        }
+        val notification = builder.build()
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(
+                VPN_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED,
+            )
+        } else {
+            startForeground(VPN_NOTIFICATION_ID, notification)
+        }
     }
 
     /** On the worker; nothing once the service is destroyed (a late onExit). */
@@ -125,6 +164,7 @@ class TunnelService : VpnService() {
         Log.e(TAG, "start: $failure")
         shutDown()
         set(STATE_OFF)
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelfResult(lastStartId)
     }
 
@@ -185,6 +225,7 @@ class TunnelService : VpnService() {
             shutDown()
             set(STATE_OFF)
         }
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelfResult(startId)
     }
 
@@ -225,6 +266,8 @@ class TunnelService : VpnService() {
 
         /** The VPN's name in the system's settings and notification. */
         private const val SESSION = "PPVPN"
+        private const val VPN_CHANNEL = "ppvpn-vpn"
+        private const val VPN_NOTIFICATION_ID = 1
         /** Matches apps/flutter/rust/src/dirs.rs (`ClientConfig.data_dir`). */
         private const val DATA_DIR = "data"
         /** In `filesDir/data`, where the app's client connects (crates/desktop tunnel.rs SOCKET_FILE). */

@@ -79,3 +79,44 @@ fn call(method: &'static JNIStr, input: &[u8]) -> Result<Option<Vec<u8>>, Platfo
     })
     .map_err(failure)
 }
+
+/// WorkManager's bounded, off-main-thread FCM token registration (#539).
+/// Shares the UI's singleton client and credential coordinator; no second
+/// refresh session or Flutter engine is created.
+#[no_mangle]
+pub extern "system" fn Java_com_peakpassvpn_ppvpn_NativePushToken_register<'local>(
+    mut env: jni::EnvUnowned<'local>,
+    _class: JClass<'local>,
+    files_dir: jni::objects::JString<'local>,
+    token: jni::objects::JString<'local>,
+    bundle_id: jni::objects::JString<'local>,
+) -> jni::sys::jboolean {
+    use jni::errors::ThrowRuntimeExAndDefault;
+    env.with_env(|env| -> jni::errors::Result<bool> {
+        let dir = files_dir.try_to_string(env)?;
+        let token = token.try_to_string(env)?;
+        let bundle = bundle_id.try_to_string(env)?;
+        let _ = crate::dirs::APP_DIR.set(dir);
+        let Ok(bridge) = crate::bridge::start_for_push() else {
+            return Ok(false);
+        };
+        bridge.client.set_push_token(token.clone(), Some(bundle));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < until {
+            let snapshot = bridge.client.snapshot();
+            match snapshot.auth {
+                ppvpn_client::AuthState::SignedOut if snapshot.last_error.is_none() => {
+                    return Ok(true);
+                }
+                ppvpn_client::AuthState::SignedIn
+                    if bridge.client.push_token_registered(&token) =>
+                {
+                    return Ok(true);
+                }
+                _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        Ok(false)
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}

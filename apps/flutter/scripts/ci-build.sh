@@ -216,6 +216,7 @@ case $os in
     # The system VPN (runner/android TunnelService), in its own process:
     # only the system binds it.
     replace "$manifest" '^    </application>' '        <service android:name=".TunnelService" android:process=":tunnel"\n            android:exported="false" android:permission="android.permission.BIND_VPN_SERVICE">\n            <intent-filter>\n                <action android:name="android.net.VpnService"/>\n            </intent-filter>\n        </service>\n    </application>'
+    python3 scripts/configure-android-push.py android
     # The release build's signature: the upload key when one is given (its
     # path and secrets read by Gradle from the environment, never written
     # into the project), else the template's debug key.
@@ -529,7 +530,10 @@ sys.stdout.write(paths[0].parent.as_posix())
   )
 fi
 if [ "$os" = android ]; then
-  # versionCode must be positive.
+  # versionCode must be positive. The validated input is decimal,
+  # including a local PPVPN_BUILD_NUMBER with leading zeros (#949).
+  version_code=$((10#$build))
+  if [ "$version_code" -eq 0 ]; then version_code=1; fi
   distribution=${ANDROID_DISTRIBUTION:-$([ "${ANDROID_FORMAT:-apk}" = aab ] && echo play || echo apk)}
   case $distribution in play | apk) ;; *) echo "ANDROID_DISTRIBUTION must be play or apk" >&2; exit 1 ;; esac
   if [ "${ANDROID_FORMAT:-apk}" = aab ] && [ "$distribution" != play ]; then
@@ -538,9 +542,9 @@ if [ "$os" = android ]; then
   android_args=(--flavor "$distribution" --dart-define="PPVPN_ANDROID_CHANNEL=$distribution")
   case ${ANDROID_FORMAT:-apk} in
     apk) flutter build apk --release --target-platform android-arm64,android-x64 \
-      "${android_args[@]}" --build-name "$version" --build-number "$((build > 0 ? build : 1))" ;;
+      "${android_args[@]}" --build-name "$version" --build-number "$version_code" ;;
     aab) flutter build appbundle --release --target-platform android-arm64,android-x64 \
-      "${android_args[@]}" --build-name "$version" --build-number "$((build > 0 ? build : 1))" ;;
+      "${android_args[@]}" --build-name "$version" --build-number "$version_code" ;;
     *) echo "ANDROID_FORMAT must be apk or aab, got '$ANDROID_FORMAT'" >&2; exit 1 ;;
   esac
 elif [ "$os" = ios ]; then
@@ -594,7 +598,7 @@ case $os in
     unzip -q -o -j "$bundle" "$dexes" -d "$dex"
     "$dexdump" "$dex"/classes*.dex >"$dex/dump.txt"
     for kept in tunnel/TunnelHost\$Listener.protect tunnel/TunnelHost\$Listener.onExit \
-        Credentials.seal Credentials.open; do
+        Credentials.seal Credentials.open NativePushToken.register; do
       awk -v class="Lcom/peakpassvpn/ppvpn/${kept%.*};" -v want="${kept##*.}" '
         /Class descriptor/ { inside = index($0, "'"'"'" class "'"'"'") > 0 }
         inside && /name +:/ && index($0, "'"'"'" want "'"'"'") { found = 1 }
