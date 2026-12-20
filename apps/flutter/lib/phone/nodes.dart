@@ -52,9 +52,14 @@ class _PhoneNodesState extends State<PhoneNodes> {
   }
 
   Future<void> _testAll() async {
+    // Flutter and native actions may arrive before the disabled UI rebuilds.
+    if (_testing || !app.snapshot.value.standardReady) return;
     setState(() => _testing = true);
-    await app.testAll(_method);
-    if (mounted) setState(() => _testing = false);
+    try {
+      await app.testAll(_method);
+    } finally {
+      if (mounted) setState(() => _testing = false);
+    }
   }
 
   void _nextMethod() => setState(

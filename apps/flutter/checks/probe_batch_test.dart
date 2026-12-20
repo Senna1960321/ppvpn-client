@@ -149,6 +149,33 @@ void main() {
     expect(app.latency.value[api.nodes.last.id], isA<LatencyFailed>());
   });
 
+  testWidgets('two phone Test All activations before a frame start one batch', (tester) async {
+    tester.view.physicalSize = const Size(430, 932);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final originalPage = samplePage;
+    samplePage = 'nodes';
+    addTearDown(() => samplePage = originalPage);
+    await tester.pumpWidget(PrototypeApp(notice: PhoneShell(app: app)));
+    final testAll = find.byKey(const ValueKey('test-all'));
+
+    await tester.tap(testAll);
+    await tester.tap(testAll);
+    expect(api.batches, hasLength(1));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(testAll);
+    expect(api.batches, hasLength(1));
+
+    api.batches.first.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(testAll);
+    expect(api.batches, hasLength(2));
+    api.batches.last.complete();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('reopening Nodes cannot hand a late result to the next test', (tester) async {
     tester.view.physicalSize = const Size(430, 932);
     tester.view.devicePixelRatio = 1;
