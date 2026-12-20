@@ -192,7 +192,15 @@ class PhoneMe extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 18),
-          _SignOut(onPress: () => unawaited(confirmSignOut(context, app))),
+          ValueListenableBuilder(
+            valueListenable: app.messages.session,
+            builder: (context, session, _) => _SignOut(
+              session: session,
+              onPress: () {
+                if (session == app.messages.session.value) unawaited(confirmSignOut(context, app));
+              },
+            ),
+          ),
           if (Settings.version.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 14),
@@ -462,8 +470,9 @@ class _Row extends StatelessWidget {
 
 /// 退出登录: a 50 card, the text red (15 · 600) and centred.
 class _SignOut extends StatelessWidget {
-  const _SignOut({required this.onPress});
+  const _SignOut({required this.session, required this.onPress});
 
+  final int session;
   final VoidCallback onPress;
 
   @override
@@ -471,6 +480,7 @@ class _SignOut extends StatelessWidget {
     final t = Tokens.of(context);
     return Pressable(
       key: const ValueKey('sign-out'),
+      gestureKey: ValueKey(session),
       onPress: onPress,
       label: S.current('signOut'),
       radius: Tokens.phoneCardRadius,

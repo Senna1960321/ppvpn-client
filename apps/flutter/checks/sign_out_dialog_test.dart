@@ -16,6 +16,25 @@ class _Account extends AppState {
   _Account() : super.fixed(sampleState().snapshot.value);
   int signOuts = 0;
 
+  void replaceSession() {
+    final previous = snapshot.value;
+    snapshot.value = const rust.UiSnapshot(
+      auth: rust.UiAuth.signedOut,
+      profile: rust.UiProfile.loading,
+      profilePrevious: false,
+      phase: rust.UiPhase.off,
+      standardReady: false,
+      unread: 0,
+      routingMode: rust.UiRoutingMode.rules,
+      serviceInstalled: false,
+      connectionMode: rust.UiConnectionMode.compatible,
+      canTakeOver: false,
+      suggestCompatible: false,
+      apiUnreachable: false,
+    );
+    snapshot.value = previous;
+  }
+
   @override
   Future<void> signOut() async {
     signOuts++;
@@ -79,6 +98,28 @@ void main() {
       }
     });
   }
+  for (final rebuilt in [false, true]) {
+    testWidgets('an old Sign Out press cannot request a new confirmation (rebuilt: $rebuilt)', (tester) async {
+      final app = _Account();
+      await tester.pumpWidget(PrototypeApp(notice: PhoneMe(app: app)));
+      final entry = find.byKey(const ValueKey('sign-out'));
+      await tester.scrollUntilVisible(entry, 150);
+      await tester.pumpAndSettle();
+      final press = await tester.startGesture(tester.getCenter(entry));
+      await tester.pump(const Duration(milliseconds: 110));
+      app.replaceSession();
+      if (rebuilt) await tester.pump();
+      await press.up();
+      await tester.pumpAndSettle();
+      final dialog = find.byType(ConfirmContent);
+      expect(dialog, findsNothing);
+      await tester.tap(entry);
+      await tester.pumpAndSettle();
+      expect(dialog, findsOneWidget);
+      expect(app.signOuts, 0);
+    });
+  }
+
   for (final phone in [true, false]) {
     testWidgets(
       'expired confirmation cannot sign out a new account (phone=$phone)',
@@ -102,22 +143,7 @@ void main() {
         await tester.pumpAndSettle();
         final dialog = find.byType(ConfirmContent);
         expect(dialog, findsOneWidget);
-        final previous = app.snapshot.value;
-        app.snapshot.value = const rust.UiSnapshot(
-          auth: rust.UiAuth.signedOut,
-          profile: rust.UiProfile.loading,
-          profilePrevious: false,
-          phase: rust.UiPhase.off,
-          standardReady: false,
-          unread: 0,
-          routingMode: rust.UiRoutingMode.rules,
-          serviceInstalled: false,
-          connectionMode: rust.UiConnectionMode.compatible,
-          canTakeOver: false,
-          suggestCompatible: false,
-          apiUnreachable: false,
-        );
-        app.snapshot.value = previous;
+        app.replaceSession();
         await tester.pumpAndSettle();
         expect(dialog, findsNothing);
         expect(app.signOuts, 0);
