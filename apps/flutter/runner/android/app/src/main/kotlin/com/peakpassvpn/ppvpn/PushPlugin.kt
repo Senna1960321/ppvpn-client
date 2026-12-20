@@ -29,6 +29,7 @@ class PushPlugin(
     private val channel = MethodChannel(messenger, "com.peakpassvpn.ppvpn/push")
     private val prefs = activity.getSharedPreferences(PREFS, Activity.MODE_PRIVATE)
     private val handler = Handler(Looper.getMainLooper())
+    private var lastDeliveredToken: String? = null
     private var ready = false
     private var closed = false
     private var requesting = false
@@ -42,6 +43,9 @@ class PushPlugin(
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "start" -> {
+                    // A new Dart listener needs its own initial delivery. A
+                    // queued preference callback may carry that same value.
+                    lastDeliveredToken = null
                     ready = true
                     prefs.getString(TOKEN, null)?.let(::token)
                     pending?.let { channel.invokeMethod("opened", it) }
@@ -83,7 +87,8 @@ class PushPlugin(
     }
 
     private fun token(value: String) {
-        if (ready && !closed && value.isNotBlank()) {
+        if (ready && !closed && value.isNotBlank() && value != lastDeliveredToken) {
+            lastDeliveredToken = value
             channel.invokeMethod("token", mapOf("token" to value, "bundle_id" to activity.packageName))
         }
     }

@@ -74,6 +74,20 @@ class PushTest {
     private fun host(fetch: ((String?) -> Unit) -> Unit = {}) =
         PushPlugin(activity, channel, fetch).also { plugin = it }
 
+    @Test fun rotationBeforeStartDoesNotRepeatTheInitialToken() {
+        host()
+        val service = Robolectric.buildService(PushMessagingService::class.java).create().get()
+        val background = java.util.concurrent.FutureTask<Unit> { service.onNewToken("recent") }
+        Thread(background).start()
+        background.get(5, java.util.concurrent.TimeUnit.SECONDS)
+        channel.call("start")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("recent"), channel.values("token").map { it["token"] })
+        // A fresh Dart listener must still receive the cached value.
+        channel.call("start")
+        assertEquals(listOf("recent", "recent"), channel.values("token").map { it["token"] })
+    }
+
     @Test fun tokenRotationWithActivityEnqueuesOnlyOneRegistrationPerUpdate() {
         host()
         channel.call("start")
