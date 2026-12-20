@@ -107,6 +107,23 @@ class PushTest {
         assertTrue(channel.values("token").isEmpty())
     }
 
+    @Test fun backgroundRotationWinsBeforeThePreferenceListenerRuns() {
+        val callbacks = mutableListOf<(String?) -> Unit>()
+        host { callbacks.add(it) }
+        channel.call("start")
+        val service = Robolectric.buildService(PushMessagingService::class.java).create().get()
+        // Firebase delivers onNewToken off the main thread. The preference
+        // changes now but the UI listener is posted to the paused looper.
+        val background = java.util.concurrent.FutureTask<Unit> { service.onNewToken("rotated") }
+        Thread(background).start()
+        background.get(5, java.util.concurrent.TimeUnit.SECONDS)
+        assertEquals("rotated", prefs.getString(PushPlugin.TOKEN, null))
+        callbacks.single()("old-fetch")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("rotated", prefs.getString(PushPlugin.TOKEN, null))
+        assertEquals(listOf("rotated"), channel.values("token").map { it["token"] })
+    }
+
     @Test fun timeoutAndTokenRecoveryIgnoreStaleFailureCallback() {
         val callbacks = mutableListOf<(String?) -> Unit>()
         val host = host { callbacks.add(it) }

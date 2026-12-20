@@ -58,6 +58,18 @@ class PushPlugin(
         }
     }
 
+    // onNewToken writes on a worker thread. Its listener can still be
+    // queued when an earlier fetch completes on the main thread. Compare
+    // the persisted value and finish the write under the same lock.
+    private fun fetchUnlessRotated(done: (String?) -> Unit) {
+        val previous = prefs.getString(TOKEN, null)
+        fetchToken { value ->
+            synchronized(tokenWrites) {
+                done(if (prefs.getString(TOKEN, null) == previous) value else null)
+            }
+        }
+    }
+
     fun refresh() {
         if (!ready || closed || requesting) return
         requesting = true
@@ -69,8 +81,8 @@ class PushPlugin(
         }
         timeout = timedOut
         handler.postDelayed(timedOut, 30_000)
-        fetchToken { value ->
-            if (closed || request != attempt) return@fetchToken
+        fetchUnlessRotated { value ->
+            if (closed || request != attempt) return@fetchUnlessRotated
             requesting = false
             handler.removeCallbacks(timedOut)
             if (!value.isNullOrBlank()) {
@@ -148,6 +160,7 @@ class PushPlugin(
             }
         }
 
+        internal val tokenWrites = Any()
         const val PREFS = "ppvpn-push"
         const val TOKEN = "fcm-token"
         private const val ASKED = "notification-permission-asked"

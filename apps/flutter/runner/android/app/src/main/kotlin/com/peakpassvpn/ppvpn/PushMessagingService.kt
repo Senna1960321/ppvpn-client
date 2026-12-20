@@ -8,10 +8,12 @@ open class PushMessagingService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
         // onNewToken also runs with no Activity or Flutter engine. Persist for
         // the next startup; a live PushPlugin observes the same preferences.
-        getSharedPreferences(PushPlugin.PREFS, MODE_PRIVATE)
-            .edit()
-            .putString(PushPlugin.TOKEN, token)
-            .apply()
+        synchronized(PushPlugin.tokenWrites) {
+            getSharedPreferences(PushPlugin.PREFS, MODE_PRIVATE)
+                .edit()
+                .putString(PushPlugin.TOKEN, token)
+                .apply()
+        }
         PushTokenWorker.enqueue(this)
     }
 
