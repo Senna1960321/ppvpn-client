@@ -145,6 +145,9 @@ def run(args):
                                                      args.sample_seconds, stop))
     status = "OK"
     try:
+        # The same output directory may still have the last run's verdict.
+        with open(os.path.join(args.out, "status"), "w") as f:
+            f.write("running\n")
         revision = 1
         engine.call("apply-profile", {"profile": measure.profile(f"soak#{revision}", ports)})
         engine.call("start")
@@ -182,8 +185,9 @@ def run(args):
                     time.sleep(min(rest, max(0, end - time.monotonic())))
                 if engine.process.poll() is not None:
                     raise RuntimeError(f"the engine exited ({engine.process.returncode})")
-    except Exception as e:
-        status = f"FAILED {e}"
+    except BaseException as e:
+        # Ctrl-C and SystemExit also run the final status writer.
+        status = f"FAILED {str(e) or type(e).__name__}"
         raise
     finally:
         stop.set()
