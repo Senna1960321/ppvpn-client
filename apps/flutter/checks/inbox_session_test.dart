@@ -184,6 +184,36 @@ void main() {
     expect(find.text('First inbox'), findsOneWidget);
   }
 
+  testWidgets('a notification during account replacement opens the new inbox', (tester) async {
+    await launch(tester);
+    app.snapshot.value = _snapshot('Second');
+    // The expired route is still active until its deferred removal.
+    await app.openMobileMessage(42);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(api.replies, hasLength(2));
+    api.replies.last.complete(_inbox('Second inbox'));
+    await tester.pumpAndSettle();
+    expect(find.text('First inbox', skipOffstage: false), findsNothing);
+    expect(find.text('Second inbox'), findsOneWidget);
+    expect(find.byType(PhoneMessagesPage), findsNothing);
+    await tester.tap(find.byType(PhoneBack));
+    await tester.pumpAndSettle();
+    expect(find.byType(PhoneMessagesPage), findsOneWidget);
+    expect(find.text('Second inbox'), findsOneWidget);
+  }, variant: TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('a deferred phone notification expires with its session', (tester) async {
+    await launch(tester);
+    app.snapshot.value = _snapshot('Second');
+    await app.openMobileMessage(42);
+    app.snapshot.value = _snapshot(null);
+    await tester.pumpAndSettle();
+    expect(api.replies, hasLength(1));
+    expect(find.byType(PhoneMessagesPage, skipOffstage: false), findsNothing);
+    expect(find.byType(PhoneSignIn), findsOneWidget);
+  });
+
   testWidgets('a new phone login starts with its own inbox request', (tester) async {
     await launch(tester);
     await tester.tap(find.byType(PhoneBack));

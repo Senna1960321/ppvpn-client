@@ -913,13 +913,26 @@ class PhoneTile extends StatelessWidget {
 
 /// One message page per navigator: notification taps reuse its listener
 /// instead of opening the detail underneath a second, empty inbox page.
-final _messageRoutes = Expando<PageRoute<void>>();
+final _messageRoutes = Expando<({PageRoute<void> route, int session})>();
 
 void openMessages(BuildContext context, AppState app) {
   final navigator = Navigator.of(context);
+  // Session retirement defers route removal through a microtask or a swipe.
+  // A new notification must not reuse the still-active retiring listener.
+  final session = app.messages.session.value;
   final existing = _messageRoutes[navigator];
-  if (existing != null && existing.isActive) {
-    navigator.popUntil((route) => identical(route, existing));
+  if (existing != null && existing.session != session) {
+    // Let the old page detach its view listener before a new one reloads.
+    unawaited(WidgetsBinding.instance.endOfFrame.then((_) {
+      if (context.mounted && session == app.messages.session.value) {
+        if (identical(_messageRoutes[navigator]?.route, existing.route)) _messageRoutes[navigator] = null;
+        openMessages(context, app);
+      }
+    }));
+    return;
+  }
+  if (existing != null && existing.route.isActive) {
+    navigator.popUntil((route) => identical(route, existing.route));
     return;
   }
   final route = _phoneRoute<void>(
@@ -931,10 +944,10 @@ void openMessages(BuildContext context, AppState app) {
     ),
     session: app.messages.session,
   );
-  _messageRoutes[navigator] = route;
+  _messageRoutes[navigator] = (route: route, session: session);
   unawaited(
     _pushPhoneRoute<void>(navigator, route, session: app.messages.session).then((_) {
-      if (identical(_messageRoutes[navigator], route)) _messageRoutes[navigator] = null;
+      if (identical(_messageRoutes[navigator]?.route, route)) _messageRoutes[navigator] = null;
     }),
   );
 }
