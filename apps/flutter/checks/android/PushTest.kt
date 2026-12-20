@@ -101,6 +101,23 @@ class PushTest {
         assertEquals(1, channel.values("opened").size)
     }
 
+    @Test fun coldTapSurvivesHostRecreationUntilDartIsReady() {
+        val click = Intent(Intent.ACTION_MAIN)
+            .putExtra("google.message_id", "fcm-id")
+            .putExtra("message_id", "41")
+        activity.intent = click
+        val first = host()
+        first.onIntent(activity.intent)
+        first.close()
+        assertTrue(channel.values("opened").isEmpty())
+
+        val replacement = host()
+        replacement.onIntent(activity.intent)
+        channel.call("start")
+        replacement.onIntent(activity.intent)
+        assertEquals(listOf(mapOf("message_id" to "41")), channel.values("opened"))
+    }
+
     @Test fun missingGooglePlayServicesDegradesCleanlyWithZeroTokenEvents() {
         plugin = PushPlugin(activity, channel)
         channel.call("start")

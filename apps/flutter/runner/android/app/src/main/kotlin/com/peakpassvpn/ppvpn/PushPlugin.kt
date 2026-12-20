@@ -32,7 +32,7 @@ class PushPlugin(
     private var ready = false
     private var closed = false
     private var requesting = false
-    private var pending: Map<String, String>? = null
+    private var pending: Intent? = null
     private var attempt = 0
     private var timeout: Runnable? = null
 
@@ -44,7 +44,7 @@ class PushPlugin(
                 "start" -> {
                     ready = true
                     prefs.getString(TOKEN, null)?.let(::token)
-                    pending?.let { channel.invokeMethod("opened", it) }
+                    pending?.let(::onIntent)
                     pending = null
                     refresh()
                     result.success(null)
@@ -100,7 +100,13 @@ class PushPlugin(
 
     /** Both FCM's background launch extras and our own foreground notifications. */
     fun onIntent(intent: Intent?) {
-        if (intent == null || (intent.action != PushNotifications.OPEN && !intent.hasExtra("google.message_id"))) {
+        if (closed || intent == null || (intent.action != PushNotifications.OPEN && !intent.hasExtra("google.message_id"))) {
+            return
+        }
+        // The Activity can outlive this engine. Until Dart is ready, keep
+        // the original launch intent intact for a replacement host.
+        if (!ready) {
+            pending = intent
             return
         }
         val extra = try {
@@ -114,7 +120,7 @@ class PushPlugin(
         // Activity recreation must not replay the same click.
         listOf("message_id", "extra", "google.message_id").forEach(intent::removeExtra)
         if (intent.action == PushNotifications.OPEN) intent.action = null
-        if (ready) channel.invokeMethod("opened", payload) else pending = payload
+        channel.invokeMethod("opened", payload)
     }
 
     private fun requestPermission() {
@@ -130,6 +136,7 @@ class PushPlugin(
 
     fun close() {
         closed = true
+        pending = null
         handler.removeCallbacksAndMessages(null)
         prefs.unregisterOnSharedPreferenceChangeListener(this)
         channel.setMethodCallHandler(null)
