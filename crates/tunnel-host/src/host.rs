@@ -19,8 +19,11 @@ use crate::log::HostLog;
 use crate::{api_error, request_invalid};
 
 /// The iOS packet tunnel's connection cap (docs/host-integration.md 11,
-/// #388): the system ends the extension at 50 MiB.
-const IOS_MAX_CONNECTIONS: u32 = 128;
+/// #388): the system ends the extension at 50 MiB, while 128 live sessions
+/// occupy ~11.3 MiB on device and starve DNS/TCP once HTTP/3 QUIC 5-minute
+/// UDP mappings and background app keep-alives accumulate. 384 keeps worst-case
+/// footprint well under 25 MiB while preventing session starvation.
+const IOS_MAX_CONNECTIONS: u32 = 384;
 /// How long `stop` waits for the runtime's tasks after the engine is down.
 const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(2);
 
@@ -170,7 +173,17 @@ pub(crate) fn start(
         platform,
         options,
         exit,
-        |config| config,
+        |config| {
+            if platform == Platform::Ios {
+                return config.with_socket_protect(ppvpn_core::SocketProtect::new(|fd| {
+                    let iface = lock(&NETWORK)
+                        .as_ref()
+                        .and_then(|state| state.interface.clone());
+                    ppvpn_core::bind_ios_socket(fd, iface.as_deref())
+                }));
+            }
+            config
+        },
     )
 }
 

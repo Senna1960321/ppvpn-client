@@ -58,7 +58,7 @@ typedef void (*ppvpn_tunnel_exit_fn)(void *context, const char *reason);
  * - state_dir: a directory the host may write (rule-set cache, logs);
  *   created if missing. iOS: inside the App Group container.
  * - options: JSON or NULL. Fields (all optional):
- *     "max_connections": 0 means unlimited; default 128 on iOS (#388),
+ *     "max_connections": 0 means unlimited; default 384 on iOS (#388),
  *         512 on Android;
  *     "log_level": "info" | "debug" (one line per connection and DNS
  *         query, domains included: diagnosis only), default "info".

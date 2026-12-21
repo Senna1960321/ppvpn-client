@@ -225,6 +225,11 @@ impl FakeRuntime {
         self.config.lock().unwrap().clone()
     }
 
+    /// The connection-record sampling interval currently requested by the engine.
+    pub(crate) fn record_interval(&self) -> Option<Duration> {
+        *self.record_interval.lock().unwrap()
+    }
+
     /// The next `op` fails with `error` (once).
     pub(crate) fn fail_next(&self, op: Op, error: RuntimeError) {
         self.failures.lock().unwrap().insert(op, error);

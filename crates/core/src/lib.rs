@@ -35,7 +35,7 @@ pub use config::{
 pub use engine::{tracing_layer, Engine, LOCAL_PROXY_CONTRACT_VERSION};
 pub use error::{codes, Error};
 pub use event::{Event, EventItem, EventKind, EventReceiver, LogReceiver};
-pub use mobile::{tun_settings, NetworkKind, NetworkState, TunSettings};
+pub use mobile::{bind_ios_socket, tun_settings, NetworkKind, NetworkState, TunSettings};
 pub use request::{
     ApplyRequest, ApplyResult, ClearedPin, Pin, PinClearReason, RouteFailoverPolicy, RoutingMode,
     SwitchKind,

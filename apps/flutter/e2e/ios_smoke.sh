@@ -9,11 +9,20 @@ cd "$(dirname "$0")/.."
 udid=$(xcrun simctl list devices available --json | python3 -c '
 import json, sys
 runtimes = json.load(sys.stdin)["devices"]
+def runtime_key(pair):
+    parts = pair[0].rsplit(".iOS-", 1)[1].split("-")
+    version = []
+    for part in parts:
+        if part.isdigit():
+            version.append(int(part))
+        else:
+            break
+    return (version, len(version) == len(parts))
 phones = [(runtime, device) for runtime, devices in runtimes.items() if ".iOS-" in runtime
-          for device in devices if device["name"].startswith("iPhone")]
+          for device in devices if device["name"].startswith("iPhone") and device.get("isAvailable", True)]
 if not phones:
     sys.exit("no iPhone simulator")
-print(max(phones, key=lambda pair: [int(part) for part in pair[0].rsplit(".iOS-", 1)[1].split("-")])[1]["udid"])
+print(max(phones, key=runtime_key)[1]["udid"])
 ')
 xcrun simctl boot "$udid" 2>/dev/null || true
 xcrun simctl bootstatus "$udid" -b

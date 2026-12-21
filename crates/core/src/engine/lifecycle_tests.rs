@@ -807,3 +807,34 @@ async fn the_status_shows_the_replaced_routes_while_running() {
         .get("replaced_routes")
         .is_none());
 }
+
+#[tokio::test]
+async fn soft_route_failover_sampling_tracks_explicit_policy() {
+    use crate::request::RouteFailoverPolicy;
+
+    let (engine, fake) = engine();
+    engine.apply(ApplyRequest::new(profile(R1))).await.unwrap();
+    engine.start().await.unwrap();
+    assert_eq!(
+        fake.record_interval(),
+        None,
+        "without an explicit route-dispatch policy, soft failover sampling stays disabled"
+    );
+
+    let with_policy =
+        ApplyRequest::new(profile(R1)).with_route_failover_policy(RouteFailoverPolicy::default());
+    let updated = engine.apply(with_policy.clone()).await.unwrap();
+    assert!(!updated.applied, "policy-only update must not rebuild Sail");
+    assert_eq!(fake.record_interval(), Some(Duration::from_secs(5)));
+
+    let cleared = engine.apply(ApplyRequest::new(profile(R1))).await.unwrap();
+    assert!(!cleared.applied);
+    assert_eq!(fake.record_interval(), None);
+
+    engine.apply(with_policy).await.unwrap();
+    assert_eq!(fake.record_interval(), Some(Duration::from_secs(5)));
+    engine.stop().await.unwrap();
+    assert_eq!(fake.record_interval(), None);
+    engine.start().await.unwrap();
+    assert_eq!(fake.record_interval(), Some(Duration::from_secs(5)));
+}

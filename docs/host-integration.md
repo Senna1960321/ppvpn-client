@@ -516,13 +516,13 @@ iOS 和 Android 上，引擎运行在系统要求的隧道进程里：Android �
   - **桌面**：调用返回 `CORE_OPERATION_FAILED`，因为桌面上 Sail 自己的监视器是唯一来源（第 12 节）。
 - **内存**：
   - 移动端的实例用 Sail 的 mobile profile：单线程，小缓冲和小窗口，`inbound.max_connections` 为 512。`sail::embed` 默认是 desktop profile，所以由引擎按 `platform` 设置。
-  - `EngineConfig::with_max_connections(n)` 替换 profile 的上限，0 表示不限。**iOS 网络扩展设 128**：系统在 50 MiB 时结束扩展进程，#388 在这组参数下测得各场景峰值 28.8 MiB。Android 用 profile 的 512。
-  - iOS 的 TUN 实例把 `udp.session_check_interval` 设为 `1s`：已应答的 DNS UDP 会话虽已标记过期，仍要等清理才释放并发名额；默认 `10s` 会让短时 DNS 请求占满 128 个名额。只加快过期回收，不改变会话上限或空闲超时。其他平台及 Standard 实例保持默认清理周期。
+  - `EngineConfig::with_max_connections(n)` 替换 profile 的上限，0 表示不限。**iOS 网络扩展设 384**：系统在 50 MiB 时结束扩展进程，真机 128 会话峰值仅 ~11.3 MiB 且易被 QUIC 5 分钟 UDP 映射与后台长连接占满导致新 DNS/TCP 饿死，384 会话峰值仍控制在 ~25 MiB 以内。Android 用 profile 的 512。
+  - iOS 的 TUN 实例把 `udp.session_check_interval` 设为 `1s`：已应答的 DNS UDP 会话虽已标记过期，仍要等清理才释放并发名额；默认 `10s` 会让短时 DNS 请求更快积压并发名额。只加快过期回收，不改变会话上限或空闲超时。其他平台及 Standard 实例保持默认清理周期。
   - 没有内存告警接口，因为 Sail 没有收缩缓存的手段。内存上限靠 profile 加并发上限保证。
 - **休眠**：iOS 的 `sleep()` / `wake()` 照转 `Engine::sleep` / `Engine::wake`（第 4.7 节）。
 - **Profile**：经 `apply` 传入，只放在内存里（`docs/mobile.md`）。
 - **健康检查和恢复**：由隧道宿主负责，因为界面进程在后台会被挂起。规则同 #438，在手机上怎么做见 `docs/mobile.md`。
-- **隧道宿主**：`crates/tunnel-host`。原生层调用的 C 函数以 `crates/tunnel-host/include/ppvpn_tunnel.h` 为契约；Android 经 JNI 调用同样的函数（Kotlin 类 `com.peakpassvpn.ppvpn.tunnel.TunnelHost`，socket 保护经它的 `Listener.protect`）。引擎的 `max_connections` 在 iOS 上由它设为 128。
+- **隧道宿主**：`crates/tunnel-host`。原生层调用的 C 函数以 `crates/tunnel-host/include/ppvpn_tunnel.h` 为契约；Android 经 JNI 调用同样的函数（Kotlin 类 `com.peakpassvpn.ppvpn.tunnel.TunnelHost`，socket 保护经它的 `Listener.protect`）；iOS 由宿主按最近推送的物理网卡（`IP_BOUND_IF` / `IPV6_BOUND_IF`）保护健康探测 socket 避开自身 `utun`。引擎的 `max_connections` 在 iOS 上由它设为 384。
 
 ## 12. 内部结构（不是契约，供评审参考）
 

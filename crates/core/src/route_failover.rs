@@ -25,6 +25,10 @@ const ACTIVE_TRANSFER_MIN_BYTES: u64 = 32 * 1024;
 /// Single-interval download burst that immediately qualifies a connection as
 /// an active transfer.
 const ACTIVE_TRANSFER_BURST_BYTES: u64 = 16 * 1024;
+/// Minimum bytes moved within a sampling interval for a previously active
+/// connection to be treated as actively transferring rather than sitting idle
+/// on HTTP keep-alive / HTTP/2 / WebSocket between requests.
+const MIN_ACTIVE_INTERVAL_BYTES: u64 = 1024;
 /// Consecutive handshake timeouts (within [`HANDSHAKE_WINDOW`]) required to
 /// declare an ingress degraded.
 const HANDSHAKE_TIMEOUT_TRIGGER: u32 = 2;
@@ -123,6 +127,7 @@ struct EndpointHealthState {
 
 #[derive(Debug, Clone)]
 struct ConnProgress {
+    up_total: u64,
     down_total: u64,
     last_at: SystemTime,
     active_transfer: bool,
@@ -288,6 +293,11 @@ impl RouteFailoverTracker {
         failed: &DialFailed,
         now: Instant,
     ) -> Option<FailoverAction> {
+        // Post-connect relay closes/resets (`DialStage::Transfer`) are normal
+        // application or remote-origin tear-downs, not ingress dial failures.
+        if failed.stage == "transfer" {
+            return None;
+        }
         let (node_id, endpoint_key) = self.resolve_chain_str(&failed.chain)?;
         let count = u32::try_from(failed.count.max(1)).unwrap_or(u32::MAX);
         let is_handshake_timeout = failed.stage == "handshake"
@@ -344,25 +354,37 @@ impl RouteFailoverTracker {
         let mut active_transfer = prev.as_ref().is_some_and(|p| p.active_transfer);
         let mut interval_bps: Option<u64> = None;
 
+        let total_bytes = sample.down_total.saturating_add(sample.up_total);
         if let Some(prev) = &prev {
             let delta_down = sample.down_total.saturating_sub(prev.down_total);
-            if sample.down_total >= ACTIVE_TRANSFER_MIN_BYTES
-                || delta_down >= ACTIVE_TRANSFER_BURST_BYTES
+            let delta_up = sample.up_total.saturating_sub(prev.up_total);
+            let delta_bytes = delta_down.saturating_add(delta_up);
+            if total_bytes >= ACTIVE_TRANSFER_MIN_BYTES
+                || delta_bytes >= ACTIVE_TRANSFER_BURST_BYTES
             {
                 active_transfer = true;
             }
             if let Ok(dt) = sample.at.duration_since(prev.last_at) {
                 if dt.as_millis() >= 500 && active_transfer {
-                    let bps = ((delta_down as u128) * 1000) / dt.as_millis();
-                    let bps = u64::try_from(bps).unwrap_or(u64::MAX);
-                    interval_bps = Some(bps);
-                    self.telemetry
-                        .entry(endpoint_key.clone())
-                        .or_default()
-                        .push_download_bps(bps);
+                    if delta_down >= MIN_ACTIVE_INTERVAL_BYTES {
+                        let down_bps = ((delta_down as u128) * 1000) / dt.as_millis();
+                        let down_bps = u64::try_from(down_bps).unwrap_or(u64::MAX);
+                        self.telemetry
+                            .entry(endpoint_key.clone())
+                            .or_default()
+                            .push_download_bps(down_bps);
+                    }
+                    // Only evaluate throughput collapse while bytes are actively
+                    // trickling (`delta_bytes >= MIN_ACTIVE_INTERVAL_BYTES`);
+                    // an idle keep-alive connection sitting at 0 B/s between
+                    // requests is not an active transfer collapsing.
+                    if delta_bytes >= MIN_ACTIVE_INTERVAL_BYTES {
+                        let bps = ((delta_bytes as u128) * 1000) / dt.as_millis();
+                        interval_bps = Some(u64::try_from(bps).unwrap_or(u64::MAX));
+                    }
                 }
             }
-        } else if sample.down_total >= ACTIVE_TRANSFER_MIN_BYTES {
+        } else if total_bytes >= ACTIVE_TRANSFER_MIN_BYTES {
             active_transfer = true;
         }
 
@@ -378,6 +400,7 @@ impl RouteFailoverTracker {
             self.conns.insert(
                 key,
                 ConnProgress {
+                    up_total: sample.up_total,
                     down_total: sample.down_total,
                     last_at: sample.at,
                     active_transfer,
@@ -1028,5 +1051,75 @@ mod tests {
         assert!(tracker
             .drain_telemetry(Utc::now() + chrono::Duration::seconds(120))
             .is_empty());
+    }
+
+    #[test]
+    fn post_connect_transfer_stage_errors_do_not_trigger_dial_failover() {
+        let mut tracker = tracker_with_three_ingresses();
+        let t0 = Instant::now();
+
+        // Speedtest / browser closing or timing out parallel established streams
+        // emits `stage == "transfer"`; this must never count as a dial failure.
+        for error in ["ConnectionReset", "TimedOut", "BrokenPipe"] {
+            let transfer_err = DialFailed {
+                chain: "selected>node-1>node-1:ep-1".into(),
+                destination: "redacted".into(),
+                stage: "transfer".into(),
+                error: error.into(),
+                count: 8,
+                more_to_try: false,
+            };
+            assert_eq!(tracker.on_dial_failed(&transfer_err, t0), None);
+        }
+        assert!(tracker
+            .drain_telemetry(Utc::now() + chrono::Duration::seconds(60))
+            .is_empty());
+    }
+
+    #[test]
+    fn idle_keepalive_and_upload_after_download_do_not_trigger_stall_failover() {
+        let mut tracker = tracker_with_three_ingresses();
+        let t0 = Instant::now();
+        let sys0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        // Connection downloads 2 MiB, then sits idle on HTTP keep-alive for 30s,
+        // then uploads 1 MiB/5s for 20s (e.g. Speedtest upload phase): neither
+        // idle keep-alive nor upload-only intervals may trigger stall failover.
+        assert_eq!(
+            tracker.on_connection_record(
+                &conn_record(42, "node-1:ep-1", 2 * 1024 * 1024, sys0, false, false),
+                t0
+            ),
+            None
+        );
+        for step in 1..=6u64 {
+            let idle = conn_record(
+                42,
+                "node-1:ep-1",
+                2 * 1024 * 1024,
+                sys0 + Duration::from_secs(5 * step),
+                false,
+                false,
+            );
+            assert_eq!(
+                tracker.on_connection_record(&idle, t0 + Duration::from_secs(5 * step)),
+                None
+            );
+        }
+        for step in 7..=10u64 {
+            let mut upload = conn_record(
+                42,
+                "node-1:ep-1",
+                2 * 1024 * 1024,
+                sys0 + Duration::from_secs(5 * step),
+                false,
+                false,
+            );
+            upload.up_total = 1024 + (step - 6) * 1_048_576;
+            assert_eq!(
+                tracker.on_connection_record(&upload, t0 + Duration::from_secs(5 * step)),
+                None
+            );
+        }
     }
 }

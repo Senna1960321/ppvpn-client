@@ -48,6 +48,63 @@ pub(crate) fn mobile(platform: Platform) -> bool {
     matches!(platform, Platform::Ios | Platform::Android)
 }
 
+/// Binds an iOS probe socket to the active physical network interface
+/// (`IP_BOUND_IF` / `IPV6_BOUND_IF`) so entrance and health probes never enter
+/// the packet tunnel's own `utun` interface.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub fn bind_ios_socket(fd: i32, interface: Option<&str>) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind};
+
+    let name = interface
+        .filter(|name| !name.is_empty() && !name.starts_with("utun"))
+        .ok_or_else(|| Error::from(ErrorKind::NotConnected))?;
+    let name = CString::new(name).map_err(|_| Error::from(ErrorKind::InvalidInput))?;
+    // SAFETY: `name` is NUL-terminated.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `address` is zero-initialized and `size` holds its byte length.
+    let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of_val(&address) as libc::socklen_t;
+    if unsafe { libc::getsockname(fd, &mut address as *mut _ as *mut libc::sockaddr, &mut size) }
+        != 0
+    {
+        return Err(Error::last_os_error());
+    }
+    let (level, option) = if i32::from(address.ss_family) == libc::AF_INET6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    };
+    // SAFETY: `index` is a valid `c_uint` buffer of the supplied length.
+    if unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            (&index as *const libc::c_uint).cast(),
+            std::mem::size_of_val(&index) as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Stub on non-Apple targets where `IP_BOUND_IF` is not used.
+#[cfg(not(any(target_os = "ios", target_os = "macos")))]
+pub fn bind_ios_socket(_fd: i32, interface: Option<&str>) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    interface
+        .filter(|name| !name.is_empty() && !name.starts_with("utun"))
+        .map(|_| ())
+        .ok_or_else(|| Error::from(ErrorKind::NotConnected))
+}
+
 /// What kind of network the host is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -334,6 +391,30 @@ mod tests {
             libc::close(second);
             libc::close(fds[0]);
             libc::close(fds[1]);
+        }
+    }
+
+    #[test]
+    fn ios_socket_bind_rejects_missing_or_utun_interfaces_and_binds_loopback() {
+        assert_eq!(
+            bind_ios_socket(-1, None).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            bind_ios_socket(-1, Some("")).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            bind_ios_socket(-1, Some("utun4")).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let v4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            bind_ios_socket(v4.as_raw_fd(), Some("lo0")).unwrap();
+            let v6 = std::net::UdpSocket::bind("[::1]:0").unwrap();
+            bind_ios_socket(v6.as_raw_fd(), Some("lo0")).unwrap();
         }
     }
 }

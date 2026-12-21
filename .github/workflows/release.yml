@@ -638,7 +638,7 @@ jobs:
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
       (github.event_name == 'push' || (needs.prepare.outputs.channel == 'stable' && needs.approve.result == 'success'))
-    runs-on: macos-15
+    runs-on: xcode-27
     environment: ${{ needs.prepare.outputs.channel == 'stable' && 'desktop-release-stable' || '' }}
     timeout-minutes: 90
     env:
@@ -648,13 +648,13 @@ jobs:
       SIGNED: ${{ needs.prepare.outputs.channel == 'stable' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # App Store Connect takes only apps built with the iOS 26 SDK or later
-      # (an 18.5 build was refused at upload, 409). The image's default
-      # Xcode is older: the newest Xcode 26 on it, or the job fails here.
-      - name: Xcode 26
+      # Select the newest GA Xcode 27 (excluding Beta / Release Candidate
+      # builds, which App Store Connect rejects) so deliveries satisfy the
+      # iOS 27 SDK requirement without ITMS-90725 warnings.
+      - name: Xcode 27
         run: |
-          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
-          [[ -n "$xcode" ]] || { echo "error: no Xcode 26 on the image" >&2; ls -d /Applications/Xcode*.app >&2; exit 1; }
+          xcode=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -Ev 'Beta|Release_Candidate' | sort -V | tail -n 1)
+          [[ -n "$xcode" ]] || { echo "error: no GA Xcode 27 on the image" >&2; ls -d /Applications/Xcode*.app >&2; exit 1; }
           sudo xcode-select -s "$xcode/Contents/Developer"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
@@ -1754,6 +1754,8 @@ jobs:
           FLUTTER_TARGET: ios
           IOS_SDK: simulator
         run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -Ev 'Beta|Release_Candidate' | sort -V | tail -n 1)
+          if [[ -n "$xcode" ]]; then sudo xcode-select -s "$xcode/Contents/Developer"; fi
           git clean -ffdxq apps/flutter && git checkout -- apps/flutter
           apps/flutter/scripts/ci-build.sh
 

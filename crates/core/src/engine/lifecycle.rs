@@ -184,9 +184,8 @@ impl Inner {
         let ingress_order = effective_ingress_order(&profile, &request.ingress_order);
         let route_failover_policy = request
             .route_failover_policy
-            .clone()
-            .unwrap_or_default()
-            .normalized();
+            .as_ref()
+            .map(crate::request::RouteFailoverPolicy::normalized);
 
         // The dedupe key against the live values, select, pin and ingress
         // order included, and the hosts rule sets may come from (a new list
@@ -204,16 +203,31 @@ impl Inner {
             // Update soft-degradation failover policy in place without
             // rebuilding Sail if only thresholds changed.
             let mut live = self.live();
+            let is_running = live.running;
             if let Some(applied) = live.applied.as_mut() {
                 if applied.route_failover_policy != route_failover_policy {
                     applied.route_failover_policy = route_failover_policy.clone();
-                    let topologies = failover_topologies(&applied.translation);
+                    let topologies = if route_failover_policy.is_some() {
+                        failover_topologies(&applied.translation)
+                    } else {
+                        Vec::new()
+                    };
+                    let record_active = !topologies.is_empty();
                     let pins_clone = applied.pins.clone();
                     drop(live);
                     self.route_failover
                         .lock()
                         .expect("route_failover")
-                        .configure(route_failover_policy, topologies, pins_clone);
+                        .configure(
+                            route_failover_policy.unwrap_or_default(),
+                            topologies,
+                            pins_clone,
+                        );
+                    if is_running {
+                        self.runtime.set_record_interval(
+                            record_active.then_some(std::time::Duration::from_secs(5)),
+                        );
+                    }
                 }
             }
             // Nothing done, nothing sent; the result still tells the host
@@ -298,9 +312,13 @@ impl Inner {
 
         let revision = profile.revision.clone();
         self.log.span().in_scope(|| log_ingress_tls(&profile));
-        let failover_topos = failover_topologies(&translation);
+        let failover_topos = if route_failover_policy.is_some() {
+            failover_topologies(&translation)
+        } else {
+            Vec::new()
+        };
         let failover_pins = pins.clone();
-        let failover_policy = route_failover_policy.clone();
+        let failover_policy = route_failover_policy.clone().unwrap_or_default();
         {
             let mut live = self.live();
             live.applied = Some(Applied {
@@ -327,15 +345,14 @@ impl Inner {
                 });
             }
         }
-        let has_multi_ingress = !failover_topos.is_empty();
+        let record_active = !failover_topos.is_empty();
         self.route_failover
             .lock()
             .expect("route_failover")
             .configure(failover_policy, failover_topos, failover_pins);
         if running.is_some() {
-            self.runtime.set_record_interval(
-                has_multi_ingress.then_some(std::time::Duration::from_secs(5)),
-            );
+            self.runtime
+                .set_record_interval(record_active.then_some(std::time::Duration::from_secs(5)));
         }
         self.activate_rule_sets(rule_sets, request.allowed_rule_set_hosts)
             .await;
@@ -433,32 +450,39 @@ impl Inner {
         }
         self.kernel_started();
         let replaced_routes = self.runtime.replaced_routes();
-        let (run, has_multi_ingress) = {
+        let (run, record_active) = {
             let mut live = self.live();
             live.running = true;
             live.run += 1;
             live.replaced_routes = replaced_routes;
             live.local_proxy_unavailable = self.local_proxy_left_out();
-            let mut has_multi = false;
+            let mut record_active = false;
             if let Some(applied) = live.applied.as_mut() {
                 applied.translation = translation;
-                let topos = failover_topologies(&applied.translation);
-                has_multi = !topos.is_empty();
+                let topos = if applied.route_failover_policy.is_some() {
+                    failover_topologies(&applied.translation)
+                } else {
+                    Vec::new()
+                };
+                record_active = !topos.is_empty();
                 self.route_failover
                     .lock()
                     .expect("route_failover")
                     .configure(
-                        applied.route_failover_policy.clone(),
+                        applied.route_failover_policy.clone().unwrap_or_default(),
                         topos,
                         applied.pins.clone(),
                     );
             }
             self.settle(&mut live);
             self.publish(Event::CoreStarted { at: now() });
-            (live.local_proxy_unavailable.then_some(live.run), has_multi)
+            (
+                live.local_proxy_unavailable.then_some(live.run),
+                record_active,
+            )
         };
         self.runtime
-            .set_record_interval(has_multi_ingress.then_some(std::time::Duration::from_secs(5)));
+            .set_record_interval(record_active.then_some(std::time::Duration::from_secs(5)));
         if let Some(run) = run {
             self.retry_local_proxy(run);
         }

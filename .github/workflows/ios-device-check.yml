@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 90
     env:
       PPVPN_API_BASE_DEFAULT: ${{ vars.PPVPN_API_BASE }}
@@ -22,10 +22,10 @@ jobs:
       PPVPN_SKIP_ANALYZE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Xcode 26
+      - name: Xcode 27
         run: |
-          xcode=$(printf '%s\n' /Applications/Xcode_26*.app | sort -V | tail -n 1)
-          [[ -d "$xcode" ]] || { echo "error: no Xcode 26 on the image" >&2; exit 1; }
+          xcode=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -Ev 'Beta|Release_Candidate' | sort -V | tail -n 1)
+          [[ -n "$xcode" ]] || { echo "error: no GA Xcode 27 on the image" >&2; ls -d /Applications/Xcode*.app >&2; exit 1; }
           sudo xcode-select -s "$xcode/Contents/Developer"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version

@@ -1192,7 +1192,7 @@ jobs:
     # cache is the macOS jobs' (key macos, release.yml's cache-macos): with
     # the codegen's cargo expand, BoringSSL and the bridge for the simulator.
     name: ios
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 90
     env:
       FRB_CODEGEN_VERSION: 2.13.0
@@ -1209,11 +1209,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: tools/ci-changes.sh ios >> "$GITHUB_OUTPUT"
-      - name: Xcode 26
+      - name: Xcode 27
         if: steps.scope.outputs.flutter == 'true'
         run: |
-          xcode=$(printf '%s\n' /Applications/Xcode_26*.app | sort -V | tail -n 1)
-          [[ -d "$xcode" ]] || { echo "error: no Xcode 26 on the image" >&2; exit 1; }
+          xcode=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -Ev 'Beta|Release_Candidate' | sort -V | tail -n 1)
+          [[ -n "$xcode" ]] || { echo "error: no GA Xcode 27 on the image" >&2; ls -d /Applications/Xcode*.app >&2; exit 1; }
           sudo xcode-select -s "$xcode/Contents/Developer"
           xcodebuild -version
           xcrun --sdk iphonesimulator --show-sdk-version

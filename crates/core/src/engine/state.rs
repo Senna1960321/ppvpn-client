@@ -27,8 +27,8 @@ pub(crate) struct Applied {
     pub pins: BTreeMap<String, String>,
     /// node id → effective ingress order when it differs from `profile` order.
     pub ingress_order: BTreeMap<String, Vec<String>>,
-    /// Normalized soft-degradation failover policy.
-    pub route_failover_policy: RouteFailoverPolicy,
+    /// Normalized soft-degradation failover policy when route-dispatch is active.
+    pub route_failover_policy: Option<RouteFailoverPolicy>,
     /// The tag maps of the last translation (they do not depend on the
     /// selection or the pins).
     pub translation: Translation,
