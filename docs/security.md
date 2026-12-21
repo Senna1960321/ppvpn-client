@@ -52,7 +52,10 @@ Profile 可能由宿主暂存以完成进程间交接，但这属于宿主责任
   `ppvpn.exe`（Program Files 只有管理员能写）加会话握手；第一次签名的构建就是这样，从它的日志读出
   EKU 后设上钉。debug 构建签了名但没有钉时只要求 `WinVerifyTrust` 通过（记一条 warn）。
 - Windows 特权命名管道（`\\.\pipe\ppvpn-service`）：服务启动时使用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 独占创建首个管道实例，
-  并在每次接纳连接后预创建下一个监听实例常驻接力，防止管道对象实例数归零产生抢注窗口；管道使用受保护 DACL（`SE_DACL_PROTECTED`），
+  之后保持 32 个监听实例。先补充监听实例，再把校验和请求交给阻塞工作线程，防止管道实例数归零。
+  同时校验和处理的短请求最多 64 个，已登记的 Watch 连接另行计数。进程 ID、创建时间、映像路径、卷和文件标识、
+  大小与修改时间全部一致时，最多复用最近一次成功的客户端签名校验两秒。无法取得这些信息时仍逐次验签，
+  不缓存身份、权限或会话。管道使用受保护 DACL（`SE_DACL_PROTECTED`），
   授予 `LocalSystem` 与 `Administrators` `GENERIC_ALL`，对 `Authenticated Users` 仅授予
   `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_EA | FILE_WRITE_EA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE`
   （不含 `FILE_CREATE_PIPE_INSTANCE`、`WRITE_DAC` 与 `WRITE_OWNER`）。客户端以精确访问掩码

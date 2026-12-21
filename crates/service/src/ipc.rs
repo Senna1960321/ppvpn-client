@@ -1011,75 +1011,66 @@ async fn acquire_first_pipe_instance() -> PipeHandle {
     }
 }
 
+#[cfg(any(windows, test))]
+mod client_image;
+#[cfg(any(windows, test))]
+mod pipe_pool;
+
 #[cfg(windows)]
-pub async fn run_ipc_server() -> Result<()> {
-    use log::{error, info};
-    use std::fs::File;
-    use std::os::windows::io::FromRawHandle;
-    use std::ptr;
-    use tokio::task::spawn_blocking;
+fn connect_pipe(pipe: &mut PipeHandle) -> bool {
     use winapi::shared::winerror::ERROR_PIPE_CONNECTED;
     use winapi::um::errhandlingapi::GetLastError;
     use winapi::um::namedpipeapi::ConnectNamedPipe;
 
-    // Claim the initial instance exclusively (`FILE_FLAG_FIRST_PIPE_INSTANCE`)
-    // and always create the successor listener before releasing the current
-    // handle so the kernel pipe object never drops to zero server instances.
-    let mut listening = acquire_first_pipe_instance().await;
-    info!("IPC server listening on {IPC_PIPE_NAME}");
+    if unsafe { ConnectNamedPipe(pipe.0, std::ptr::null_mut()) } != 0 {
+        return true;
+    }
+    let error = unsafe { GetLastError() };
+    if error == ERROR_PIPE_CONNECTED {
+        return true;
+    }
+    log::error!("ConnectNamedPipe failed: {error}");
+    false
+}
 
-    loop {
-        let connect = unsafe { ConnectNamedPipe(listening.0, ptr::null_mut()) };
-        let last_err = unsafe { GetLastError() };
+#[cfg(windows)]
+fn next_pipe_instance() -> Option<PipeHandle> {
+    create_pipe_instance(IPC_PIPE_NAME, false)
+        .inspect_err(|error| log::error!("CreateNamedPipeW (next instance) failed: {error}"))
+        .ok()
+}
 
-        // Create the replacement listener while `listening` is still open.
-        let next_listening = match create_pipe_instance(IPC_PIPE_NAME, false) {
-            Ok(next) => Some(next),
-            Err(err) => {
-                error!("CreateNamedPipeW (next instance) failed: {err}");
-                None
-            }
-        };
+#[cfg(windows)]
+fn serve_windows_pipe(connected: PipeHandle, permit: tokio::sync::OwnedSemaphorePermit) {
+    use std::os::windows::io::FromRawHandle;
 
-        let connected = listening;
-        if connect == 0 && last_err != ERROR_PIPE_CONNECTED {
-            error!("ConnectNamedPipe failed: {last_err}");
-            drop(connected);
-            listening = match next_listening {
-                Some(next) => next,
-                None => acquire_first_pipe_instance().await,
-            };
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            continue;
+    let caller = match validate_windows_client(connected.0) {
+        Ok(caller) => caller,
+        Err(error) => {
+            log::error!("reject named-pipe client: {error}");
+            return;
         }
+    };
+    let mut pipe = unsafe { std::fs::File::from_raw_handle(connected.into_raw() as _) };
+    if let Err(error) = serve_connection(&mut pipe, &caller, Some(permit)) {
+        log::error!(
+            "IPC request from pid {} failed (protocol): {error:#}",
+            caller.pid
+        );
+    }
+}
 
-        let caller = match validate_windows_client(connected.0) {
-            Ok(caller) => caller,
-            Err(error) => {
-                error!("reject named-pipe client: {error}");
-                drop(connected);
-                listening = match next_listening {
-                    Some(next) => next,
-                    None => acquire_first_pipe_instance().await,
-                };
-                continue;
-            }
-        };
-
-        let mut pipe = unsafe { File::from_raw_handle(connected.into_raw() as _) };
-        spawn_blocking(move || {
-            if let Err(error) = serve_connection(&mut pipe, &caller, None) {
-                error!(
-                    "IPC request from pid {} failed (protocol): {error:#}",
-                    caller.pid
-                );
-            }
-        });
-
-        listening = match next_listening {
-            Some(next) => next,
-            None => acquire_first_pipe_instance().await,
-        };
+#[cfg(windows)]
+pub async fn run_ipc_server() -> Result<()> {
+    let mut pool = pipe_pool::Pool::new(MAX_INFLIGHT_CONNECTIONS);
+    // Never create non-exclusive instances before the initial claim succeeds.
+    pool.listen(acquire_first_pipe_instance().await, connect_pipe);
+    log::info!("IPC server listening on {IPC_PIPE_NAME}");
+    loop {
+        let (connected, ok) = pool.next(next_pipe_instance, connect_pipe).await?;
+        if ok {
+            pool.dispatch(connected, serve_windows_pipe);
+        }
     }
 }
 
@@ -1108,6 +1099,7 @@ fn validate_windows_client(pipe_handle: winapi::shared::ntdef::HANDLE) -> Result
     let query_ok =
         unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) } != 0;
     let user = windows_process_user(process);
+    let started = client_image::creation_time(process);
     unsafe { CloseHandle(process) };
     if !session_ok || !query_ok || length == 0 {
         return Err(anyhow!("CLIENT_IDENTITY_UNAVAILABLE"));
@@ -1149,7 +1141,7 @@ fn validate_windows_client(pipe_handle: winapi::shared::ntdef::HANDLE) -> Result
             );
         });
     } else {
-        verify_authenticode(&image)?;
+        client_image::verify(process_id, started, &image)?;
     }
     log::debug!("accepted named-pipe client pid={process_id} session={session_id}");
     Ok(Caller {
@@ -1499,10 +1491,10 @@ unsafe fn certificate_ekus(
     Ok(ekus)
 }
 
-/// Concurrent Unix IPC connections in validation or request handling. Watch
+/// Concurrent IPC connections in validation or request handling. Watch
 /// connections drop their admission permit once registered in `watch::HUB`
 /// (capped separately by `MAX_WATCHERS`), keeping slots free for short RPCs.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MAX_INFLIGHT_CONNECTIONS: usize = 64;
 
 /// Bounds how long an accepted Unix socket may stall reading its request frame
@@ -2537,6 +2529,93 @@ mod tests {
         assert_eq!(super::PIPE_CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0);
         assert_eq!(super::PIPE_CLIENT_ACCESS & WRITE_DAC, 0);
         assert_eq!(super::PIPE_CLIENT_ACCESS & WRITE_OWNER, 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_pipe_burst_completes_while_one_validation_stalls() {
+        use super::{connect_pipe, create_pipe_instance, pipe_pool, PIPE_CLIENT_ACCESS};
+        use std::io::{Read, Write};
+        use std::os::windows::{fs::OpenOptionsExt, io::FromRawHandle};
+        use std::time::Duration;
+
+        let name = format!(r"\\.\pipe\ppvpn-burst-{}", uuid::Uuid::new_v4());
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .access_mode(PIPE_CLIENT_ACCESS)
+                .open(&name)
+                .expect("pipe must not be busy")
+        };
+        let mut pool = pipe_pool::Pool::new(super::MAX_INFLIGHT_CONNECTIONS);
+        let first = create_pipe_instance(&name, true).unwrap();
+        let _slow_client = open();
+        let pipes: Vec<_> = (1..pipe_pool::LISTENERS)
+            .map(|_| create_pipe_instance(&name, false).unwrap())
+            .collect();
+        pool.listen(first, connect_pipe);
+        let (slow, ok) = pool.accept().await.unwrap();
+        assert!(ok);
+        let (release, gate) = std::sync::mpsc::channel();
+        let (started, enter) = tokio::sync::oneshot::channel();
+        pool.dispatch(slow, move |pipe, _permit| {
+            started.send(()).unwrap();
+            let _ = gate.recv_timeout(Duration::from_secs(15));
+            drop(pipe);
+        });
+        enter.await.unwrap();
+        // Open the rest concurrently while the first validator is stalled.
+        // Post waits after all opens so a failed assertion cannot strand a
+        // synchronous ConnectNamedPipe in the test runtime at shutdown.
+        let barrier = std::sync::Barrier::new(pipes.len());
+        let mut clients = std::thread::scope(|scope| {
+            let tasks: Vec<_> = pipes
+                .iter()
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        open()
+                    })
+                })
+                .collect();
+            tasks
+                .into_iter()
+                .map(|task| task.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let (done, mut responses) = tokio::sync::mpsc::unbounded_channel();
+        for pipe in pipes {
+            pool.listen(pipe, connect_pipe);
+        }
+        let mut replied = Vec::new();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            for _ in 1..pipe_pool::LISTENERS {
+                let (pipe, ok) = pool.accept().await.unwrap();
+                assert!(ok);
+                let done = done.clone();
+                pool.dispatch(pipe, move |pipe, _permit| {
+                    let mut file = unsafe { std::fs::File::from_raw_handle(pipe.into_raw() as _) };
+                    file.write_all(b"1").unwrap();
+                    done.send(file).unwrap();
+                });
+            }
+            for _ in 1..pipe_pool::LISTENERS {
+                replied.push(responses.recv().await.unwrap());
+            }
+        })
+        .await
+        .expect("fast replies waited for slow validation");
+        release.send(()).unwrap();
+        // The order in which Windows associated the clients is immaterial.
+        let answered = clients
+            .iter_mut()
+            .filter_map(|file| {
+                let mut byte = [0];
+                (file.read_exact(&mut byte).is_ok() && byte == *b"1").then_some(())
+            })
+            .count();
+        assert_eq!(answered, pipe_pool::LISTENERS - 1);
     }
 
     #[cfg(windows)]
